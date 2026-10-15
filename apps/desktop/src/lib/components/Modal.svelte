@@ -1,6 +1,9 @@
 <script module lang="ts">
   // Open modals, innermost last, so Escape only closes the top one.
   const stack: symbol[] = [];
+
+  /** True while any modal is open, so other Escape handlers can stand aside. */
+  export const anyModalOpen = () => stack.length > 0;
 </script>
 
 <script lang="ts">
@@ -69,8 +72,8 @@
     display: flex;
     flex-direction: column;
     background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-xl);
     box-shadow: var(--shadow);
     animation: rise 0.16s ease-out;
   }
@@ -78,7 +81,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 16px 4px 20px;
+    padding: 18px 18px 4px 24px;
   }
   h2 {
     margin: 0;
@@ -86,14 +89,14 @@
     font-weight: 650;
   }
   .body {
-    padding: 12px 20px 20px;
+    padding: 12px 24px 22px;
     overflow: auto;
   }
   footer {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    padding: 14px 20px;
+    padding: 14px 24px 18px;
     border-top: 1px solid var(--border);
   }
   @keyframes fade {

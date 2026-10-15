@@ -5,11 +5,14 @@
     ApiError,
     daysUntil,
     EXPIRING_SOON_DAYS,
+    expiryStatus,
     KINDS,
     kindInfo,
+    primaryCopy,
     type EntryDetail as Detail,
     type EntryInput,
     type EntrySummary,
+    type HealthReport,
     type IconName,
     type KeyTemplate,
     type Kind,
@@ -17,8 +20,11 @@
     type Status,
   } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
+  import Dashboard from "./Dashboard.svelte";
+  import Drawer from "./Drawer.svelte";
   import EntryDetail from "./EntryDetail.svelte";
   import EntryForm from "./EntryForm.svelte";
+  import EntryTable from "./EntryTable.svelte";
   import Generator from "./Generator.svelte";
   import ImportDialog from "./ImportDialog.svelte";
   import Icon from "./Icon.svelte";
@@ -32,31 +38,34 @@
     onLocked,
   }: { status: Status; onLocked: (reason: "idle" | "manual" | "expired") => void } = $props();
 
-  type Filter =
-    | { type: "all" }
-    | { type: "favorites" }
-    | { type: "expiring" }
-    | { type: "kind"; kind: Kind }
-    | { type: "tag"; tag: string }
-    | { type: "profiles" }
-    | { type: "security" };
+  type View = "home" | "items" | "profiles" | "security";
+  type Scope = "all" | "favorites" | "expiring";
 
   let entries = $state<EntrySummary[]>([]);
+  let report = $state<HealthReport | null>(null);
   let loaded = $state(false);
-  let filter = $state<Filter>({ type: "all" });
+  let view = $state<View>("home");
+  let scope = $state<Scope>("all");
+  let kindTab = $state<Kind | "all">("all");
+  let tagTab = $state("");
   let query = $state("");
   let selectedId = $state<string | null>(null);
   let detail = $state<Detail | null>(null);
+  let drawerOpen = $state(false);
   let form = $state<{ kind: Kind; entry: Detail | null } | null>(null);
   let showGenerator = $state(false);
-  let showSettings = $state(false);
+  let settings = $state<{ backup: boolean } | null>(null);
   let showImport = $state(false);
+  let showHelp = $state(false);
   let confirmDelete = $state<Detail | null>(null);
   let newMenuOpen = $state(false);
+  let bellOpen = $state(false);
   let searchEl = $state<HTMLInputElement>();
   let templates = $state<KeyTemplate[]>([]);
 
-  const modalOpen = $derived(!!form || showGenerator || showSettings || showImport || !!confirmDelete);
+  const modalOpen = $derived(
+    !!form || showGenerator || !!settings || showImport || showHelp || !!confirmDelete,
+  );
 
   function handle(e: unknown) {
     if (e instanceof ApiError && e.kind === "locked") onLocked("expired");
@@ -70,12 +79,16 @@
       if (selectedId && !entries.some((e) => e.id === selectedId)) {
         selectedId = null;
         detail = null;
+        drawerOpen = false;
       } else if (selectedId) {
         detail = await api.getEntry(selectedId);
       }
     } catch (e) {
       handle(e);
+      return;
     }
+    // The dashboard can live without it, so a failure here stays quiet.
+    report = await api.healthReport().catch(() => null);
   }
 
   async function select(id: string) {
@@ -87,64 +100,56 @@
     }
   }
 
-  const isExpiring = (e: { expiresAt: string | null }) => {
+  async function open(id: string) {
+    await select(id);
+    if (detail?.id === id) drawerOpen = true;
+  }
+
+  const isDue = (e: { expiresAt: string | null }) => {
     const d = daysUntil(e.expiresAt);
     return d !== null && d <= EXPIRING_SOON_DAYS;
   };
 
-  function matchesFilter(e: EntrySummary, f: Filter) {
-    switch (f.type) {
-      case "all":
-        return true;
-      case "favorites":
-        return e.favorite;
-      case "expiring":
-        return isExpiring(e);
-      case "kind":
-        return e.kind === f.kind;
-      case "tag":
-        return e.tags.includes(f.tag);
-      case "profiles":
-      case "security":
-        return false;
-    }
+  function inScope(e: EntrySummary, s: Scope) {
+    return s === "all" || (s === "favorites" ? e.favorite : isDue(e));
   }
 
   function matchesQuery(e: EntrySummary, q: string) {
     q = q.trim().toLowerCase();
     if (!q) return true;
-    return [e.title, e.subtitle, kindInfo(e.kind).label, ...e.tags].some((s) =>
+    return [e.title, e.subtitle, kindInfo(e.kind).label, ...e.tags, ...e.fieldNames].some((s) =>
       s.toLowerCase().includes(q),
     );
   }
 
-  const tags = $derived([...new Set(entries.flatMap((e) => e.tags))].sort((a, b) => a.localeCompare(b)));
-  const visible = $derived(
-    entries
-      .filter((e) => matchesFilter(e, filter) && matchesQuery(e, query))
-      .sort(
-        (a, b) =>
-          Number(b.favorite) - Number(a.favorite) ||
-          a.title.localeCompare(b.title, undefined, { sensitivity: "base" }),
-      ),
+  const byName = (a: EntrySummary, b: EntrySummary) =>
+    Number(b.favorite) - Number(a.favorite) ||
+    a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+  const byRecent = (a: EntrySummary, b: EntrySummary) => b.updated.localeCompare(a.updated);
+
+  const listed = $derived(entries.filter((e) => inScope(e, scope) && matchesQuery(e, query)).sort(byName));
+  const recent = $derived([...entries].sort(byRecent));
+  const count = (s: Scope) => entries.filter((e) => inScope(e, s)).length;
+  const dueEntries = $derived(
+    entries.filter(isDue).sort((a, b) => (daysUntil(a.expiresAt) ?? 0) - (daysUntil(b.expiresAt) ?? 0)),
   );
-  const count = (f: Filter) => entries.filter((e) => matchesFilter(e, f)).length;
-  const isActive = (f: Filter) => JSON.stringify(f) === JSON.stringify(filter);
-  const filterTitle = $derived(
-    filter.type === "all"
-      ? "All items"
-      : filter.type === "favorites"
-        ? "Favorites"
-        : filter.type === "expiring"
-          ? "Expiring soon"
-          : filter.type === "kind"
-            ? kindInfo(filter.kind).plural
-            : filter.type === "tag"
-              ? `#${filter.tag}`
-              : filter.type === "security"
-                ? "Security"
-                : "Profiles",
-  );
+
+  const scopeTitle: Record<Scope, string> = { all: "All items", favorites: "Favorites", expiring: "Expiring soon" };
+  const scopeHint: Record<Scope, string> = {
+    all: "Everything in your vault. Click an item to view, copy or edit it.",
+    favorites: "The items you starred, kept close at hand.",
+    expiring: `Keys and passwords that expire within ${EXPIRING_SOON_DAYS} days, or already have.`,
+  };
+
+  function go(v: View, s: Scope = "all") {
+    view = v;
+    scope = s;
+    if (v !== "items") query = "";
+    bellOpen = newMenuOpen = false;
+  }
+  const isNav = (v: View, s: Scope = "all") => view === v && (v !== "items" || scope === s);
+
+  // ---------------------------------------------------------------- actions
 
   async function copy(field: SecretField, label: string) {
     if (!detail) return;
@@ -153,6 +158,16 @@
       toast(`${label} copied · clears in 30 s`);
     } catch (e) {
       handle(e);
+    }
+  }
+
+  async function copyRow(e: EntrySummary) {
+    const { field, label } = primaryCopy(e.kind);
+    try {
+      await api.copySecret(e.id, field);
+      toast(`${label} copied · clears in 30 s`);
+    } catch (err) {
+      handle(err);
     }
   }
 
@@ -197,11 +212,28 @@
     };
   }
 
-  async function toggleFavorite() {
-    if (!detail) return;
+  async function toggleFavorite(id: string) {
     try {
-      await api.saveEntry({ ...inputFrom(detail), favorite: !detail.favorite });
+      const d = detail?.id === id ? detail : await api.getEntry(id);
+      await api.saveEntry({ ...inputFrom(d), favorite: !d.favorite });
       await load();
+    } catch (e) {
+      handle(e);
+    }
+  }
+
+  async function edit(id: string) {
+    try {
+      const d = detail?.id === id ? detail : await api.getEntry(id);
+      form = { kind: d.kind, entry: d };
+    } catch (e) {
+      handle(e);
+    }
+  }
+
+  async function askDelete(id: string) {
+    try {
+      confirmDelete = detail?.id === id ? detail : await api.getEntry(id);
     } catch (e) {
       handle(e);
     }
@@ -215,11 +247,13 @@
       toast(input.id ? "Saved" : "Added");
       selectedId = id;
       await load();
-      // Make sure a new entry isn't hidden by the current filter or search.
-      if (!visible.some((e) => e.id === id)) {
-        filter = { type: "all" };
+      // Make sure a new entry isn't hidden by the current filters.
+      if (view === "items" && !listed.some((e) => e.id === id)) {
+        scope = "all";
         query = "";
       }
+      kindTab = kindTab === "all" || kindTab === input.kind ? kindTab : "all";
+      tagTab = "";
       return null;
     } catch (e) {
       if (e instanceof ApiError && e.kind === "locked") {
@@ -253,13 +287,22 @@
     form = { kind, entry: null };
   }
 
+  /** Moves the highlight through whatever table is on screen, in its order. */
   async function move(delta: number) {
-    if (!visible.length) return;
-    const i = visible.findIndex((e) => e.id === selectedId);
-    const next = visible[Math.max(0, Math.min(visible.length - 1, i < 0 ? 0 : i + delta))];
-    await select(next.id);
+    const ids = [...document.querySelectorAll<HTMLElement>(".tr[data-id]")].map((el) => el.dataset.id!);
+    if (!ids.length) return;
+    const i = ids.indexOf(selectedId ?? "");
+    const next = ids[Math.max(0, Math.min(ids.length - 1, i < 0 ? 0 : i + delta))];
+    await select(next);
     await tick();
-    document.querySelector(`[data-id="${next.id}"]`)?.scrollIntoView({ block: "nearest" });
+    document.querySelector(`[data-id="${next}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function onSearchInput() {
+    if (query.trim() && view !== "items") {
+      view = "items";
+      scope = "all";
+    }
   }
 
   function onSearchKey(e: KeyboardEvent) {
@@ -268,7 +311,8 @@
       move(e.key === "ArrowDown" ? 1 : -1);
     } else if (e.key === "Enter" && detail) {
       e.preventDefault();
-      copy("primary", "Secret");
+      const { field, label } = primaryCopy(detail.kind);
+      copy(field, label);
     } else if (e.key === "Escape" && query) {
       query = "";
     }
@@ -284,11 +328,12 @@
       return;
     } else if (key === "f" || key === "k") {
       e.preventDefault();
+      drawerOpen = false;
       searchEl?.focus();
       searchEl?.select();
     } else if (key === "n") {
       e.preventDefault();
-      startNew(filter.type === "kind" ? filter.kind : "password");
+      startNew(kindTab === "all" ? "password" : kindTab);
     } else if (key === "g") {
       e.preventDefault();
       showGenerator = true;
@@ -318,119 +363,176 @@
     };
     // Picks up changes made by the CLI while the window was in the background.
     const onFocus = () => load();
-    const closeMenu = () => (newMenuOpen = false);
+    const closeMenus = () => (newMenuOpen = bellOpen = false);
     window.addEventListener("pointerdown", activity);
     window.addEventListener("keydown", activity);
     window.addEventListener("focus", onFocus);
-    window.addEventListener("click", closeMenu);
+    window.addEventListener("click", closeMenus);
     return () => {
       window.removeEventListener("pointerdown", activity);
       window.removeEventListener("keydown", activity);
       window.removeEventListener("focus", onFocus);
-      window.removeEventListener("click", closeMenu);
+      window.removeEventListener("click", closeMenus);
     };
   });
+
+  const lockMinutes = $derived(Math.max(1, Math.round(status.autoLockSecs / 60)));
 </script>
 
 <svelte:window onkeydown={onGlobalKey} />
 
-{#snippet navItem(f: Filter, icon: IconName, label: string)}
-  <button class="nav" class:active={isActive(f)} onclick={() => (filter = f)}>
-    <Icon name={icon} size={15} />
+{#snippet navItem(icon: IconName, label: string, active: boolean, onclick: () => void, badge = 0, title = "")}
+  <button class="nav" class:active {onclick} {title} aria-current={active ? "page" : undefined}>
+    <Icon name={icon} size={17} />
     <span class="label">{label}</span>
-    <span class="count">{count(f) || ""}</span>
+    {#if badge}<span class="badge">{badge}</span>{/if}
   </button>
 {/snippet}
 
+{#snippet table(home: boolean)}
+  <EntryTable
+    entries={home ? recent : listed}
+    title={home ? "Your vault" : scopeTitle[scope]}
+    hint={home ? "Recently changed items. Click one to view, copy or edit it." : scopeHint[scope]}
+    bind:kind={kindTab}
+    bind:tag={tagTab}
+    limit={home ? 6 : null}
+    {selectedId}
+    {loaded}
+    emptyVault={entries.length === 0}
+    {query}
+    onOpen={open}
+    onCopy={copyRow}
+    onEdit={edit}
+    onFavorite={toggleFavorite}
+    onDelete={askDelete}
+    onNew={startNew}
+    onViewAll={() => go("items")}
+  />
+{/snippet}
+
+{#snippet homeTable()}{@render table(true)}{/snippet}
+
 <div class="shell">
-  <aside class="sidebar">
+  <aside class="sidebar glass">
     <div class="brand">
-      <span class="mark"><Icon name="shield" size={16} /></span>
-      HideOS
+      <span class="mark"><Icon name="shield" size={18} /></span>
+      <span class="brand-text">
+        <span class="name">HideOS</span>
+        <span class="tag">Secure vault</span>
+      </span>
     </div>
 
     <nav>
-      {@render navItem({ type: "all" }, "layers", "All items")}
-      {@render navItem({ type: "favorites" }, "star", "Favorites")}
-      {@render navItem({ type: "security" }, "shield", "Security")}
-      {#if count({ type: "expiring" })}
-        {@render navItem({ type: "expiring" }, "alert", "Expiring soon")}
-      {/if}
-
-      <div class="section">Types</div>
-      {#each KINDS as k (k.kind)}
-        {@render navItem({ type: "kind", kind: k.kind }, k.icon, k.plural)}
-      {/each}
-
-      <div class="section">Developer</div>
-      {@render navItem({ type: "profiles" }, "terminal", "Profiles")}
-
-      {#if tags.length}
-        <div class="section">Tags</div>
-        {#each tags as tag (tag)}
-          {@render navItem({ type: "tag", tag }, "tag", tag)}
-        {/each}
-      {/if}
+      {@render navItem("grid", "Home", isNav("home"), () => go("home"))}
+      {@render navItem("layers", "All items", isNav("items", "all"), () => go("items", "all"))}
+      {@render navItem("star", "Favorites", isNav("items", "favorites"), () => go("items", "favorites"))}
+      {@render navItem("clock", "Expiring soon", isNav("items", "expiring"), () => go("items", "expiring"), count("expiring"))}
+      {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
+      {@render navItem("shield", "Security", isNav("security"), () => go("security"))}
+      <div class="sep"></div>
+      {@render navItem("dice", "Generator", false, () => (showGenerator = true), 0, "Ctrl+G")}
+      {@render navItem("settings", "Settings", false, () => (settings = { backup: false }))}
     </nav>
 
-    <div class="sidebar-foot">
-      <button class="nav" onclick={() => (showGenerator = true)} title="Ctrl+G">
-        <Icon name="dice" size={15} /><span class="label">Generator</span>
+    <div class="promo">
+      <span class="tile raised round" style:--c="var(--warn)"><Icon name="crown" size={15} /></span>
+      <p class="promo-title">Back up your vault</p>
+      <p class="promo-text">Keep an encrypted copy somewhere safe, like a USB stick.</p>
+      <button class="btn soft pill small" onclick={() => (settings = { backup: true })}>
+        Back up <Icon name="arrow-right" size={13} />
       </button>
-      <button class="nav" onclick={() => (showSettings = true)}>
-        <Icon name="settings" size={15} /><span class="label">Settings</span>
-      </button>
-      <button class="nav" onclick={lock} title="Ctrl+L">
-        <Icon name="lock" size={15} /><span class="label">Lock</span>
-      </button>
+    </div>
+
+    <div class="me">
+      <span class="me-avatar"><Icon name="user" size={16} /></span>
+      <span class="me-text">
+        <span class="me-name">My vault</span>
+        <span class="me-sub">Locks after {lockMinutes} min idle</span>
+      </span>
+      <button class="icon-btn" onclick={lock} title="Lock (Ctrl+L)" aria-label="Lock"><Icon name="lock" size={16} /></button>
     </div>
   </aside>
 
-  {#if filter.type === "profiles"}
-    <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
-  {:else if filter.type === "security"}
-    <SecurityView
-      {entries}
-      onError={handle}
-      onEntriesChanged={load}
-      onOpen={(id) => {
-        filter = { type: "all" };
-        query = "";
-        select(id);
-      }}
-    />
-  {:else}
-  <section class="list-pane">
-    <header class="list-head">
-      <div class="search">
-        <Icon name="search" size={15} />
+  <main>
+    <header class="topbar">
+      <div class="search glass">
+        <Icon name="search" size={17} />
         <input
           bind:this={searchEl}
           bind:value={query}
+          oninput={onSearchInput}
           onkeydown={onSearchKey}
-          placeholder="Search"
+          placeholder="Search by name, username, provider or tag…"
           spellcheck="false"
           aria-label="Search entries"
         />
         <kbd>Ctrl F</kbd>
       </div>
-      <div class="new-wrap">
+
+      <div class="pop-wrap">
         <button
-          class="btn primary new"
+          class="round-btn"
+          onclick={(e) => {
+            e.stopPropagation();
+            bellOpen = !bellOpen;
+            newMenuOpen = false;
+          }}
+          aria-label="Notifications"
+          aria-expanded={bellOpen}
+        >
+          <Icon name="bell" size={18} />
+          {#if dueEntries.length}<span class="dot"></span>{/if}
+        </button>
+        {#if bellOpen}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div class="popover notes" onclick={(e) => e.stopPropagation()}>
+            <p class="pop-title">Notifications</p>
+            {#each dueEntries as e (e.id)}
+              {@const st = expiryStatus(e.expiresAt)}
+              <button
+                class="note"
+                onclick={() => {
+                  bellOpen = false;
+                  open(e.id);
+                }}
+              >
+                <span class="tile raised round" style:--c="var(--kind-{e.kind})"><Icon name={kindInfo(e.kind).icon} size={14} /></span>
+                <span class="note-text">
+                  <span class="note-title">{e.title}</span>
+                  <span class="note-sub">{st.tone === "danger" ? "Has expired. Rotate it and update the entry." : "Expires soon. Create a replacement."}</span>
+                </span>
+                <span class="chip {st.tone}">{st.label}</span>
+              </button>
+            {:else}
+              <p class="pop-empty"><Icon name="check" size={14} /> You're all caught up.</p>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <button class="round-btn" onclick={() => (showHelp = true)} aria-label="Keyboard shortcuts">
+        <Icon name="help" size={18} />
+      </button>
+
+      <div class="pop-wrap">
+        <button
+          class="btn primary pill big"
           onclick={(e) => {
             e.stopPropagation();
             newMenuOpen = !newMenuOpen;
+            bellOpen = false;
           }}
           aria-haspopup="menu"
           aria-expanded={newMenuOpen}
         >
-          <Icon name="plus" size={15} /> New
+          <Icon name="plus" size={16} /> New entry
         </button>
         {#if newMenuOpen}
-          <div class="menu" role="menu">
+          <div class="popover menu" role="menu">
             {#each KINDS as k (k.kind)}
               <button role="menuitem" onclick={() => startNew(k.kind)}>
-                <span class="avatar sm" style:--c="var(--kind-{k.kind})"><Icon name={k.icon} size={13} /></span>
+                <span class="tile raised round sm" style:--c="var(--kind-{k.kind})"><Icon name={k.icon} size={13} /></span>
                 {k.label}
               </button>
             {/each}
@@ -439,89 +541,47 @@
       </div>
     </header>
 
-    <div class="list-title">
-      {filterTitle}
-      <span>{visible.length}</span>
-    </div>
-
-    <div class="list" role="listbox" aria-label="Entries">
-      {#each visible as e (e.id)}
-        {@const days = daysUntil(e.expiresAt)}
-        <button
-          class="item"
-          class:selected={e.id === selectedId}
-          data-id={e.id}
-          role="option"
-          aria-selected={e.id === selectedId}
-          onclick={() => select(e.id)}
-        >
-          <span class="avatar" style:--c="var(--kind-{e.kind})"><Icon name={kindInfo(e.kind).icon} size={16} /></span>
-          <span class="text">
-            <span class="title">
-              {e.title}
-              {#if e.favorite}<span class="fav"><Icon name="star" size={11} /></span>{/if}
-            </span>
-            <span class="sub">
-              {#if e.hasTotp && e.kind !== "totp"}<span class="has-2fa" title="Has 2FA">2FA</span>{/if}
-              {e.subtitle || kindInfo(e.kind).label}
-            </span>
-          </span>
-          {#if days !== null && days <= EXPIRING_SOON_DAYS}
-            <span class="chip" class:danger={days < 0} class:warn={days >= 0}>
-              {days < 0 ? "Expired" : days === 0 ? "Today" : `${days}d`}
-            </span>
-          {/if}
-        </button>
+    <div class="content" class:fill={view === "profiles"}>
+      {#if view === "home"}
+        <Dashboard
+          {entries}
+          {report}
+          table={homeTable}
+          onOpen={open}
+          onNew={startNew}
+          onImport={() => (showImport = true)}
+          onGenerator={() => (showGenerator = true)}
+          onShowItems={(s) => go("items", s)}
+          onShowSecurity={() => go("security")}
+          onShowProfiles={() => go("profiles")}
+        />
+      {:else if view === "items"}
+        {@render table(false)}
+      {:else if view === "profiles"}
+        <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
       {:else}
-        {#if loaded && entries.length === 0}
-          <div class="empty">
-            <p class="empty-title">Your vault is empty</p>
-            <p>Add the first thing you want to keep safe.</p>
-            <div class="starters">
-              {#each KINDS.slice(0, 3) as k (k.kind)}
-                <button class="btn small" onclick={() => startNew(k.kind)}>
-                  <Icon name={k.icon} size={14} /> {k.label}
-                </button>
-              {/each}
-            </div>
-          </div>
-        {:else if loaded}
-          <div class="empty"><p>No matches{query ? ` for “${query}”` : ""}.</p></div>
-        {/if}
-      {/each}
+        <SecurityView {entries} onError={handle} onEntriesChanged={load} onOpen={open} />
+      {/if}
     </div>
-  </section>
-
-  <section class="detail-pane">
-    {#if detail}
-      <EntryDetail
-        {detail}
-        onCopy={copy}
-        onCopyText={copyText}
-        onReveal={reveal}
-        onEdit={() => detail && (form = { kind: detail.kind, entry: detail })}
-        onDelete={() => (confirmDelete = detail)}
-        onFavorite={toggleFavorite}
-        {templates}
-        onManage={manage}
-        onChanged={load}
-      />
-    {:else}
-      <div class="placeholder">
-        <Icon name="shield" size={40} />
-        <p>Select an item to see its details</p>
-        <dl>
-          <dt><kbd>Ctrl N</kbd></dt><dd>New entry</dd>
-          <dt><kbd>↑ ↓</kbd></dt><dd>Move through the list</dd>
-          <dt><kbd>Enter</kbd></dt><dd>Copy the selected secret</dd>
-          <dt><kbd>Ctrl G</kbd></dt><dd>Password generator</dd>
-          <dt><kbd>Ctrl L</kbd></dt><dd>Lock</dd>
-        </dl>
-      </div>
-    {/if}
-  </section>
-  {/if}
+  </main>
 </div>
+
+{#if drawerOpen && detail}
+  <Drawer label={detail.title} onClose={() => (drawerOpen = false)}>
+    <EntryDetail
+      {detail}
+      onCopy={copy}
+      onCopyText={copyText}
+      onReveal={reveal}
+      onEdit={() => detail && edit(detail.id)}
+      onDelete={() => (confirmDelete = detail)}
+      onFavorite={() => detail && toggleFavorite(detail.id)}
+      {templates}
+      onManage={manage}
+      onChanged={load}
+    />
+  </Drawer>
+{/if}
 
 {#if form}
   {#key form}
@@ -542,14 +602,15 @@
   </Modal>
 {/if}
 
-{#if showSettings}
+{#if settings}
   <Settings
     {status}
-    onClose={() => (showSettings = false)}
+    startBackup={settings.backup}
+    onClose={() => (settings = null)}
     onCopyText={copyText}
     onError={handle}
     onImport={() => {
-      showSettings = false;
+      settings = null;
       showImport = true;
     }}
   />
@@ -557,6 +618,21 @@
 
 {#if showImport}
   <ImportDialog onClose={() => (showImport = false)} onImported={load} />
+{/if}
+
+{#if showHelp}
+  <Modal title="Keyboard shortcuts" onClose={() => (showHelp = false)} width={400}>
+    <dl class="keys">
+      <dt><kbd>Ctrl F</kbd></dt><dd>Search</dd>
+      <dt><kbd>↑ ↓</kbd></dt><dd>Move through the list while searching</dd>
+      <dt><kbd>Enter</kbd></dt><dd>Copy the highlighted item's secret</dd>
+      <dt><kbd>Ctrl N</kbd></dt><dd>New entry</dd>
+      <dt><kbd>Ctrl G</kbd></dt><dd>Password generator</dd>
+      <dt><kbd>Ctrl L</kbd></dt><dd>Lock</dd>
+      <dt><kbd>Ctrl Shift Space</kbd></dt><dd>Quick search from anywhere</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Close a panel or dialog</dd>
+    </dl>
+  </Modal>
 {/if}
 
 {#if confirmDelete}
@@ -575,8 +651,10 @@
 <style>
   .shell {
     display: grid;
-    grid-template-columns: 216px minmax(280px, 340px) 1fr;
+    grid-template-columns: 236px minmax(0, 1fr);
+    gap: 18px;
     height: 100vh;
+    padding: 16px;
   }
 
   /* Sidebar */
@@ -584,65 +662,78 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 14px 10px 10px;
-    background: var(--surface-2);
-    border-right: 1px solid var(--border);
+    padding: 20px 14px 14px;
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 2px 8px 14px;
-    font-weight: 700;
-    font-size: 15px;
-    letter-spacing: -0.01em;
+    gap: 11px;
+    padding: 0 8px 22px;
   }
   .mark {
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: var(--accent);
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 12px;
     color: var(--accent-text);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 75%, #fff), var(--accent));
+    box-shadow: var(--glow);
+  }
+  .brand-text {
+    display: grid;
+    line-height: 1.2;
+  }
+  .name {
+    font-weight: 750;
+    font-size: 16px;
+    letter-spacing: -0.015em;
+  }
+  .brand-text .tag {
+    color: var(--muted);
+    font-size: 12px;
   }
   nav {
     flex: 1;
+    min-height: 0;
     overflow: auto;
     display: grid;
     align-content: start;
-    gap: 1px;
+    gap: 4px;
   }
-  .section {
-    padding: 14px 10px 5px;
-    color: var(--muted);
-    font-size: 11px;
-    font-weight: 650;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+  .sep {
+    height: 1px;
+    margin: 8px 10px;
+    background: var(--border);
   }
   .nav {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
     width: 100%;
-    height: 32px;
-    padding: 0 10px;
+    height: 42px;
+    padding: 0 14px;
     border: 0;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     background: transparent;
     color: var(--text-2);
+    font-weight: 500;
     text-align: left;
     cursor: pointer;
+    transition:
+      background var(--speed) var(--ease),
+      color var(--speed) var(--ease);
   }
   .nav:hover {
-    background: var(--surface-hover);
+    background: color-mix(in srgb, var(--surface-hover) 70%, transparent);
     color: var(--text);
   }
   .nav.active {
-    background: var(--accent-soft);
+    background: linear-gradient(90deg, var(--accent-soft), color-mix(in srgb, var(--accent-soft) 55%, transparent));
     color: var(--accent);
-    font-weight: 600;
+    font-weight: 650;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
   }
   .nav .label {
     flex: 1;
@@ -650,46 +741,96 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .nav .count {
+
+  .promo {
+    display: grid;
+    justify-items: start;
+    gap: 4px;
+    margin: 12px 0 12px;
+    padding: 16px;
+    border: 1px solid var(--glass-edge);
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(120px 90px at 100% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%),
+      color-mix(in srgb, var(--surface) 90%, transparent);
+    box-shadow: var(--card-shadow);
+  }
+  .promo-title {
+    margin: 8px 0 0;
+    font-weight: 650;
+    font-size: 13.5px;
+  }
+  .promo-text {
+    margin: 0 0 8px;
     color: var(--muted);
     font-size: 12px;
-    font-variant-numeric: tabular-nums;
   }
-  .sidebar-foot {
-    display: grid;
-    gap: 1px;
-    padding-top: 8px;
+  .me {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 4px 0 6px;
     border-top: 1px solid var(--border);
   }
+  .me-avatar {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    color: var(--accent);
+    background: linear-gradient(150deg, var(--surface), var(--accent-soft));
+    box-shadow: inset 0 0 0 1px var(--glass-edge), var(--shadow-sm);
+  }
+  .me-text {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    line-height: 1.25;
+  }
+  .me-name {
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .me-sub {
+    color: var(--muted);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
-  /* List */
-  .list-pane {
+  /* Main column */
+  main {
     display: flex;
     flex-direction: column;
+    gap: 16px;
+    min-width: 0;
     min-height: 0;
-    background: var(--surface);
-    border-right: 1px solid var(--border);
   }
-  .list-head {
+  .topbar {
     display: flex;
-    gap: 8px;
-    padding: 12px 12px 8px;
+    align-items: center;
+    gap: 12px;
   }
   .search {
     flex: 1;
+    max-width: 640px;
+    margin-right: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
-    height: 34px;
-    padding: 0 10px;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
+    gap: 10px;
+    height: 46px;
+    padding: 0 16px 0 18px;
+    border-radius: var(--radius-pill);
     color: var(--muted);
   }
   .search:focus-within {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    box-shadow:
+      0 0 0 4px var(--ring),
+      var(--card-shadow);
   }
   .search input {
     flex: 1;
@@ -699,32 +840,43 @@
     background: transparent;
     color: var(--text);
   }
+  .search input::placeholder {
+    color: var(--muted);
+  }
   kbd {
-    padding: 1px 5px;
+    padding: 1px 6px;
     border: 1px solid var(--border);
     border-bottom-width: 2px;
-    border-radius: 5px;
+    border-radius: 6px;
+    background: var(--surface);
     color: var(--muted);
     font: 11px var(--font);
     white-space: nowrap;
   }
-  .new-wrap {
+
+  .pop-wrap {
     position: relative;
   }
-  .new {
-    padding: 0 12px;
-  }
-  .menu {
+  .popover {
     position: absolute;
     right: 0;
-    top: 40px;
-    z-index: 20;
-    width: 190px;
-    padding: 5px;
+    top: calc(100% + 8px);
+    z-index: 30;
+    padding: 6px;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     box-shadow: var(--shadow);
+    animation: drop 0.14s var(--ease);
+  }
+  @keyframes drop {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+  .menu {
+    width: 200px;
   }
   .menu button {
     display: flex;
@@ -741,143 +893,138 @@
   .menu button:hover {
     background: var(--surface-hover);
   }
-  .list-title {
-    display: flex;
-    justify-content: space-between;
-    padding: 6px 18px 6px;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .list {
-    flex: 1;
+  .notes {
+    width: 340px;
+    max-height: 420px;
     overflow: auto;
-    padding: 0 8px 12px;
   }
-  .item {
+  .pop-title {
+    margin: 6px 10px 6px;
+    font-weight: 650;
+  }
+  .pop-empty {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 6px;
+    margin: 4px 10px 10px;
+    color: var(--ok);
+    font-size: 13px;
+  }
+  .note {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     width: 100%;
-    padding: 8px 10px;
+    padding: 8px;
     border: 0;
     border-radius: var(--radius);
     background: transparent;
     text-align: left;
     cursor: pointer;
   }
-  .item:hover {
+  .note:hover {
     background: var(--surface-2);
   }
-  .item.selected {
-    background: var(--accent-soft);
-  }
-  .avatar {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    color: var(--c);
-    background: color-mix(in srgb, var(--c) 14%, transparent);
-  }
-  .avatar.sm {
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-  }
-  .text {
+  .note-text {
     flex: 1;
     min-width: 0;
     display: grid;
   }
-  .title,
-  .sub {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .title {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-weight: 550;
-  }
-  .fav {
-    display: inline-flex;
-    color: var(--warn);
-  }
-  .fav :global(svg) {
-    fill: currentColor;
-  }
-  .sub {
-    color: var(--muted);
-    font-size: 12.5px;
-  }
-  .has-2fa {
-    margin-right: 4px;
-    padding: 0 4px;
-    border-radius: 4px;
-    background: var(--surface-hover);
-    color: var(--text-2);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-  }
-  .empty {
-    padding: 36px 16px;
-    text-align: center;
-    color: var(--muted);
-  }
-  .empty p {
-    margin: 4px 0;
-  }
-  .empty-title {
-    color: var(--text);
+  .note-title {
     font-weight: 600;
+    font-size: 13px;
   }
-  .starters {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-    margin-top: 14px;
+  .note-sub {
+    color: var(--muted);
+    font-size: 11.5px;
   }
 
-  /* Detail */
-  .detail-pane {
-    min-width: 0;
+  .content {
+    flex: 1;
     min-height: 0;
     overflow: auto;
-    background: var(--bg);
+    /* Room for card shadows, which a scroll container would otherwise clip. */
+    margin: -6px -10px -16px;
+    padding: 6px 10px 24px;
   }
-  .placeholder {
-    height: 100%;
-    display: grid;
-    place-content: center;
-    justify-items: center;
-    gap: 10px;
-    color: var(--muted);
+  .content.fill {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
-  .placeholder p {
-    margin: 0 0 8px;
+  .content.fill > :global(*) {
+    flex: 1;
+    min-height: 0;
   }
-  .placeholder dl {
-    display: grid;
-    grid-template-columns: auto auto;
-    gap: 7px 12px;
-    margin: 0;
-    font-size: 12.5px;
-  }
-  .placeholder dt {
-    text-align: right;
-  }
-  .placeholder dd {
-    margin: 0;
-  }
+
   .confirm {
     margin: 0;
     color: var(--text-2);
+  }
+  .keys {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 10px 14px;
+    margin: 0;
+    font-size: 13px;
+  }
+  .keys dt {
+    text-align: right;
+  }
+  .keys dd {
+    margin: 0;
+    color: var(--text-2);
+  }
+
+  /* Short windows: the nav needs the room more than the backup nudge. */
+  @media (max-height: 800px) {
+    .promo {
+      display: none;
+    }
+    .nav {
+      height: 38px;
+    }
+  }
+
+  /* Narrow windows: icon-only sidebar. */
+  @media (max-width: 1040px) {
+    .shell {
+      grid-template-columns: 76px minmax(0, 1fr);
+      gap: 14px;
+      padding: 12px;
+    }
+    .sidebar {
+      padding: 16px 10px 12px;
+      align-items: center;
+    }
+    .brand {
+      padding: 0 0 18px;
+    }
+    .brand-text,
+    .nav .label,
+    .promo,
+    .me-text,
+    .me-avatar {
+      display: none;
+    }
+    .nav {
+      position: relative;
+      justify-content: center;
+      width: 48px;
+      padding: 0;
+    }
+    .nav .badge {
+      position: absolute;
+      top: 2px;
+      right: 0;
+      transform: scale(0.85);
+    }
+    .me {
+      justify-content: center;
+      padding: 10px 0 0;
+    }
+    .search kbd {
+      display: none;
+    }
   }
 </style>

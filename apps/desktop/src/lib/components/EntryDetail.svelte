@@ -6,6 +6,7 @@
     EXPIRING_SOON_DAYS,
     fieldKey,
     kindInfo,
+    relativeTime,
     templateFor,
     type CustomField,
     type EntryDetail,
@@ -119,16 +120,7 @@
 
   const fmtDate = (iso: string) =>
     new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-  function relative(iso: string) {
-    const minutes = Math.round((new Date(iso).getTime() - Date.now()) / 60_000);
-    if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
-    const hours = Math.round(minutes / 60);
-    if (Math.abs(hours) < 24) return rtf.format(hours, "hour");
-    const d = Math.round(hours / 24);
-    if (Math.abs(d) < 30) return rtf.format(d, "day");
-    return fmtDate(iso);
-  }
+  const relative = relativeTime;
 </script>
 
 {#snippet secretRow(label: string, field: SecretField, multiline = false)}

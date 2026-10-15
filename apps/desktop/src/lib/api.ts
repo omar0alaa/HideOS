@@ -452,7 +452,9 @@ export type IconName =
   | "search" | "plus" | "x" | "copy" | "eye" | "eye-off" | "lock" | "key" | "user"
   | "star" | "trash" | "pencil" | "shield" | "dice" | "settings" | "clock" | "file"
   | "terminal" | "globe" | "smartphone" | "tag" | "layers" | "ticket" | "alert"
-  | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard";
+  | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard" | "grid" | "bell"
+  | "help" | "chevron-right" | "chevron-down" | "more" | "arrow-up" | "arrow-right" | "trending"
+  | "download" | "archive" | "sparkles" | "crown" | "activity";
 
 /** Days until `iso` (negative when past), or null. */
 export function daysUntil(iso: string | null): number | null {
@@ -461,3 +463,50 @@ export function daysUntil(iso: string | null): number | null {
 }
 
 export const EXPIRING_SOON_DAYS = 14;
+
+const fmtShortDate = (iso: string) =>
+  new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+
+/** "5 minutes ago", "in 3 days", or a date once it's a month or more away. */
+export function relativeTime(iso: string): string {
+  const minutes = Math.round((new Date(iso).getTime() - Date.now()) / 60_000);
+  if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
+  const hours = Math.round(minutes / 60);
+  if (Math.abs(hours) < 24) return rtf.format(hours, "hour");
+  const d = Math.round(hours / 24);
+  if (Math.abs(d) < 30) return rtf.format(d, "day");
+  return fmtShortDate(iso);
+}
+
+/** What "copy" means for a kind of entry, for row menus and shortcuts. */
+export function primaryCopy(kind: Kind): { field: SecretField; label: string } {
+  switch (kind) {
+    case "password":
+      return { field: "primary", label: "Password" };
+    case "api_key":
+      return { field: "primary", label: "API key" };
+    case "token":
+      return { field: "primary", label: "Token" };
+    case "totp":
+      return { field: "code", label: "Code" };
+    case "note":
+      return { field: "primary", label: "Note" };
+  }
+}
+
+/** Where an entry stands on expiry, for status badges. */
+export function expiryStatus(expiresAt: string | null): { label: string; tone: "ok" | "warn" | "danger" } {
+  const d = daysUntil(expiresAt);
+  if (d === null || d > EXPIRING_SOON_DAYS) return { label: "Active", tone: "ok" };
+  if (d < 0) return { label: "Expired", tone: "danger" };
+  if (d === 0) return { label: "Due today", tone: "warn" };
+  return { label: `${d}d left`, tone: "warn" };
+}
+
+/** Lower-cases a label for use mid-sentence, keeping acronyms: "API key", "2FA secret". */
+export const inSentence = (label: string) =>
+  label
+    .split(" ")
+    .map((w) => (/^[A-Z0-9]{2,}$/.test(w) ? w : w.toLowerCase()))
+    .join(" ");

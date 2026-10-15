@@ -22,7 +22,8 @@
    Shape, type and motion. These are preset-independent.
    -------------------------------------------------------------------------- */
 :root {
-  --radius-lg: 16px; /* cards, modals, big panels */
+  --radius-xl: 22px; /* page-level floating panels: sidebar, dashboard cards */
+  --radius-lg: 18px; /* cards, modals, big panels */
   --radius: 12px; /* list rows, menus, icon tiles */
   --radius-sm: 10px; /* buttons, inputs, icon buttons */
   --radius-pill: 999px; /* chips, badges, toasts */
@@ -35,6 +36,37 @@
 
   /* Soft halo used by focus states, derived from whichever accent is active. */
   --ring: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* Glass: the bright rim on floating cards and the accent-tinted shadow under
+   them, plus the page canvas (two soft accent clouds over the preset's
+   background). Declared with the presets' selectors so var(--accent) resolves
+   to the active preset. Dark mode swaps rim and shadow below. */
+:root,
+:root[data-theme] {
+  --glass: color-mix(in srgb, var(--surface) 84%, transparent);
+  --glass-edge: rgb(255 255 255 / 0.8);
+  --card-shadow:
+    0 1px 2px rgb(16 24 48 / 0.04),
+    0 14px 34px -16px color-mix(in srgb, var(--accent) 30%, rgb(16 24 48 / 0.35));
+  --glow: 0 8px 20px -8px color-mix(in srgb, var(--accent) 70%, transparent);
+  /* Fills for charts and meters: brighter than the text-safe status colours. */
+  --chart-ok: #20c18e;
+  --chart-warn: #f4b63f;
+  --chart-danger: #f06478;
+  --canvas:
+    radial-gradient(1100px 620px at 88% -12%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%),
+    radial-gradient(900px 640px at -8% 108%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 70%),
+    var(--bg);
+}
+:root[data-mode="dark"] {
+  --glass: color-mix(in srgb, var(--surface) 88%, transparent);
+  --glass-edge: rgb(255 255 255 / 0.06);
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 16px 36px -18px rgb(0 0 0 / 0.8);
+  --glow: 0 8px 22px -10px color-mix(in srgb, var(--accent) 60%, transparent);
+  --chart-ok: #4fd8a4;
+  --chart-warn: #f2c160;
+  --chart-danger: #f47b8b;
 }
 
 /* Native scrollbars, form controls and the window chrome follow the resolved
@@ -474,11 +506,15 @@
   box-sizing: border-box;
 }
 
+html {
+  background: var(--bg);
+}
+
 html,
 body {
   margin: 0;
   height: 100%;
-  background: var(--bg);
+  background: var(--canvas);
   color: var(--text);
   font: 14px/1.45 var(--font);
   -webkit-font-smoothing: antialiased;
@@ -523,6 +559,46 @@ button {
   box-shadow: var(--shadow-sm);
 }
 
+/* The frosted panel the main layout is built from: sidebar, dashboard cards. */
+.glass {
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(18px) saturate(1.15);
+}
+
+/* Card heading: a title with an optional one-line hint under it. */
+.card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+}
+.card-hint {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* "View all ->" style text link. */
+.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 /* The pastel icon square. Set --c to a --kind-* colour (or leave it for accent). */
 .tile {
   flex: none;
@@ -547,6 +623,24 @@ button {
 .tile.solid {
   color: var(--accent-text);
   background: var(--c, var(--accent));
+}
+.tile.round {
+  border-radius: var(--radius-pill);
+}
+.tile.xl {
+  width: 40px;
+  height: 40px;
+}
+/* A tile that sits up off the card, like a soft icon bubble. */
+.tile.raised {
+  background: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--c, var(--accent)) 8%, var(--surface)),
+    color-mix(in srgb, var(--c, var(--accent)) 20%, var(--surface))
+  );
+  box-shadow:
+    inset 0 0 0 1px var(--glass-edge),
+    0 6px 14px -8px color-mix(in srgb, var(--c, var(--accent)) 55%, transparent);
 }
 
 /* -----------------------------------------------------------------------------
@@ -587,20 +681,36 @@ button {
 }
 
 .btn.primary {
-  background: var(--accent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent) 60%);
   border-color: transparent;
   color: var(--accent-text);
   font-weight: 600;
   box-shadow:
     0 1px 2px color-mix(in srgb, var(--accent) 35%, transparent),
-    0 6px 16px -8px color-mix(in srgb, var(--accent) 65%, transparent);
+    var(--glow);
 }
 .btn.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: linear-gradient(135deg, var(--accent), var(--accent-hover));
   border-color: transparent;
   box-shadow:
     0 1px 2px color-mix(in srgb, var(--accent) 40%, transparent),
-    0 10px 22px -8px color-mix(in srgb, var(--accent) 70%, transparent);
+    0 12px 26px -10px color-mix(in srgb, var(--accent) 75%, transparent);
+}
+
+.btn.pill {
+  border-radius: var(--radius-pill);
+}
+.btn.big {
+  height: 42px;
+  padding: 0 20px;
+}
+
+/* Secondary call to action on tinted cards. */
+.btn.soft {
+  border-color: var(--glass-edge);
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .btn.danger {
@@ -658,6 +768,51 @@ button {
 }
 .icon-btn.on {
   color: var(--warn);
+}
+
+/* Floating circular icon button (top bar, row actions). */
+.round-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-pill);
+  background: var(--glass);
+  color: var(--text-2);
+  box-shadow: var(--card-shadow);
+  cursor: pointer;
+  transition:
+    color var(--speed) var(--ease),
+    transform var(--speed) var(--ease);
+}
+.round-btn:hover {
+  color: var(--accent);
+  transform: translateY(-1px);
+}
+.round-btn.sm {
+  width: 30px;
+  height: 30px;
+  background: var(--surface-2);
+  border-color: var(--border);
+  box-shadow: none;
+}
+.round-btn.sm:hover {
+  transform: none;
+  background: var(--surface-hover);
+}
+/* Unread dot in the corner. */
+.round-btn .dot {
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 2px var(--surface);
 }
 
 /* -----------------------------------------------------------------------------
@@ -753,6 +908,65 @@ textarea.input {
 .chip.accent {
   background: var(--accent-soft);
   color: var(--accent);
+}
+/* Table status badge: a roomier chip. */
+.chip.status {
+  height: 24px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+/* Count bubble on a nav item. */
+.badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--warn);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Segmented filter pills: "All (9)  Logins (2)  ...". */
+.pill-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pill-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    background var(--speed) var(--ease),
+    color var(--speed) var(--ease);
+}
+.pill-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.pill-tab.active {
+  border-color: transparent;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent) 60%);
+  color: var(--accent-text);
+  box-shadow: var(--glow);
+}
+.pill-tab .n {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
 }
 
 .error-text {

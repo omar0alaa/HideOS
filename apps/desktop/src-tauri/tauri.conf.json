@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HideOS",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "identifier": "com.hideos.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -13,8 +13,8 @@
     "windows": [
       {
         "title": "HideOS",
-        "width": 1120,
-        "height": 740,
+        "width": 1280,
+        "height": 820,
         "minWidth": 820,
         "minHeight": 560,
         "center": true

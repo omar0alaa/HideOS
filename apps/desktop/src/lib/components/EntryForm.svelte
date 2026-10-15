@@ -4,6 +4,7 @@
     api,
     detectTemplate,
     KINDS,
+    inSentence,
     kindInfo,
     MAX_CUSTOM_FIELDS,
     templateFor,
@@ -250,7 +251,7 @@
   }
 </script>
 
-<Modal title={editing ? `Edit ${kindInfo(kind).label.toLowerCase()}` : `New ${kindInfo(kind).label.toLowerCase()}`} {onClose} width={540}>
+<Modal title={editing ? `Edit ${inSentence(kindInfo(kind).label)}` : `New ${inSentence(kindInfo(kind).label)}`} {onClose} width={540}>
   <form id="entry-form" class="form" onsubmit={submit}>
     {#if !editing}
       <div class="kinds" role="radiogroup" aria-label="Type">

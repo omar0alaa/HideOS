@@ -20,12 +20,15 @@
     onCopyText,
     onError,
     onImport,
+    startBackup = false,
   }: {
     status: Status;
     onClose: () => void;
     onCopyText: (value: string, label: string) => void;
     onError: (e: unknown) => void;
     onImport: () => void;
+    /** Open with the backup form already showing. */
+    startBackup?: boolean;
   } = $props();
 
   let current = $state("");
@@ -39,7 +42,8 @@
   let hotkey = $state<HotkeyStatus | null>(null);
   let hello = $state<HelloStatus | null>(null);
   let helloBusy = $state(false);
-  let backupOpen = $state(false);
+  // svelte-ignore state_referenced_locally
+  let backupOpen = $state(startBackup);
   let backupPw = $state("");
   let backupPw2 = $state("");
   let backupBusy = $state(false);

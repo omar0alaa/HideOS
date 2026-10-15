@@ -76,7 +76,7 @@
 </script>
 
 <main>
-  <form class="card" onsubmit={submit}>
+  <form class="card glass" onsubmit={submit}>
     <div class="logo"><Icon name="shield" size={28} /></div>
     <h1>{creating ? "Create your vault" : "Unlock HideOS"}</h1>
     <p class="lead">
@@ -162,18 +162,15 @@
     place-items: center;
     padding: 24px;
     background:
-      radial-gradient(1200px 500px at 50% -10%, var(--accent-soft), transparent 60%),
-      var(--bg);
+      radial-gradient(900px 480px at 50% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 65%),
+      var(--canvas);
   }
   .card {
     width: 380px;
     display: grid;
     gap: 16px;
-    padding: 32px 28px 22px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    box-shadow: var(--shadow);
+    padding: 36px 32px 24px;
+    background: color-mix(in srgb, var(--surface) 90%, transparent);
   }
   .logo {
     width: 52px;
@@ -181,9 +178,10 @@
     display: grid;
     place-items: center;
     margin: 0 auto 2px;
-    border-radius: 14px;
-    background: var(--accent);
+    border-radius: 16px;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 75%, #fff), var(--accent));
     color: var(--accent-text);
+    box-shadow: var(--glow);
   }
   h1 {
     margin: 0;

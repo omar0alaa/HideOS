@@ -184,7 +184,7 @@
 </script>
 
 <div class="pane">
-  <section class="list-col">
+  <section class="list-col glass">
     <header>
       <h2>Profiles</h2>
       <button class="btn primary small" onclick={() => (creating = !creating)}>
@@ -203,7 +203,7 @@
     <div class="list">
       {#each profiles as p (p.id)}
         <button class="item" class:selected={p.id === selectedId} onclick={() => select(p.id)}>
-          <span class="avatar"><Icon name="terminal" size={15} /></span>
+          <span class="tile raised round avatar"><Icon name="terminal" size={16} /></span>
           <span class="text">
             <span class="title mono">{p.name}</span>
             <span class="sub">
@@ -225,7 +225,7 @@
     </div>
   </section>
 
-  <section class="editor">
+  <section class="editor glass">
     {#if selected}
       <div class="head">
         <label class="field grow">
@@ -345,23 +345,22 @@
 
 <style>
   .pane {
-    grid-column: 2 / 4;
     display: grid;
-    grid-template-columns: minmax(280px, 340px) 1fr;
+    grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+    gap: 18px;
     min-height: 0;
   }
   .list-col {
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background: var(--surface);
-    border-right: 1px solid var(--border);
+    overflow: hidden;
   }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 14px 10px 18px;
+    padding: 18px 16px 12px 20px;
   }
   h2 {
     margin: 0;
@@ -376,7 +375,7 @@
   .list {
     flex: 1;
     overflow: auto;
-    padding: 0 8px 12px;
+    padding: 0 10px 12px;
   }
   .item {
     display: flex;
@@ -397,17 +396,8 @@
     background: var(--accent-soft);
   }
   .avatar {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .item.selected .avatar {
-    background: var(--surface);
+    width: 38px;
+    height: 38px;
   }
   .text {
     flex: 1;
@@ -445,8 +435,7 @@
     display: grid;
     align-content: start;
     gap: 14px;
-    padding: 24px 32px 40px;
-    max-width: 820px;
+    padding: 24px 28px 32px;
   }
   .head {
     display: flex;

@@ -117,16 +117,16 @@
 
 {#snippet entryRow(entry: EntryRef, detail: string, toneClass = "")}
   <button class="row" onclick={() => onOpen(entry.id)}>
-    <span class="avatar" style:--c="var(--kind-{entry.kind})"><Icon name={kindInfo(entry.kind).icon} size={14} /></span>
+    <span class="tile raised round sm" style:--c="var(--kind-{entry.kind})"><Icon name={kindInfo(entry.kind).icon} size={13} /></span>
     <span class="title">{entry.title}</span>
     <span class="detail {toneClass}">{detail}</span>
   </button>
 {/snippet}
 
 {#snippet card(icon: IconName, title: string, hint: string, toneClass: string, body: Snippet)}
-  <section class="card">
+  <section class="card glass">
     <header class={toneClass}>
-      <span class="card-icon"><Icon name={icon} size={15} /></span>
+      <span class="tile raised round card-icon"><Icon name={icon} size={15} /></span>
       <div>
         <h3>{title}</h3>
         <p>{hint}</p>
@@ -138,8 +138,8 @@
 
 <div class="pane">
   <div class="inner">
-    <div class="head">
-      <div class="score {tone}">
+    <div class="head glass">
+      <div class="score {tone}" style:--p={report?.score ?? 0}>
         <span class="num">{report?.score ?? "–"}</span>
         <span class="of">/100</span>
       </div>
@@ -195,9 +195,9 @@
       {/if}
     {/if}
 
-    <section class="card online">
+    <section class="card glass online">
       <header>
-        <span class="card-icon"><Icon name="globe" size={15} /></span>
+        <span class="tile raised round card-icon"><Icon name="globe" size={15} /></span>
         <div>
           <h3>Online checks</h3>
           <p>These run only when you click, and only send what's described.</p>
@@ -259,42 +259,58 @@
 </div>
 
 <style>
-  .pane {
-    grid-column: 2 / 4;
-    min-height: 0;
-    overflow: auto;
-    background: var(--bg);
-  }
   .inner {
-    max-width: 820px;
     display: grid;
-    gap: 14px;
-    padding: 26px 32px 40px;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    align-items: start;
+    gap: 18px;
+  }
+  .head,
+  .online {
+    grid-column: 1 / -1;
   }
   .head {
     display: flex;
     align-items: center;
-    gap: 18px;
-    margin-bottom: 6px;
+    gap: 20px;
+    padding: 22px 26px;
+    background:
+      radial-gradient(420px 200px at 90% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%),
+      var(--glass);
   }
+  /* A ring gauge: the filled arc is the score. */
   .score {
+    --fill: var(--accent);
+    position: relative;
+    flex: none;
     display: flex;
     align-items: baseline;
     justify-content: center;
-    width: 84px;
-    height: 84px;
-    padding-top: 22px;
+    width: 92px;
+    height: 92px;
+    padding-top: 26px;
     border-radius: 50%;
-    border: 5px solid var(--border-strong);
+    background: conic-gradient(var(--fill) calc(var(--p) * 1%), var(--surface-hover) 0);
+  }
+  .score::before {
+    content: "";
+    position: absolute;
+    inset: 9px;
+    border-radius: 50%;
+    background: var(--surface);
+    box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.06);
+  }
+  .score > * {
+    position: relative;
   }
   .score.ok {
-    border-color: var(--ok);
+    --fill: var(--chart-ok);
   }
   .score.warn {
-    border-color: var(--warn);
+    --fill: var(--chart-warn);
   }
   .score.danger {
-    border-color: var(--danger);
+    --fill: var(--chart-danger);
   }
   .num {
     font-size: 26px;
@@ -309,46 +325,32 @@
   }
   h2 {
     margin: 0 0 3px;
-    font-size: 20px;
-    font-weight: 650;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
   }
   .head-text p {
     margin: 0;
     color: var(--text-2);
   }
   .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
     overflow: hidden;
   }
   .card header {
     display: flex;
+    align-items: center;
     gap: 12px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
-  }
-  .card-icon {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    background: var(--surface-2);
-    color: var(--text-2);
+    padding: 16px 18px 12px;
   }
   header.danger .card-icon {
-    background: var(--danger-soft);
-    color: var(--danger);
+    --c: var(--danger);
   }
   header.warn .card-icon {
-    background: var(--warn-soft);
-    color: var(--warn);
+    --c: var(--warn);
   }
   h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: 14.5px;
     font-weight: 650;
   }
   header p {
@@ -361,28 +363,16 @@
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 9px 16px;
+    padding: 10px 18px;
     border: 0;
-    border-bottom: 1px solid var(--border);
+    border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
     background: transparent;
     text-align: left;
     cursor: pointer;
-  }
-  .row:last-child {
-    border-bottom: 0;
+    transition: background var(--speed) var(--ease);
   }
   .row:hover {
     background: var(--surface-2);
-  }
-  .avatar {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-    color: var(--c);
-    background: color-mix(in srgb, var(--c) 14%, transparent);
   }
   .title {
     flex: 1;
@@ -407,14 +397,14 @@
     color: var(--ok);
   }
   .group + .group {
-    border-top: 3px solid var(--surface-2);
+    border-top: 4px solid var(--surface-2);
   }
   .check {
     display: flex;
     align-items: center;
     gap: 16px;
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
+    padding: 14px 18px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
   }
   .check-text {
     flex: 1;
@@ -428,7 +418,6 @@
     font-size: 13.5px;
   }
   .results {
-    border-bottom: 1px solid var(--border);
     background: var(--surface-2);
   }
   .results .row:hover {
@@ -439,12 +428,8 @@
     align-items: center;
     gap: 8px;
     margin: 0;
-    padding: 10px 16px;
+    padding: 10px 18px;
     color: var(--ok);
     font-size: 13px;
-  }
-  .online .results:last-child,
-  .online .check:last-child {
-    border-bottom: 0;
   }
 </style>
