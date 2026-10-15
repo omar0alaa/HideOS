@@ -17,11 +17,16 @@ pub mod crypto;
 pub mod entry;
 pub mod error;
 pub mod format;
+pub mod generator;
+pub mod paths;
 pub mod secret;
 pub mod vault;
 
 pub use crypto::KdfParams;
 pub use entry::{Entry, EntryKind, HistoryItem, TotpAlgorithm, TotpConfig};
 pub use error::{Error, Result};
+pub use generator::{PassphraseOptions, PasswordOptions};
+pub use paths::default_vault_path;
 pub use secret::SecretString;
+pub use uuid::Uuid;
 pub use vault::Vault;

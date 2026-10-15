@@ -1,8 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# Argon2 is unusably slow unoptimised; keep debug builds and tests fast.
+[profile.dev.package]
+argon2.opt-level = 3
+blake2.opt-level = 3
+chacha20.opt-level = 3
+poly1305.opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

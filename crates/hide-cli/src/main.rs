@@ -1,0 +1,634 @@
+mod cli;
+mod input;
+
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command as Process, ExitCode, Stdio},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
+use clap::Parser;
+use hide_core::{
+    Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig, Vault, generator,
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    cli::{AddArgs, Cli, Command, EditArgs, Field, GenArgs, Kind, SecretSource},
+    input::{Input, confirm},
+};
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let input = Input::new(cli.password_stdin);
+    let path = || vault_path(cli.vault.clone());
+    match cli.command {
+        Command::Init => init(&path()?, &input),
+        Command::Gen(args) => generate(&args),
+        Command::Passwd => passwd(&path()?, &input),
+        Command::ClearClipboard { after } => clear_clipboard_later(after),
+        command => {
+            let mut vault = unlock(&path()?, &input)?;
+            match command {
+                Command::Add(args) => add(&mut vault, args, &input),
+                Command::List { query, tag, kind } => {
+                    list(&vault, query.as_deref(), tag.as_deref(), kind)
+                }
+                Command::Show { name, reveal } => show(&vault, &name, reveal),
+                Command::Get {
+                    name,
+                    field,
+                    print,
+                    clear_after,
+                } => get(&mut vault, &name, field, print, clear_after),
+                Command::Edit(args) => edit(&mut vault, args, &input),
+                Command::Remove { name, yes } => remove(&mut vault, &name, yes),
+                Command::Init
+                | Command::Gen(_)
+                | Command::Passwd
+                | Command::ClearClipboard { .. } => {
+                    unreachable!("handled above")
+                }
+            }
+        }
+    }
+}
+
+fn vault_path(flag: Option<PathBuf>) -> Result<PathBuf> {
+    flag.or_else(hide_core::default_vault_path)
+        .ok_or_else(|| anyhow!("couldn't find your data directory; pass --vault <path>"))
+}
+
+fn unlock(path: &Path, input: &Input) -> Result<Vault> {
+    if !path.exists() {
+        bail!("no vault at {}; run `hide init` first", path.display());
+    }
+    let password = input.master_password()?;
+    Ok(Vault::open(path, &password)?)
+}
+
+fn init(path: &Path, input: &Input) -> Result<()> {
+    if path.exists() {
+        bail!("a vault already exists at {}", path.display());
+    }
+    let password = input.new_master_password("New master password: ")?;
+    Vault::create(path, &password, KdfParams::default())?;
+    eprintln!("Created vault at {}", path.display());
+    Ok(())
+}
+
+fn passwd(path: &Path, input: &Input) -> Result<()> {
+    if !path.exists() {
+        bail!("no vault at {}", path.display());
+    }
+    let current = input.master_password()?;
+    let mut vault = Vault::open(path, &current)?;
+    let new = input.new_master_password("New master password: ")?;
+    vault.change_password(&current, &new, None)?;
+    eprintln!("Master password changed.");
+    Ok(())
+}
+
+fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
+    if vault.find_by_title(&args.title).is_some() {
+        bail!("an entry titled {:?} already exists", args.title);
+    }
+    if (args.issuer.is_some() || args.account.is_some()) && args.kind != Kind::Totp {
+        bail!("--issuer/--account only apply to totp entries");
+    }
+    let secret = obtain_secret(&args.secret, input, secret_label(args.kind))?;
+    let secret = secret.as_str();
+    let kind = match args.kind {
+        Kind::Password => EntryKind::Password {
+            username: args.username.clone().unwrap_or_default(),
+            password: secret.into(),
+            urls: args.urls.clone(),
+            totp: None,
+        },
+        Kind::ApiKey => EntryKind::ApiKey {
+            provider: args.provider.clone().unwrap_or_default(),
+            key: secret.into(),
+            env_var: args.env.clone(),
+            scopes: Vec::new(),
+        },
+        Kind::Token => EntryKind::Token {
+            provider: args.provider.clone().unwrap_or_default(),
+            token: secret.into(),
+            env_var: args.env.clone(),
+            scopes: Vec::new(),
+        },
+        Kind::Totp => EntryKind::Totp(TotpConfig::new(
+            args.issuer.clone().unwrap_or_else(|| args.title.clone()),
+            args.account.clone().unwrap_or_default(),
+            secret,
+        )),
+        Kind::Note => EntryKind::Note {
+            body: secret.into(),
+        },
+    };
+    ensure_fields_apply(
+        &kind,
+        args.username.is_some() || !args.urls.is_empty(),
+        args.provider.is_some() || args.env.is_some(),
+    )?;
+
+    let mut entry = Entry::new(&args.title, kind).with_tags(args.tags);
+    if let Some(expires) = &args.expires {
+        entry.expires_at = Some(parse_expiry(expires)?);
+    }
+    vault.add(entry)?;
+    vault.save()?;
+    eprintln!("Added {:?}.", args.title);
+    if args.secret.generate {
+        eprintln!(
+            "Generated a {}-character password; run `hide get {:?}` to copy it.",
+            args.secret.length, args.title
+        );
+    }
+    Ok(())
+}
+
+fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
+    let entry = resolve(vault, &args.name)?;
+    let id = entry.id;
+    ensure_fields_apply(
+        &entry.kind,
+        args.username.is_some() || !args.add_urls.is_empty(),
+        args.provider.is_some() || args.env.is_some(),
+    )?;
+    if let Some(title) = &args.title
+        && vault
+            .find_by_title(title)
+            .is_some_and(|other| other.id != id)
+    {
+        bail!("an entry titled {title:?} already exists");
+    }
+    let expires = match (&args.expires, args.no_expiry) {
+        (Some(s), _) => Some(Some(parse_expiry(s)?)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    let wants_secret = args.new_secret || args.secret.generate || args.secret.secret_stdin;
+    let new_secret = if wants_secret {
+        let label = secret_label_for(&entry.kind);
+        Some(obtain_secret(&args.secret, input, label)?)
+    } else {
+        None
+    };
+
+    vault.update(id, |e| {
+        if let Some(title) = args.title {
+            e.title = title;
+        }
+        match &mut e.kind {
+            EntryKind::Password { username, urls, .. } => {
+                if let Some(u) = args.username {
+                    *username = u;
+                }
+                urls.extend(args.add_urls);
+            }
+            EntryKind::ApiKey {
+                provider, env_var, ..
+            }
+            | EntryKind::Token {
+                provider, env_var, ..
+            } => {
+                if let Some(p) = args.provider {
+                    *provider = p;
+                }
+                if let Some(v) = args.env {
+                    *env_var = Some(v);
+                }
+            }
+            EntryKind::Totp(_) | EntryKind::Note { .. } => {}
+        }
+        for tag in args.add_tags {
+            if !e.tags.contains(&tag) {
+                e.tags.push(tag);
+            }
+        }
+        e.tags.retain(|t| !args.remove_tags.contains(t));
+        if let Some(expires) = expires {
+            e.expires_at = expires;
+        }
+        if args.favorite {
+            e.favorite = true;
+        }
+        if args.unfavorite {
+            e.favorite = false;
+        }
+        if let Some(secret) = &new_secret {
+            e.set_primary_secret(secret.as_str());
+        }
+    })?;
+    vault.save()?;
+    eprintln!(
+        "Updated {:?}.",
+        vault.get(id).map_or("", |e| e.title.as_str())
+    );
+    Ok(())
+}
+
+fn list(vault: &Vault, query: Option<&str>, tag: Option<&str>, kind: Option<Kind>) -> Result<()> {
+    let mut entries: Vec<&Entry> = vault
+        .search(query.unwrap_or(""))
+        .filter(|e| tag.is_none_or(|t| e.tags.iter().any(|x| x.eq_ignore_ascii_case(t))))
+        .filter(|e| kind.is_none_or(|k| e.kind.type_name() == k.type_name()))
+        .collect();
+    if entries.is_empty() {
+        eprintln!("No entries.");
+        return Ok(());
+    }
+    entries.sort_by_key(|e| e.title.to_lowercase());
+
+    let now = Utc::now();
+    let rows: Vec<[String; 5]> = entries
+        .iter()
+        .map(|e| {
+            let title = if e.favorite {
+                format!("★ {}", e.title)
+            } else {
+                e.title.clone()
+            };
+            [
+                title,
+                e.kind.type_name().to_owned(),
+                detail(e),
+                e.tags.join(", "),
+                e.expires_at
+                    .map(|at| expiry_label(at, now))
+                    .unwrap_or_default(),
+            ]
+        })
+        .collect();
+    print_table(&["TITLE", "TYPE", "DETAIL", "TAGS", "EXPIRES"], &rows);
+    Ok(())
+}
+
+fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
+    let e = resolve(vault, name)?;
+    let hidden = "******** (use --reveal, or `hide get` to copy)";
+    let secret = |s: &hide_core::SecretString| {
+        if reveal {
+            s.expose().to_owned()
+        } else {
+            hidden.to_owned()
+        }
+    };
+    let mut lines: Vec<(&str, String)> = vec![
+        ("Title", e.title.clone()),
+        ("Type", e.kind.type_name().to_owned()),
+    ];
+    match &e.kind {
+        EntryKind::Password {
+            username,
+            password,
+            urls,
+            totp,
+        } => {
+            lines.push(("Username", username.clone()));
+            lines.push(("Password", secret(password)));
+            if !urls.is_empty() {
+                lines.push(("URLs", urls.join(", ")));
+            }
+            if let Some(t) = totp {
+                lines.push(("TOTP", format!("{} ({})", t.issuer, secret(&t.secret))));
+            }
+        }
+        EntryKind::ApiKey {
+            provider,
+            key: value,
+            env_var,
+            scopes,
+        }
+        | EntryKind::Token {
+            provider,
+            token: value,
+            env_var,
+            scopes,
+        } => {
+            lines.push(("Provider", provider.clone()));
+            lines.push((
+                if matches!(e.kind, EntryKind::ApiKey { .. }) {
+                    "Key"
+                } else {
+                    "Token"
+                },
+                secret(value),
+            ));
+            if let Some(v) = env_var {
+                lines.push(("Env var", v.clone()));
+            }
+            if !scopes.is_empty() {
+                lines.push(("Scopes", scopes.join(", ")));
+            }
+        }
+        EntryKind::Totp(t) => {
+            lines.push(("Issuer", t.issuer.clone()));
+            lines.push(("Account", t.account.clone()));
+            lines.push(("Secret", secret(&t.secret)));
+            lines.push((
+                "Settings",
+                format!("{} digits, {} s, {:?}", t.digits, t.period, t.algorithm),
+            ));
+        }
+        EntryKind::Note { body } => lines.push(("Note", secret(body))),
+    }
+    if !e.tags.is_empty() {
+        lines.push(("Tags", e.tags.join(", ")));
+    }
+    if e.favorite {
+        lines.push(("Favorite", "yes".into()));
+    }
+    if !e.notes.is_empty() {
+        lines.push(("Notes", secret(&e.notes)));
+    }
+    if let Some(at) = e.expires_at {
+        lines.push(("Expires", expiry_label(at, Utc::now())));
+    }
+    lines.push(("Created", local_time(e.created)));
+    lines.push(("Updated", local_time(e.updated)));
+    if let Some(at) = e.last_used {
+        lines.push(("Last used", local_time(at)));
+    }
+    if !e.history.is_empty() {
+        lines.push(("History", format!("{} previous value(s)", e.history.len())));
+    }
+
+    let width = lines.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, value) in lines {
+        println!("{key:>width$}  {value}");
+    }
+    Ok(())
+}
+
+fn get(vault: &mut Vault, name: &str, field: Field, print: bool, clear_after: u64) -> Result<()> {
+    let e = resolve(vault, name)?;
+    let (id, title) = (e.id, e.title.clone());
+    let value: Zeroizing<String> = Zeroizing::new(match field {
+        Field::Secret => e.primary_secret().expose().to_owned(),
+        Field::Username => match &e.kind {
+            EntryKind::Password { username, .. } if !username.is_empty() => username.clone(),
+            _ => bail!("{title:?} has no username"),
+        },
+        Field::Notes if !e.notes.is_empty() => e.notes.expose().to_owned(),
+        Field::Notes => bail!("{title:?} has no notes"),
+        Field::Url => match &e.kind {
+            EntryKind::Password { urls, .. } if !urls.is_empty() => urls[0].clone(),
+            _ => bail!("{title:?} has no URL"),
+        },
+        Field::Env => e
+            .env_var()
+            .ok_or_else(|| anyhow!("{title:?} has no env var name"))?
+            .to_owned(),
+    });
+
+    if print {
+        let mut out = io::stdout().lock();
+        out.write_all(value.as_bytes())?;
+        out.write_all(b"\n")?;
+    } else {
+        hide_clipboard::copy_secret(&value).context("couldn't copy to the clipboard")?;
+        if clear_after > 0 {
+            schedule_clipboard_clear(&value, clear_after)?;
+            eprintln!("Copied {title:?} to the clipboard; it clears in {clear_after} s.");
+        } else {
+            eprintln!("Copied {title:?} to the clipboard.");
+        }
+    }
+
+    vault.mark_used(id)?;
+    if let Err(e) = vault.save() {
+        eprintln!("warning: couldn't record last use: {e}");
+    }
+    Ok(())
+}
+
+fn remove(vault: &mut Vault, name: &str, yes: bool) -> Result<()> {
+    let e = resolve(vault, name)?;
+    let (id, title) = (e.id, e.title.clone());
+    if !yes && !confirm(&format!("Delete {title:?}? This can't be undone."))? {
+        eprintln!("Cancelled.");
+        return Ok(());
+    }
+    vault.remove(id)?;
+    vault.save()?;
+    eprintln!("Deleted {title:?}.");
+    Ok(())
+}
+
+fn generate(args: &GenArgs) -> Result<()> {
+    let generated = if args.passphrase {
+        generator::passphrase(&PassphraseOptions {
+            words: args.words,
+            separator: args.separator.clone(),
+            capitalize: args.capitalize,
+            include_number: args.number,
+        })?
+    } else {
+        generator::password(&PasswordOptions {
+            length: args.length,
+            lowercase: !args.no_lower,
+            uppercase: !args.no_upper,
+            digits: !args.no_digits,
+            symbols: !args.no_symbols,
+            avoid_ambiguous: args.avoid_ambiguous,
+        })?
+    };
+    let value = generated.value.expose();
+    if args.copy {
+        hide_clipboard::copy_secret(value).context("couldn't copy to the clipboard")?;
+        schedule_clipboard_clear(value, 30)?;
+        eprintln!("Copied to the clipboard; it clears in 30 s.");
+    } else {
+        println!("{value}");
+    }
+    eprintln!("~{:.0} bits of entropy", generated.entropy_bits);
+    Ok(())
+}
+
+/// Hands the secret to a detached copy of ourselves over stdin (never argv,
+/// which other processes can read), so `hide` can exit right away.
+fn schedule_clipboard_clear(secret: &str, after: u64) -> Result<()> {
+    let mut cmd = Process::new(std::env::current_exe()?);
+    cmd.args(["__clear-clipboard", &after.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .context("couldn't start the clipboard cleaner")?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(secret.as_bytes())?;
+    Ok(())
+}
+
+fn clear_clipboard_later(after: u64) -> Result<()> {
+    let mut secret = Zeroizing::new(String::new());
+    io::stdin().lock().read_to_string(&mut secret)?;
+    thread::sleep(Duration::from_secs(after));
+    hide_clipboard::clear_if_unchanged(&secret)?;
+    Ok(())
+}
+
+fn obtain_secret(src: &SecretSource, input: &Input, label: &str) -> Result<Zeroizing<String>> {
+    if src.generate {
+        let generated = generator::password(&PasswordOptions {
+            length: src.length,
+            ..Default::default()
+        })?;
+        return Ok(Zeroizing::new(generated.value.expose().to_owned()));
+    }
+    input.secret(label, src.secret_stdin)
+}
+
+/// Exact title match first, then a search that must hit exactly one entry.
+fn resolve<'a>(vault: &'a Vault, name: &str) -> Result<&'a Entry> {
+    if let Some(e) = vault.find_by_title(name) {
+        return Ok(e);
+    }
+    let matches: Vec<&Entry> = vault.search(name).collect();
+    match matches.as_slice() {
+        [] => bail!("no entry matches {name:?}"),
+        [one] => Ok(one),
+        many => bail!(
+            "{name:?} matches {} entries: {}; use the exact title",
+            many.len(),
+            many.iter()
+                .map(|e| format!("{:?}", e.title))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn ensure_fields_apply(kind: &EntryKind, login_fields: bool, key_fields: bool) -> Result<()> {
+    if login_fields && !matches!(kind, EntryKind::Password { .. }) {
+        bail!("--username/--url only apply to password entries");
+    }
+    if key_fields && !matches!(kind, EntryKind::ApiKey { .. } | EntryKind::Token { .. }) {
+        bail!("--provider/--env only apply to api-key and token entries");
+    }
+    Ok(())
+}
+
+fn secret_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Password => "Password",
+        Kind::ApiKey => "API key",
+        Kind::Token => "Token",
+        Kind::Totp => "TOTP secret",
+        Kind::Note => "Note",
+    }
+}
+
+fn secret_label_for(kind: &EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Password { .. } => "New password",
+        EntryKind::ApiKey { .. } => "New API key",
+        EntryKind::Token { .. } => "New token",
+        EntryKind::Totp(_) => "New TOTP secret",
+        EntryKind::Note { .. } => "New note",
+    }
+}
+
+fn detail(e: &Entry) -> String {
+    match &e.kind {
+        EntryKind::Password { username, .. } => username.clone(),
+        EntryKind::ApiKey {
+            provider, env_var, ..
+        }
+        | EntryKind::Token {
+            provider, env_var, ..
+        } => match env_var {
+            Some(v) => format!("{provider} ({v})"),
+            None => provider.clone(),
+        },
+        EntryKind::Totp(t) => format!("{}: {}", t.issuer, t.account),
+        EntryKind::Note { .. } => String::new(),
+    }
+}
+
+/// `YYYY-MM-DD` (end of that day, UTC) or `<n>d` from now.
+fn parse_expiry(s: &str) -> Result<DateTime<Utc>> {
+    let s = s.trim();
+    if let Some(days) = s.strip_suffix('d') {
+        let days: i64 = days
+            .parse()
+            .with_context(|| format!("invalid expiry {s:?}: use YYYY-MM-DD or e.g. 90d"))?;
+        let delta = TimeDelta::try_days(days).ok_or_else(|| anyhow!("expiry {s:?} is too far"))?;
+        return Ok(Utc::now() + delta);
+    }
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .with_context(|| format!("invalid expiry {s:?}: use YYYY-MM-DD or e.g. 90d"))?;
+    Ok(date
+        .and_hms_opt(23, 59, 59)
+        .expect("valid time of day")
+        .and_utc())
+}
+
+fn expiry_label(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let date = at.with_timezone(&Local).format("%Y-%m-%d");
+    if at <= now {
+        return format!("EXPIRED {date}");
+    }
+    let days = (at - now).num_days();
+    match days {
+        0 => format!("today {date}"),
+        1 => format!("in 1 day {date}"),
+        n => format!("in {n} days {date}"),
+    }
+}
+
+fn local_time(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn print_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
+    let mut widths = headers.map(|h| h.chars().count());
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut out = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i + 1 == N {
+                out.push_str(cell);
+            } else {
+                out.push_str(&format!("{cell:<w$}  ", w = widths[i]));
+            }
+        }
+        println!("{}", out.trim_end());
+    };
+    line(headers.to_vec());
+    for row in rows {
+        line(row.iter().map(String::as_str).collect());
+    }
+}

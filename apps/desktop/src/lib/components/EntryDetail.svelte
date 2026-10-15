@@ -1,0 +1,295 @@
+<script lang="ts">
+  import { daysUntil, EXPIRING_SOON_DAYS, kindInfo, type EntryDetail, type SecretField } from "$lib/api";
+  import Icon from "./Icon.svelte";
+
+  let {
+    detail,
+    onCopy,
+    onCopyText,
+    onReveal,
+    onEdit,
+    onDelete,
+    onFavorite,
+  }: {
+    detail: EntryDetail;
+    onCopy: (field: SecretField, label: string) => void;
+    onCopyText: (value: string, label: string) => void;
+    onReveal: (field: SecretField) => Promise<string | undefined>;
+    onEdit: () => void;
+    onDelete: () => void;
+    onFavorite: () => void;
+  } = $props();
+
+  const REVEAL_FOR_MS = 30_000;
+  let revealed = $state<Partial<Record<SecretField, string>>>({});
+  let hideTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Hide revealed values whenever another entry is selected.
+  const id = $derived(detail.id);
+  $effect(() => {
+    void id;
+    revealed = {};
+    return () => clearTimeout(hideTimer);
+  });
+
+  async function toggle(field: SecretField) {
+    if (revealed[field] !== undefined) {
+      const { [field]: _, ...rest } = revealed;
+      revealed = rest;
+      return;
+    }
+    const value = await onReveal(field);
+    if (value === undefined) return;
+    revealed = { ...revealed, [field]: value };
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => (revealed = {}), REVEAL_FOR_MS);
+  }
+
+  const info = $derived(kindInfo(detail.kind));
+  const secretLabel = $derived(
+    { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[detail.kind],
+  );
+  const days = $derived(daysUntil(detail.expiresAt));
+
+  const fmtDate = (iso: string) =>
+    new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  function relative(iso: string) {
+    const minutes = Math.round((new Date(iso).getTime() - Date.now()) / 60_000);
+    if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
+    const hours = Math.round(minutes / 60);
+    if (Math.abs(hours) < 24) return rtf.format(hours, "hour");
+    const d = Math.round(hours / 24);
+    if (Math.abs(d) < 30) return rtf.format(d, "day");
+    return fmtDate(iso);
+  }
+</script>
+
+{#snippet secretRow(label: string, field: SecretField, multiline = false)}
+  <div class="row">
+    <div class="label">{label}</div>
+    <div class="value">
+      {#if revealed[field] !== undefined}
+        {#if multiline}
+          <pre class="mono revealed">{revealed[field]}</pre>
+        {:else}
+          <span class="mono revealed">{revealed[field]}</span>
+        {/if}
+      {:else}
+        <span class="dots" aria-label="Hidden">••••••••••••</span>
+      {/if}
+    </div>
+    <div class="actions">
+      <button class="icon-btn" onclick={() => toggle(field)} title={revealed[field] !== undefined ? "Hide" : "Reveal"}>
+        <Icon name={revealed[field] !== undefined ? "eye-off" : "eye"} />
+      </button>
+      <button class="icon-btn" onclick={() => onCopy(field, label)} title="Copy"><Icon name="copy" /></button>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet textRow(label: string, value: string, copyAs: (() => void) | null = null, mono = false)}
+  <div class="row">
+    <div class="label">{label}</div>
+    <div class="value" class:mono>{value}</div>
+    <div class="actions">
+      {#if copyAs}
+        <button class="icon-btn" onclick={copyAs} title="Copy"><Icon name="copy" /></button>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+<article>
+  <header>
+    <span class="avatar" style:--c="var(--kind-{detail.kind})"><Icon name={info.icon} size={22} /></span>
+    <div class="heading">
+      <h1>{detail.title}</h1>
+      <div class="meta-line">
+        <span class="chip">{info.label}</span>
+        {#if days !== null}
+          {#if days < 0}
+            <span class="chip danger"><Icon name="alert" size={11} /> Expired {fmtDate(detail.expiresAt!)}</span>
+          {:else if days <= EXPIRING_SOON_DAYS}
+            <span class="chip warn"><Icon name="clock" size={11} /> Expires {days === 0 ? "today" : `in ${days} day${days === 1 ? "" : "s"}`}</span>
+          {:else}
+            <span class="chip"><Icon name="clock" size={11} /> Expires {fmtDate(detail.expiresAt!)}</span>
+          {/if}
+        {/if}
+        {#each detail.tags as tag (tag)}<span class="chip">#{tag}</span>{/each}
+      </div>
+    </div>
+    <div class="head-actions">
+      <button class="icon-btn fav" class:on={detail.favorite} onclick={onFavorite} title={detail.favorite ? "Remove from favorites" : "Add to favorites"}>
+        <Icon name="star" />
+      </button>
+      <button class="btn small" onclick={onEdit}><Icon name="pencil" size={13} /> Edit</button>
+      <button class="icon-btn danger" onclick={onDelete} title="Delete"><Icon name="trash" /></button>
+    </div>
+  </header>
+
+  <section class="card">
+    {#if detail.kind === "password"}
+      {#if detail.username}
+        {@render textRow("Username", detail.username, () => onCopy("username", "Username"))}
+      {/if}
+      {@render secretRow(secretLabel, "primary")}
+      {#each detail.urls as url, i (url)}
+        {@render textRow(i === 0 ? "Website" : "", url, () => onCopyText(url, "Website"))}
+      {/each}
+      {#if detail.hasTotp}
+        {@render secretRow("2FA secret", "totp")}
+      {/if}
+    {:else if detail.kind === "api_key" || detail.kind === "token"}
+      {@render secretRow(secretLabel, "primary")}
+      {#if detail.provider}
+        {@render textRow("Provider", detail.provider)}
+      {/if}
+      {#if detail.envVar}
+        {@render textRow("Env var", detail.envVar, () => onCopyText(detail.envVar!, "Env var name"), true)}
+      {/if}
+      {#if detail.scopes.length}
+        {@render textRow("Scopes", detail.scopes.join(", "))}
+      {/if}
+    {:else if detail.kind === "totp"}
+      {@render secretRow(secretLabel, "primary")}
+      {#if detail.issuer}{@render textRow("Issuer", detail.issuer)}{/if}
+      {#if detail.account}{@render textRow("Account", detail.account)}{/if}
+      {@render textRow("Settings", `${detail.digits} digits · every ${detail.period} s`)}
+    {:else}
+      {@render secretRow(secretLabel, "primary", true)}
+    {/if}
+  </section>
+
+  {#if detail.hasNotes}
+    <section class="card">
+      {@render secretRow("Notes", "notes", true)}
+    </section>
+  {/if}
+
+  <section class="facts">
+    <div><span>Created</span>{fmtDate(detail.created)}</div>
+    <div><span>Modified</span>{relative(detail.updated)}</div>
+    <div><span>Last used</span>{detail.lastUsed ? relative(detail.lastUsed) : "Never"}</div>
+    {#if detail.historyCount}
+      <div><span>History</span>{detail.historyCount} previous value{detail.historyCount === 1 ? "" : "s"}</div>
+    {/if}
+  </section>
+</article>
+
+<style>
+  article {
+    max-width: 760px;
+    padding: 28px 32px 40px;
+  }
+  header {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+  .avatar {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    border-radius: 13px;
+    color: var(--c);
+    background: color-mix(in srgb, var(--c) 14%, transparent);
+  }
+  .heading {
+    flex: 1;
+    min-width: 0;
+  }
+  h1 {
+    margin: 2px 0 7px;
+    font-size: 21px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .meta-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .fav.on :global(svg) {
+    fill: currentColor;
+  }
+  .icon-btn.danger:hover {
+    color: var(--danger);
+    background: var(--danger-soft);
+  }
+  .card {
+    margin-bottom: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 112px 1fr auto;
+    align-items: center;
+    gap: 12px;
+    min-height: 50px;
+    padding: 8px 10px 8px 18px;
+  }
+  .row + .row {
+    border-top: 1px solid var(--border);
+  }
+  .label {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+  .value {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .dots {
+    color: var(--text-2);
+    letter-spacing: 0.12em;
+  }
+  .revealed {
+    color: var(--text);
+  }
+  pre.revealed {
+    margin: 0;
+    white-space: pre-wrap;
+    font-family: var(--mono);
+  }
+  .actions {
+    display: flex;
+    gap: 2px;
+    opacity: 0.85;
+  }
+  .row:hover .actions {
+    opacity: 1;
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 14px;
+    padding: 6px 4px;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .facts span {
+    display: block;
+    margin-bottom: 2px;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+</style>

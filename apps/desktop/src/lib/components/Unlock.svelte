@@ -1,0 +1,209 @@
+<script lang="ts">
+  import { tick } from "svelte";
+  import { api, ApiError, type Status } from "$lib/api";
+  import Icon from "./Icon.svelte";
+
+  let {
+    status,
+    notice = null,
+    onUnlocked,
+  }: { status: Status; notice?: string | null; onUnlocked: () => void } = $props();
+
+  const creating = $derived(!status.exists);
+  let password = $state("");
+  let confirm = $state("");
+  let show = $state(false);
+  let busy = $state(false);
+  let error = $state<string | null>(null);
+  let capsLock = $state(false);
+  let passwordEl = $state<HTMLInputElement>();
+
+  const tooShort = $derived(creating && password.length > 0 && password.length < 8);
+  const mismatch = $derived(creating && confirm.length > 0 && confirm !== password);
+  const canSubmit = $derived(
+    !busy && password.length > 0 && (!creating || (password.length >= 8 && confirm === password)),
+  );
+
+  async function submit(e: SubmitEvent) {
+    e.preventDefault();
+    if (!canSubmit) return;
+    busy = true;
+    error = null;
+    try {
+      if (creating) await api.createVault(password);
+      else await api.unlock(password);
+      password = confirm = "";
+      onUnlocked();
+    } catch (err) {
+      error =
+        err instanceof ApiError && err.kind === "wrongPassword"
+          ? "That's not the master password."
+          : (err as Error).message;
+      password = creating ? password : "";
+      busy = false;
+      // The field was disabled while checking, which dropped focus.
+      await tick();
+      passwordEl?.focus();
+    } finally {
+      busy = false;
+    }
+  }
+
+  function trackCaps(e: KeyboardEvent) {
+    capsLock = e.getModifierState?.("CapsLock") ?? false;
+  }
+</script>
+
+<main>
+  <form class="card" onsubmit={submit}>
+    <div class="logo"><Icon name="shield" size={28} /></div>
+    <h1>{creating ? "Create your vault" : "Unlock HideOS"}</h1>
+    <p class="lead">
+      {#if creating}
+        Choose a master password. It encrypts everything, and it can't be recovered, so store it somewhere safe.
+      {:else}
+        Enter your master password to open the vault.
+      {/if}
+    </p>
+
+    {#if notice}
+      <p class="notice"><Icon name="clock" size={14} /> {notice}</p>
+    {/if}
+
+    <label class="field">
+      <span>Master password</span>
+      <div class="pw">
+        <!-- svelte-ignore a11y_autofocus -->
+        <input
+          bind:this={passwordEl}
+          class="input mono"
+          type={show ? "text" : "password"}
+          bind:value={password}
+          onkeydown={trackCaps}
+          onkeyup={trackCaps}
+          autocomplete={creating ? "new-password" : "current-password"}
+          spellcheck="false"
+          autofocus
+          disabled={busy}
+        />
+        <button type="button" class="icon-btn" onclick={() => (show = !show)} aria-label={show ? "Hide password" : "Show password"}>
+          <Icon name={show ? "eye-off" : "eye"} />
+        </button>
+      </div>
+      {#if tooShort}<small class="error-text">Use at least 8 characters.</small>{/if}
+    </label>
+
+    {#if creating}
+      <label class="field">
+        <span>Confirm password</span>
+        <input
+          class="input mono"
+          type={show ? "text" : "password"}
+          bind:value={confirm}
+          onkeydown={trackCaps}
+          autocomplete="new-password"
+          spellcheck="false"
+          disabled={busy}
+        />
+        {#if mismatch}<small class="error-text">Passwords don't match.</small>{/if}
+      </label>
+    {/if}
+
+    {#if capsLock}<p class="caps"><Icon name="alert" size={14} /> Caps Lock is on</p>{/if}
+    {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+
+    <button class="btn primary submit" type="submit" disabled={!canSubmit}>
+      {#if busy}
+        {creating ? "Creating…" : "Unlocking…"}
+      {:else}
+        <Icon name={creating ? "check" : "lock"} size={15} />
+        {creating ? "Create vault" : "Unlock"}
+      {/if}
+    </button>
+
+    <p class="path" title={status.path}>{status.path}</p>
+  </form>
+</main>
+
+<style>
+  main {
+    height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background:
+      radial-gradient(1200px 500px at 50% -10%, var(--accent-soft), transparent 60%),
+      var(--bg);
+  }
+  .card {
+    width: 380px;
+    display: grid;
+    gap: 16px;
+    padding: 32px 28px 22px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+  }
+  .logo {
+    width: 52px;
+    height: 52px;
+    display: grid;
+    place-items: center;
+    margin: 0 auto 2px;
+    border-radius: 14px;
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  h1 {
+    margin: 0;
+    text-align: center;
+    font-size: 20px;
+    font-weight: 650;
+  }
+  .lead {
+    margin: -8px 0 4px;
+    text-align: center;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .notice,
+  .caps {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: 13px;
+  }
+  .pw {
+    position: relative;
+  }
+  .pw .input {
+    padding-right: 40px;
+  }
+  .pw .icon-btn {
+    position: absolute;
+    right: 3px;
+    top: 3px;
+  }
+  .error-text {
+    margin: 0;
+  }
+  .submit {
+    height: 40px;
+    margin-top: 4px;
+  }
+  .path {
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: center;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+</style>

@@ -1,0 +1,465 @@
+mod dto;
+
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+
+use hide_core::{
+    Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString, TotpConfig,
+    Uuid, Vault, generator,
+};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use zeroize::Zeroizing;
+
+use crate::dto::{
+    CmdResult, CommandError, EntryDetail, EntryInput, EntrySummary, Generated, SecretField, Status,
+};
+
+const AUTO_LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
+const CLIPBOARD_CLEAR_AFTER: Duration = hide_clipboard::DEFAULT_CLEAR_AFTER;
+const MIN_MASTER_PASSWORD_LEN: usize = 8;
+
+struct AppState {
+    path: PathBuf,
+    session: Mutex<Session>,
+}
+
+struct Session {
+    vault: Option<Vault>,
+    last_activity: Instant,
+    /// Last secret we copied, so locking or quitting can clear it.
+    copied: Option<Zeroizing<String>>,
+}
+
+impl Session {
+    fn lock(&mut self) {
+        self.vault = None;
+        if let Some(secret) = self.copied.take() {
+            let _ = hide_clipboard::clear_if_unchanged(&secret);
+        }
+    }
+}
+
+impl AppState {
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs `f` on the unlocked vault after picking up changes made elsewhere
+    /// (e.g. by the CLI).
+    fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+        let mut session = self.session();
+        session.last_activity = Instant::now();
+        let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
+        vault.refresh()?;
+        f(vault)
+    }
+
+    /// Like `with_vault`, then saves. On failure the in-memory vault is reverted
+    /// to what's on disk, so the UI never shows changes that weren't saved.
+    fn mutate<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+        self.with_vault(|vault| {
+            let result = f(vault).and_then(|out| {
+                vault.save()?;
+                Ok(out)
+            });
+            if result.is_err() && vault.is_dirty() {
+                let _ = vault.revert();
+            }
+            result
+        })
+    }
+}
+
+/// Runs blocking work (Argon2 takes a few hundred ms) off the main thread.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| CommandError::Failed(e.to_string()))?
+}
+
+fn check_new_password(password: &str) -> CmdResult<()> {
+    if password.chars().count() < MIN_MASTER_PASSWORD_LEN {
+        return Err(CommandError::Invalid(format!(
+            "Use at least {MIN_MASTER_PASSWORD_LEN} characters."
+        )));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn status(state: State<'_, AppState>) -> Status {
+    Status {
+        path: state.path.display().to_string(),
+        exists: state.path.exists(),
+        unlocked: state.session().vault.is_some(),
+        auto_lock_secs: AUTO_LOCK_AFTER.as_secs(),
+    }
+}
+
+#[tauri::command]
+async fn create_vault(app: AppHandle, password: String) -> CmdResult<()> {
+    let password = Zeroizing::new(password);
+    check_new_password(&password)?;
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let vault = Vault::create(&state.path, &password, KdfParams::default())?;
+        let mut session = state.session();
+        session.vault = Some(vault);
+        session.last_activity = Instant::now();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let vault = Vault::open(&state.path, &password)?;
+        let mut session = state.session();
+        session.vault = Some(vault);
+        session.last_activity = Instant::now();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+fn lock(state: State<'_, AppState>) {
+    state.session().lock();
+}
+
+/// Records user activity for auto-lock; returns whether the vault is still unlocked.
+#[tauri::command]
+fn touch(state: State<'_, AppState>) -> bool {
+    let mut session = state.session();
+    session.last_activity = Instant::now();
+    session.vault.is_some()
+}
+
+#[tauri::command]
+async fn change_master_password(app: AppHandle, current: String, new: String) -> CmdResult<()> {
+    let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
+    check_new_password(&new)?;
+    blocking(move || {
+        app.state::<AppState>()
+            .with_vault(|v| Ok(v.change_password(&current, &new, None)?))
+    })
+    .await
+}
+
+#[tauri::command]
+fn list_entries(state: State<'_, AppState>) -> CmdResult<Vec<EntrySummary>> {
+    state.with_vault(|v| Ok(v.entries().iter().map(EntrySummary::from).collect()))
+}
+
+#[tauri::command]
+fn get_entry(state: State<'_, AppState>, id: Uuid) -> CmdResult<EntryDetail> {
+    state.with_vault(|v| find(v, id).map(EntryDetail::from))
+}
+
+#[tauri::command]
+fn reveal_secret(state: State<'_, AppState>, id: Uuid, field: SecretField) -> CmdResult<String> {
+    state.with_vault(|v| field_value(find(v, id)?, field).map(|s| s.to_string()))
+}
+
+#[tauri::command]
+fn copy_secret(state: State<'_, AppState>, id: Uuid, field: SecretField) -> CmdResult<()> {
+    let value = state.with_vault(|v| field_value(find(v, id)?, field))?;
+    copy_and_schedule_clear(&state, value)?;
+    // Recording last use is best effort; the copy already succeeded.
+    let _ = state.mutate(|v| Ok(v.mark_used(id)?));
+    Ok(())
+}
+
+/// Copies a value that isn't stored in an entry, e.g. a generated password.
+#[tauri::command]
+fn copy_text(state: State<'_, AppState>, value: String) -> CmdResult<()> {
+    let value = Zeroizing::new(value);
+    if value.is_empty() {
+        return Err(CommandError::Invalid("Nothing to copy.".into()));
+    }
+    state.session().last_activity = Instant::now();
+    copy_and_schedule_clear(&state, value)
+}
+
+fn copy_and_schedule_clear(state: &AppState, value: Zeroizing<String>) -> CmdResult<()> {
+    hide_clipboard::copy_secret(&value)
+        .map_err(|e| CommandError::Failed(format!("Couldn't copy: {e}")))?;
+    let to_clear = value.clone();
+    thread::spawn(move || {
+        thread::sleep(CLIPBOARD_CLEAR_AFTER);
+        let _ = hide_clipboard::clear_if_unchanged(&to_clear);
+    });
+    state.session().copied = Some(value);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_entry(state: State<'_, AppState>, input: EntryInput) -> CmdResult<Uuid> {
+    state.mutate(|v| match input.id {
+        None => add_entry(v, input),
+        Some(id) => update_entry(v, id, input),
+    })
+}
+
+#[tauri::command]
+fn delete_entry(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
+    state.mutate(|v| v.remove(id).map(drop).map_err(Into::into))
+}
+
+#[tauri::command]
+fn generate_password(state: State<'_, AppState>, options: PasswordOptions) -> CmdResult<Generated> {
+    state.session().last_activity = Instant::now();
+    generator::password(&options)
+        .map(to_generated)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn generate_passphrase(
+    state: State<'_, AppState>,
+    options: PassphraseOptions,
+) -> CmdResult<Generated> {
+    state.session().last_activity = Instant::now();
+    generator::passphrase(&options)
+        .map(to_generated)
+        .map_err(Into::into)
+}
+
+fn to_generated(g: generator::Generated) -> Generated {
+    Generated {
+        value: g.value.expose().to_owned(),
+        entropy_bits: g.entropy_bits,
+    }
+}
+
+fn find(vault: &Vault, id: Uuid) -> CmdResult<&Entry> {
+    vault
+        .get(id)
+        .ok_or_else(|| CommandError::Invalid("That entry no longer exists.".into()))
+}
+
+fn field_value(e: &Entry, field: SecretField) -> CmdResult<Zeroizing<String>> {
+    let value = match (field, &e.kind) {
+        (SecretField::Primary, _) => e.primary_secret().expose(),
+        (SecretField::Notes, _) => e.notes.expose(),
+        (SecretField::Username, EntryKind::Password { username, .. }) => username.as_str(),
+        (SecretField::Url, EntryKind::Password { urls, .. }) => {
+            urls.first().map_or("", String::as_str)
+        }
+        (SecretField::Totp, EntryKind::Password { totp: Some(t), .. })
+        | (SecretField::Totp, EntryKind::Totp(t)) => t.secret.expose(),
+        _ => "",
+    };
+    if value.is_empty() {
+        return Err(CommandError::Invalid("Nothing to copy.".into()));
+    }
+    Ok(Zeroizing::new(value.to_owned()))
+}
+
+fn clean_title(vault: &Vault, title: &str, id: Option<Uuid>) -> CmdResult<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(CommandError::Invalid("Give it a title.".into()));
+    }
+    if vault
+        .find_by_title(title)
+        .is_some_and(|other| Some(other.id) != id)
+    {
+        return Err(CommandError::Invalid(format!(
+            "An entry called \u{201c}{title}\u{201d} already exists."
+        )));
+    }
+    Ok(title.to_owned())
+}
+
+fn clean_list(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if !item.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
+fn optional(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
+    let title = clean_title(vault, &input.title, None)?;
+    let secret = SecretString::new(Zeroizing::new(input.secret.unwrap_or_default()).as_str());
+    if secret.is_empty() {
+        return Err(CommandError::Invalid("The secret can't be empty.".into()));
+    }
+    let kind = match input.kind.as_str() {
+        "password" => EntryKind::Password {
+            username: input.username.unwrap_or_default().trim().to_owned(),
+            password: secret,
+            urls: clean_list(input.urls),
+            totp: None,
+        },
+        "api_key" => EntryKind::ApiKey {
+            provider: input.provider.unwrap_or_default().trim().to_owned(),
+            key: secret,
+            env_var: optional(input.env_var),
+            scopes: clean_list(input.scopes),
+        },
+        "token" => EntryKind::Token {
+            provider: input.provider.unwrap_or_default().trim().to_owned(),
+            token: secret,
+            env_var: optional(input.env_var),
+            scopes: clean_list(input.scopes),
+        },
+        "totp" => EntryKind::Totp(TotpConfig::new(
+            optional(input.issuer).unwrap_or_else(|| title.clone()),
+            input.account.unwrap_or_default().trim(),
+            secret,
+        )),
+        "note" => EntryKind::Note { body: secret },
+        other => {
+            return Err(CommandError::Invalid(format!(
+                "Unknown entry type {other}."
+            )));
+        }
+    };
+    let mut entry = Entry::new(title, kind).with_tags(clean_list(input.tags));
+    entry.favorite = input.favorite;
+    entry.expires_at = input.expires_at;
+    if let Some(notes) = input.notes {
+        entry.notes = SecretString::new(Zeroizing::new(notes).as_str());
+    }
+    Ok(vault.add(entry)?)
+}
+
+fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uuid> {
+    let existing = find(vault, id)?;
+    if existing.kind.type_name() != input.kind {
+        return Err(CommandError::Invalid(
+            "An entry's type can't be changed.".into(),
+        ));
+    }
+    let title = clean_title(vault, &input.title, Some(id))?;
+    let secret = input.secret.map(Zeroizing::new).filter(|s| !s.is_empty());
+    let notes = input.notes.map(Zeroizing::new);
+
+    vault.update(id, |e| {
+        e.title = title;
+        e.tags = clean_list(input.tags);
+        e.favorite = input.favorite;
+        e.expires_at = input.expires_at;
+        if let Some(notes) = &notes {
+            e.notes = SecretString::new(notes.as_str());
+        }
+        match &mut e.kind {
+            EntryKind::Password { username, urls, .. } => {
+                *username = input.username.unwrap_or_default().trim().to_owned();
+                *urls = clean_list(input.urls);
+            }
+            EntryKind::ApiKey {
+                provider,
+                env_var,
+                scopes,
+                ..
+            }
+            | EntryKind::Token {
+                provider,
+                env_var,
+                scopes,
+                ..
+            } => {
+                *provider = input.provider.unwrap_or_default().trim().to_owned();
+                *env_var = optional(input.env_var);
+                *scopes = clean_list(input.scopes);
+            }
+            EntryKind::Totp(t) => {
+                if let Some(issuer) = optional(input.issuer) {
+                    t.issuer = issuer;
+                }
+                t.account = input.account.unwrap_or_default().trim().to_owned();
+            }
+            EntryKind::Note { .. } => {}
+        }
+        if let Some(secret) = &secret {
+            e.set_primary_secret(secret.as_str());
+        }
+    })?;
+    Ok(id)
+}
+
+/// Locks the vault after `AUTO_LOCK_AFTER` without activity and tells the UI.
+fn spawn_auto_lock(app: AppHandle) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(5));
+            let state = app.state::<AppState>();
+            let locked = {
+                let mut session = state.session();
+                let idle = session.last_activity.elapsed() >= AUTO_LOCK_AFTER;
+                if session.vault.is_some() && idle {
+                    session.lock();
+                    true
+                } else {
+                    false
+                }
+            };
+            if locked {
+                let _ = app.emit("vault-locked", "idle");
+            }
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let path = hide_core::default_vault_path().expect("couldn't determine the data directory");
+    tauri::Builder::default()
+        .manage(AppState {
+            path,
+            session: Mutex::new(Session {
+                vault: None,
+                last_activity: Instant::now(),
+                copied: None,
+            }),
+        })
+        .setup(|app| {
+            spawn_auto_lock(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            create_vault,
+            unlock,
+            lock,
+            touch,
+            change_master_password,
+            list_entries,
+            get_entry,
+            reveal_secret,
+            copy_secret,
+            copy_text,
+            save_entry,
+            delete_entry,
+            generate_password,
+            generate_passphrase,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building HideOS")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<AppState>().session().lock();
+            }
+        });
+}

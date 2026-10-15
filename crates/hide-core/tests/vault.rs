@@ -418,3 +418,58 @@ fn default_kdf_unlock_time() {
     Vault::open(&path, PW).unwrap();
     println!("default KDF unlock took {:?}", start.elapsed());
 }
+
+#[test]
+fn refresh_picks_up_other_writers() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    let mut gui = Vault::open(&path, PW).unwrap();
+    assert!(!gui.refresh().unwrap());
+
+    let mut cli = Vault::open(&path, PW).unwrap();
+    cli.add(Entry::note("from cli", "x")).unwrap();
+    cli.save().unwrap();
+    cli.change_password(PW, "changed elsewhere", None).unwrap();
+
+    assert!(gui.refresh().unwrap());
+    assert_eq!(gui.entries()[0].title, "from cli");
+    assert_eq!(gui.revision(), cli.revision());
+    // The GUI can keep saving, and the new password applies.
+    gui.add(Entry::note("from gui", "y")).unwrap();
+    gui.save().unwrap();
+    assert_eq!(
+        Vault::open(&path, "changed elsewhere")
+            .unwrap()
+            .entries()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn refresh_with_unsaved_changes_conflicts() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    let mut gui = Vault::open(&path, PW).unwrap();
+    let mut cli = Vault::open(&path, PW).unwrap();
+    cli.add(Entry::note("a", "x")).unwrap();
+    cli.save().unwrap();
+
+    gui.add(Entry::note("b", "y")).unwrap();
+    assert!(matches!(gui.refresh(), Err(Error::Conflict { .. })));
+}
+
+#[test]
+fn revert_discards_unsaved_changes() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("kept", "x")).unwrap();
+    vault.save().unwrap();
+    vault.add(Entry::note("discarded", "y")).unwrap();
+    assert!(vault.is_dirty());
+
+    vault.revert().unwrap();
+    assert!(!vault.is_dirty());
+    assert_eq!(vault.entries().len(), 1);
+    assert_eq!(vault.entries()[0].title, "kept");
+}

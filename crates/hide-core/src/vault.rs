@@ -58,6 +58,9 @@ impl Vault {
         if path.exists() {
             return Err(Error::AlreadyExists(path));
         }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
         let vault_key = Key::generate()?;
         let header = wrap_vault_key(&vault_key, password, params, 0)?;
         let mut vault = Self {
@@ -78,14 +81,7 @@ impl Vault {
         let bytes = read_vault_file(&path)?;
         let (header, ciphertext) = Header::decode(&bytes)?;
         let vault_key = unwrap_vault_key(&header, &bytes[..KDF_SECTION_LEN], password)?;
-        let plaintext = crypto::open(
-            &vault_key,
-            &header.payload_nonce,
-            &bytes[..HEADER_LEN],
-            ciphertext,
-        )
-        .ok_or(Error::Corrupted)?;
-        let data = serde_json::from_slice(&plaintext).map_err(|e| Error::payload(&e))?;
+        let data = decrypt_payload(&vault_key, &header, &bytes, ciphertext)?;
         Ok(Self {
             path,
             header,
@@ -94,6 +90,43 @@ impl Vault {
             dirty: false,
             backup_count: DEFAULT_BACKUP_COUNT,
         })
+    }
+
+    /// Picks up a newer revision saved by another process (e.g. the CLI while
+    /// the GUI is open), using the in-memory vault key, so no password is
+    /// needed. This still works after a password change elsewhere, because
+    /// that only re-wraps the same vault key.
+    ///
+    /// Returns whether anything was reloaded. Fails with [`Error::Conflict`]
+    /// if the file changed while this instance has unsaved changes.
+    pub fn refresh(&mut self) -> Result<bool> {
+        let bytes = read_vault_file(&self.path)?;
+        let found = Header::decode(&bytes)?.0.revision;
+        if found == self.header.revision {
+            return Ok(false);
+        }
+        if self.dirty {
+            return Err(Error::Conflict {
+                expected: self.header.revision,
+                found,
+            });
+        }
+        self.load(&bytes)?;
+        Ok(true)
+    }
+
+    /// Discards unsaved changes by reloading the file with the in-memory key.
+    pub fn revert(&mut self) -> Result<()> {
+        let bytes = read_vault_file(&self.path)?;
+        self.load(&bytes)
+    }
+
+    fn load(&mut self, bytes: &[u8]) -> Result<()> {
+        let (header, ciphertext) = Header::decode(bytes)?;
+        self.data = decrypt_payload(&self.vault_key, &header, bytes, ciphertext)?;
+        self.header = header;
+        self.dirty = false;
+        Ok(())
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -173,8 +206,9 @@ impl Vault {
             .find(|e| e.title.eq_ignore_ascii_case(title))
     }
 
-    pub fn search<'a>(&'a self, query: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
-        self.data.entries.iter().filter(move |e| e.matches(query))
+    pub fn search(&self, query: &str) -> impl Iterator<Item = &Entry> + use<'_> {
+        let query = query.to_owned();
+        self.data.entries.iter().filter(move |e| e.matches(&query))
     }
 
     pub fn add(&mut self, entry: Entry) -> Result<Uuid> {
@@ -333,6 +367,22 @@ fn unwrap_vault_key(header: &Header, kdf_section: &[u8], password: &str) -> Resu
     let raw = crypto::open(&kek, &header.wrap_nonce, kdf_section, &header.wrapped_key)
         .ok_or(Error::WrongPassword)?;
     Key::from_slice(&raw).ok_or(Error::InvalidFormat("wrapped key has wrong length"))
+}
+
+fn decrypt_payload(
+    vault_key: &Key,
+    header: &Header,
+    file: &[u8],
+    ciphertext: &[u8],
+) -> Result<VaultData> {
+    let plaintext = crypto::open(
+        vault_key,
+        &header.payload_nonce,
+        &file[..HEADER_LEN],
+        ciphertext,
+    )
+    .ok_or(Error::Corrupted)?;
+    serde_json::from_slice(&plaintext).map_err(|e| Error::payload(&e))
 }
 
 fn read_vault_file(path: &Path) -> Result<Vec<u8>> {

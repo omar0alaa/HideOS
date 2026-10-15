@@ -1,0 +1,213 @@
+//! Shapes exchanged with the webview. Summaries and details never contain
+//! secret values; those only cross over through `reveal_secret`.
+
+use chrono::{DateTime, Utc};
+use hide_core::{Entry, EntryKind, Uuid};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub path: String,
+    pub exists: bool,
+    pub unlocked: bool,
+    pub auto_lock_secs: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntrySummary {
+    pub id: Uuid,
+    pub title: String,
+    pub kind: &'static str,
+    pub subtitle: String,
+    pub tags: Vec<String>,
+    pub favorite: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub updated: DateTime<Utc>,
+}
+
+impl From<&Entry> for EntrySummary {
+    fn from(e: &Entry) -> Self {
+        let subtitle = match &e.kind {
+            EntryKind::Password { username, .. } => username.clone(),
+            EntryKind::ApiKey {
+                provider, env_var, ..
+            }
+            | EntryKind::Token {
+                provider, env_var, ..
+            } => match (provider.is_empty(), env_var) {
+                (false, Some(v)) => format!("{provider} · {v}"),
+                (true, Some(v)) => v.clone(),
+                _ => provider.clone(),
+            },
+            EntryKind::Totp(t) => format!("{} · {}", t.issuer, t.account),
+            EntryKind::Note { .. } => String::new(),
+        };
+        Self {
+            id: e.id,
+            title: e.title.clone(),
+            kind: e.kind.type_name(),
+            subtitle,
+            tags: e.tags.clone(),
+            favorite: e.favorite,
+            expires_at: e.expires_at,
+            updated: e.updated,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryDetail {
+    pub id: Uuid,
+    pub title: String,
+    pub kind: &'static str,
+    pub tags: Vec<String>,
+    pub favorite: bool,
+    pub has_notes: bool,
+    pub created: DateTime<Utc>,
+    pub updated: DateTime<Utc>,
+    pub last_used: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub history_count: usize,
+    pub username: Option<String>,
+    pub urls: Vec<String>,
+    pub has_totp: bool,
+    pub provider: Option<String>,
+    pub env_var: Option<String>,
+    pub scopes: Vec<String>,
+    pub issuer: Option<String>,
+    pub account: Option<String>,
+    pub digits: Option<u8>,
+    pub period: Option<u32>,
+}
+
+impl From<&Entry> for EntryDetail {
+    fn from(e: &Entry) -> Self {
+        let mut d = Self {
+            id: e.id,
+            title: e.title.clone(),
+            kind: e.kind.type_name(),
+            tags: e.tags.clone(),
+            favorite: e.favorite,
+            has_notes: !e.notes.is_empty(),
+            created: e.created,
+            updated: e.updated,
+            last_used: e.last_used,
+            expires_at: e.expires_at,
+            history_count: e.history.len(),
+            username: None,
+            urls: Vec::new(),
+            has_totp: false,
+            provider: None,
+            env_var: None,
+            scopes: Vec::new(),
+            issuer: None,
+            account: None,
+            digits: None,
+            period: None,
+        };
+        match &e.kind {
+            EntryKind::Password {
+                username,
+                urls,
+                totp,
+                ..
+            } => {
+                d.username = Some(username.clone());
+                d.urls = urls.clone();
+                d.has_totp = totp.is_some();
+            }
+            EntryKind::ApiKey {
+                provider,
+                env_var,
+                scopes,
+                ..
+            }
+            | EntryKind::Token {
+                provider,
+                env_var,
+                scopes,
+                ..
+            } => {
+                d.provider = Some(provider.clone());
+                d.env_var = env_var.clone();
+                d.scopes = scopes.clone();
+            }
+            EntryKind::Totp(t) => {
+                d.issuer = Some(t.issuer.clone());
+                d.account = Some(t.account.clone());
+                d.digits = Some(t.digits);
+                d.period = Some(t.period);
+            }
+            EntryKind::Note { .. } => {}
+        }
+        d
+    }
+}
+
+/// Add (no `id`) or update an entry. For `secret` and `notes`, `None` keeps
+/// the stored value on update.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryInput {
+    pub id: Option<Uuid>,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub secret: Option<String>,
+    pub notes: Option<String>,
+    pub username: Option<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    pub provider: Option<String>,
+    pub env_var: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub issuer: Option<String>,
+    pub account: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretField {
+    Primary,
+    Notes,
+    Username,
+    Url,
+    Totp,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Generated {
+    pub value: String,
+    pub entropy_bits: f64,
+}
+
+/// Errors as the UI sees them; `Locked` sends it back to the unlock screen.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", content = "message", rename_all = "camelCase")]
+pub enum CommandError {
+    Locked,
+    WrongPassword,
+    Invalid(String),
+    Failed(String),
+}
+
+impl From<hide_core::Error> for CommandError {
+    fn from(e: hide_core::Error) -> Self {
+        match e {
+            hide_core::Error::WrongPassword => CommandError::WrongPassword,
+            hide_core::Error::Generator(m) => CommandError::Invalid(m),
+            e => CommandError::Failed(e.to_string()),
+        }
+    }
+}
+
+pub type CmdResult<T> = Result<T, CommandError>;

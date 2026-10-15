@@ -57,6 +57,9 @@ pub enum Error {
 
     #[error("system random number generator failed: {0}")]
     Random(String),
+
+    #[error("{0}")]
+    Generator(String),
 }
 
 impl Error {
