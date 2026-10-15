@@ -1,0 +1,395 @@
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    crypto::{self, KdfParams, Key},
+    entry::Entry,
+    error::{Error, Result},
+    format::{HEADER_LEN, Header, KDF_SECTION_LEN, WRAPPED_KEY_LEN},
+};
+
+pub const DEFAULT_BACKUP_COUNT: usize = 10;
+
+/// Decrypted payload. New fields must be `#[serde(default)]` so older vaults
+/// keep opening.
+#[derive(Default, Serialize, Deserialize)]
+struct VaultData {
+    #[serde(default)]
+    entries: Vec<Entry>,
+}
+
+/// An unlocked vault. Dropping it wipes the vault key and all secrets.
+///
+/// Changes stay in memory until [`Vault::save`]. Saves are atomic and refuse to
+/// overwrite a newer revision written by another process ([`Error::Conflict`]).
+pub struct Vault {
+    path: PathBuf,
+    header: Header,
+    vault_key: Key,
+    data: VaultData,
+    dirty: bool,
+    backup_count: usize,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("path", &self.path)
+            .field("revision", &self.header.revision)
+            .field("entries", &self.data.entries.len())
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vault {
+    /// Creates a new, empty vault file. Fails if `path` already exists.
+    pub fn create(path: impl AsRef<Path>, password: &str, params: KdfParams) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if path.exists() {
+            return Err(Error::AlreadyExists(path));
+        }
+        let vault_key = Key::generate()?;
+        let header = wrap_vault_key(&vault_key, password, params, 0)?;
+        let mut vault = Self {
+            path,
+            header,
+            vault_key,
+            data: VaultData::default(),
+            dirty: true,
+            backup_count: DEFAULT_BACKUP_COUNT,
+        };
+        vault.persist(false)?;
+        Ok(vault)
+    }
+
+    /// Opens and decrypts an existing vault.
+    pub fn open(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let bytes = read_vault_file(&path)?;
+        let (header, ciphertext) = Header::decode(&bytes)?;
+        let vault_key = unwrap_vault_key(&header, &bytes[..KDF_SECTION_LEN], password)?;
+        let plaintext = crypto::open(
+            &vault_key,
+            &header.payload_nonce,
+            &bytes[..HEADER_LEN],
+            ciphertext,
+        )
+        .ok_or(Error::Corrupted)?;
+        let data = serde_json::from_slice(&plaintext).map_err(|e| Error::payload(&e))?;
+        Ok(Self {
+            path,
+            header,
+            vault_key,
+            data,
+            dirty: false,
+            backup_count: DEFAULT_BACKUP_COUNT,
+        })
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.persist(true)
+    }
+
+    /// Checks `password` against this vault without changing anything, e.g.
+    /// before revealing a secret or exporting.
+    pub fn verify_password(&self, password: &str) -> Result<()> {
+        let kdf_section = &self.header.encode()[..KDF_SECTION_LEN];
+        unwrap_vault_key(&self.header, kdf_section, password).map(drop)
+    }
+
+    /// Re-wraps the vault key under a new password (optionally with new KDF
+    /// params) and saves immediately. Entries are not re-encrypted with a new key.
+    pub fn change_password(
+        &mut self,
+        current: &str,
+        new: &str,
+        params: Option<KdfParams>,
+    ) -> Result<()> {
+        self.verify_password(current)?;
+        let params = params.unwrap_or(self.header.kdf);
+        let rewrapped = wrap_vault_key(&self.vault_key, new, params, self.header.revision)?;
+        let previous = std::mem::replace(&mut self.header, rewrapped);
+        let was_dirty = std::mem::replace(&mut self.dirty, true);
+        if let Err(e) = self.persist(true) {
+            self.header = previous;
+            self.dirty = was_dirty;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.header.revision
+    }
+
+    pub fn kdf_params(&self) -> KdfParams {
+        self.header.kdf
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Number of previous revisions kept in [`Vault::backup_dir`]; 0 disables backups.
+    pub fn set_backup_count(&mut self, count: usize) {
+        self.backup_count = count;
+    }
+
+    pub fn backup_dir(&self) -> PathBuf {
+        sibling(&self.path, ".backups")
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.data.entries
+    }
+
+    pub fn get(&self, id: Uuid) -> Option<&Entry> {
+        self.data.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Case-insensitive exact title match, for CLI lookups like `hide get github`.
+    pub fn find_by_title(&self, title: &str) -> Option<&Entry> {
+        let title = title.trim();
+        self.data
+            .entries
+            .iter()
+            .find(|e| e.title.eq_ignore_ascii_case(title))
+    }
+
+    pub fn search<'a>(&'a self, query: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
+        self.data.entries.iter().filter(move |e| e.matches(query))
+    }
+
+    pub fn add(&mut self, entry: Entry) -> Result<Uuid> {
+        if self.get(entry.id).is_some() {
+            return Err(Error::DuplicateEntry(entry.id));
+        }
+        let id = entry.id;
+        self.data.entries.push(entry);
+        self.dirty = true;
+        Ok(id)
+    }
+
+    /// Edits an entry in place and bumps `updated`. The id can't be changed.
+    pub fn update(&mut self, id: Uuid, edit: impl FnOnce(&mut Entry)) -> Result<()> {
+        let entry = self.entry_mut(id)?;
+        edit(entry);
+        entry.id = id;
+        entry.updated = Utc::now();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> Result<Entry> {
+        let index = self
+            .data
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Error::EntryNotFound(id))?;
+        self.dirty = true;
+        Ok(self.data.entries.remove(index))
+    }
+
+    pub fn mark_used(&mut self, id: Uuid) -> Result<()> {
+        self.entry_mut(id)?.last_used = Some(Utc::now());
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn entry_mut(&mut self, id: Uuid) -> Result<&mut Entry> {
+        self.data
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(Error::EntryNotFound(id))
+    }
+
+    /// Encrypts and writes the vault. Holds the lock file for the whole
+    /// read-check-write so two processes can't interleave saves.
+    fn persist(&mut self, must_exist: bool) -> Result<()> {
+        let _lock = LockFile::acquire(&sibling(&self.path, ".lock"))?;
+
+        let existing = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let next_revision = match (&existing, must_exist) {
+            (Some(_), false) => return Err(Error::AlreadyExists(self.path.clone())),
+            (None, true) => return Err(Error::Missing(self.path.clone())),
+            (None, false) => 1,
+            (Some(bytes), true) => {
+                let on_disk = Header::decode(bytes)?.0.revision;
+                if on_disk != self.header.revision {
+                    return Err(Error::Conflict {
+                        expected: self.header.revision,
+                        found: on_disk,
+                    });
+                }
+                on_disk + 1
+            }
+        };
+
+        let mut header = self.header.clone();
+        header.revision = next_revision;
+        header.payload_nonce = crypto::random_array()?;
+        let header_bytes = header.encode();
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| Error::payload(&e))?);
+        let ciphertext = crypto::seal(
+            &self.vault_key,
+            &header.payload_nonce,
+            &header_bytes,
+            &plaintext,
+        )?;
+        let mut file_bytes = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&ciphertext);
+
+        if let Some(old) = &existing {
+            self.write_backup(old, self.header.revision)?;
+        }
+        atomic_write(&self.path, &file_bytes)?;
+
+        self.header = header;
+        self.dirty = false;
+        self.prune_backups()?;
+        Ok(())
+    }
+
+    fn write_backup(&self, bytes: &[u8], revision: u64) -> Result<()> {
+        if self.backup_count == 0 {
+            return Ok(());
+        }
+        let dir = self.backup_dir();
+        fs::create_dir_all(&dir)?;
+        atomic_write(&dir.join(backup_name(revision)), bytes)
+    }
+
+    fn prune_backups(&self) -> Result<()> {
+        let dir = self.backup_dir();
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let mut backups: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_backup_name(p))
+            .collect();
+        // Zero-padded revision numbers sort chronologically.
+        backups.sort();
+        let excess = backups.len().saturating_sub(self.backup_count);
+        for old in &backups[..excess] {
+            fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+}
+
+fn wrap_vault_key(
+    vault_key: &Key,
+    password: &str,
+    kdf: KdfParams,
+    revision: u64,
+) -> Result<Header> {
+    kdf.validate()?;
+    let mut header = Header {
+        kdf,
+        salt: crypto::random_array()?,
+        revision,
+        wrap_nonce: crypto::random_array()?,
+        wrapped_key: [0; WRAPPED_KEY_LEN],
+        payload_nonce: [0; crypto::NONCE_LEN],
+    };
+    let kek = crypto::derive_key(password.as_bytes(), &header.salt, &kdf)?;
+    let kdf_section = &header.encode()[..KDF_SECTION_LEN];
+    let wrapped = crypto::seal(&kek, &header.wrap_nonce, kdf_section, vault_key.as_bytes())?;
+    header.wrapped_key = wrapped
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Encryption)?;
+    Ok(header)
+}
+
+fn unwrap_vault_key(header: &Header, kdf_section: &[u8], password: &str) -> Result<Key> {
+    let kek = crypto::derive_key(password.as_bytes(), &header.salt, &header.kdf)?;
+    let raw = crypto::open(&kek, &header.wrap_nonce, kdf_section, &header.wrapped_key)
+        .ok_or(Error::WrongPassword)?;
+    Key::from_slice(&raw).ok_or(Error::InvalidFormat("wrapped key has wrong length"))
+}
+
+fn read_vault_file(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::Missing(path.to_path_buf()),
+        _ => e.into(),
+    })
+}
+
+/// Writes to `<path>.tmp`, flushes it to disk, then renames over `path`, so a
+/// crash leaves either the old file or the new one, never a partial write.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = sibling(path, ".tmp");
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// `vault.hide` + `.lock` → `vault.hide.lock`
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn backup_name(revision: u64) -> String {
+    format!("rev{revision:020}.hide")
+}
+
+fn is_backup_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("rev") && n.ends_with(".hide"))
+}
+
+/// Exclusive OS lock on a separate lock file, released when dropped. A separate
+/// file is used because Windows can't rename over a file we hold locked.
+struct LockFile(File);
+
+impl LockFile {
+    fn acquire(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}

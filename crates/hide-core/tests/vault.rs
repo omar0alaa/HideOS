@@ -1,0 +1,420 @@
+use std::{fs, path::PathBuf};
+
+use chrono::{Duration, Utc};
+use hide_core::{
+    Entry, EntryKind, Error, KdfParams, SecretString, TotpConfig, Vault,
+    format::{HEADER_LEN, KDF_SECTION_LEN},
+};
+use tempfile::TempDir;
+
+const PW: &str = "correct horse battery staple";
+
+/// Real vaults use `KdfParams::default()`; tests use cheap params to stay fast.
+fn cheap() -> KdfParams {
+    KdfParams::new(1024, 1, 1).unwrap()
+}
+
+fn setup() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.hide");
+    (dir, path)
+}
+
+fn sample_entries() -> Vec<Entry> {
+    let mut login = Entry::password("Email", "omar", "hunter2").with_tags(["personal"]);
+    if let EntryKind::Password { urls, totp, .. } = &mut login.kind {
+        urls.push("https://mail.example.com".into());
+        *totp = Some(TotpConfig::new("Example", "omar", "JBSWY3DPEHPK3PXP"));
+    }
+    vec![
+        login,
+        Entry::api_key(
+            "Claude",
+            "anthropic",
+            "sk-ant-api03-abc",
+            Some("ANTHROPIC_API_KEY"),
+        ),
+        Entry::token("GitHub", "github", "ghp_abcdef", Some("GITHUB_TOKEN"))
+            .with_expiry(Utc::now() + Duration::days(30)),
+        Entry::new(
+            "AWS root 2FA",
+            EntryKind::Totp(TotpConfig::new("AWS", "root", "GEZDGNBVGY3TQOJQ")),
+        ),
+        Entry::note("Recovery codes", "1111-2222\n3333-4444"),
+    ]
+}
+
+/// Flips one bit at `offset` in the vault file.
+fn flip_byte(path: &PathBuf, offset: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[offset] ^= 0x01;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn round_trip_all_entry_types() {
+    let (_dir, path) = setup();
+    let entries = sample_entries();
+    {
+        let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+        for e in entries.clone() {
+            vault.add(e).unwrap();
+        }
+        vault.save().unwrap();
+    }
+    let vault = Vault::open(&path, PW).unwrap();
+    assert_eq!(vault.entries(), entries.as_slice());
+    assert_eq!(vault.kdf_params(), cheap());
+    assert!(!vault.is_dirty());
+}
+
+#[test]
+fn file_contains_no_plaintext() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    for e in sample_entries() {
+        vault.add(e).unwrap();
+    }
+    vault.save().unwrap();
+
+    let raw = fs::read(&path).unwrap();
+    for needle in [
+        "sk-ant-api03-abc",
+        "ghp_abcdef",
+        "hunter2",
+        "Claude",
+        "anthropic",
+        PW,
+    ] {
+        assert!(
+            !raw.windows(needle.len()).any(|w| w == needle.as_bytes()),
+            "found {needle:?} in vault file"
+        );
+    }
+}
+
+#[test]
+fn wrong_password_fails() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    assert!(matches!(
+        Vault::open(&path, "wrong"),
+        Err(Error::WrongPassword)
+    ));
+    assert!(matches!(Vault::open(&path, ""), Err(Error::WrongPassword)));
+}
+
+#[test]
+fn tampered_kdf_section_fails_unlock() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    // Last byte of the salt.
+    flip_byte(&path, KDF_SECTION_LEN - 1);
+    assert!(matches!(Vault::open(&path, PW), Err(Error::WrongPassword)));
+}
+
+#[test]
+fn tampered_revision_or_nonce_fails_authentication() {
+    for offset in [KDF_SECTION_LEN, HEADER_LEN - 1] {
+        let (_dir, path) = setup();
+        Vault::create(&path, PW, cheap()).unwrap();
+        flip_byte(&path, offset);
+        assert!(
+            matches!(Vault::open(&path, PW), Err(Error::Corrupted)),
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn tampered_wrapped_key_fails_unlock() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    // Inside the wrapped vault key (starts at 67).
+    flip_byte(&path, 70);
+    assert!(matches!(Vault::open(&path, PW), Err(Error::WrongPassword)));
+}
+
+#[test]
+fn tampered_ciphertext_fails_authentication() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("n", "body")).unwrap();
+    vault.save().unwrap();
+    let len = fs::read(&path).unwrap().len();
+    for offset in [HEADER_LEN, len - 1] {
+        let mut copy = fs::read(&path).unwrap();
+        copy[offset] ^= 0x80;
+        let tampered = path.with_extension("tampered.hide");
+        fs::write(&tampered, copy).unwrap();
+        assert!(matches!(Vault::open(&tampered, PW), Err(Error::Corrupted)));
+    }
+}
+
+#[test]
+fn malformed_files_are_rejected() {
+    let (dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    let truncated = dir.path().join("truncated.hide");
+    fs::write(&truncated, &bytes[..HEADER_LEN + 4]).unwrap();
+    assert!(matches!(
+        Vault::open(&truncated, PW),
+        Err(Error::InvalidFormat(_))
+    ));
+
+    let not_vault = dir.path().join("notes.txt");
+    fs::write(&not_vault, "just some text").unwrap();
+    assert!(matches!(Vault::open(&not_vault, PW), Err(Error::NotAVault)));
+
+    assert!(matches!(
+        Vault::open(dir.path().join("missing.hide"), PW),
+        Err(Error::Missing(_))
+    ));
+}
+
+#[test]
+fn create_refuses_to_overwrite() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    assert!(matches!(
+        Vault::create(&path, "other", cheap()),
+        Err(Error::AlreadyExists(_))
+    ));
+    Vault::open(&path, PW).unwrap();
+}
+
+#[test]
+fn every_save_uses_a_fresh_nonce_and_bumps_revision() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    assert_eq!(vault.revision(), 1);
+    let first = fs::read(&path).unwrap();
+
+    let id = vault.add(Entry::note("n", "same")).unwrap();
+    vault.save().unwrap();
+    vault.update(id, |_| {}).unwrap();
+    vault.save().unwrap();
+    assert_eq!(vault.revision(), 3);
+    let third = fs::read(&path).unwrap();
+    assert_ne!(
+        first[HEADER_LEN - 24..HEADER_LEN],
+        third[HEADER_LEN - 24..HEADER_LEN]
+    );
+}
+
+#[test]
+fn save_without_changes_is_a_no_op() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.save().unwrap();
+    assert_eq!(vault.revision(), 1);
+}
+
+#[test]
+fn concurrent_writers_get_a_conflict_instead_of_losing_data() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, cheap()).unwrap();
+    let mut gui = Vault::open(&path, PW).unwrap();
+    let mut cli = Vault::open(&path, PW).unwrap();
+
+    gui.add(Entry::note("from gui", "a")).unwrap();
+    gui.save().unwrap();
+
+    cli.add(Entry::note("from cli", "b")).unwrap();
+    assert!(matches!(
+        cli.save(),
+        Err(Error::Conflict {
+            expected: 1,
+            found: 2
+        })
+    ));
+
+    // The GUI's write survived.
+    let reopened = Vault::open(&path, PW).unwrap();
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(reopened.entries()[0].title, "from gui");
+}
+
+#[test]
+fn change_password() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault
+        .add(Entry::api_key("Claude", "anthropic", "sk-ant", None))
+        .unwrap();
+    vault.save().unwrap();
+
+    let stronger = KdfParams::new(2048, 2, 1).unwrap();
+    vault
+        .change_password(PW, "new password", Some(stronger))
+        .unwrap();
+    assert!(!vault.is_dirty());
+
+    assert!(matches!(Vault::open(&path, PW), Err(Error::WrongPassword)));
+    let reopened = Vault::open(&path, "new password").unwrap();
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(reopened.kdf_params(), stronger);
+}
+
+#[test]
+fn change_password_requires_current_password() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    assert!(matches!(
+        vault.change_password("guess", "new", None),
+        Err(Error::WrongPassword)
+    ));
+    vault.verify_password(PW).unwrap();
+    Vault::open(&path, PW).unwrap();
+}
+
+#[test]
+fn failed_password_change_leaves_vault_usable() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    let mut other = Vault::open(&path, PW).unwrap();
+    other.add(Entry::note("n", "x")).unwrap();
+    other.save().unwrap();
+
+    // Stale in-memory copy: the save inside change_password must conflict...
+    assert!(matches!(
+        vault.change_password(PW, "new", None),
+        Err(Error::Conflict { .. })
+    ));
+    // ...and roll back, so the old password still works for this instance.
+    vault.verify_password(PW).unwrap();
+    Vault::open(&path, PW).unwrap();
+}
+
+#[test]
+fn backups_are_kept_pruned_and_openable() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.set_backup_count(3);
+    for i in 0..6 {
+        vault.add(Entry::note(format!("note {i}"), "x")).unwrap();
+        vault.save().unwrap();
+    }
+    let mut backups: Vec<_> = fs::read_dir(vault.backup_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    backups.sort();
+    assert_eq!(backups.len(), 3);
+
+    // Newest backup is the revision just before the current one.
+    let latest = Vault::open(backups.last().unwrap(), PW).unwrap();
+    assert_eq!(latest.revision(), vault.revision() - 1);
+    assert_eq!(latest.entries().len(), 5);
+}
+
+#[test]
+fn backups_can_be_disabled() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.set_backup_count(0);
+    vault.add(Entry::note("n", "x")).unwrap();
+    vault.save().unwrap();
+    assert!(!vault.backup_dir().exists());
+}
+
+#[test]
+fn leftover_temp_file_from_a_crash_is_harmless() {
+    let (dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("before crash", "x")).unwrap();
+    vault.save().unwrap();
+
+    // Simulate a crash halfway through writing the next revision.
+    let tmp = dir.path().join("vault.hide.tmp");
+    fs::write(&tmp, b"HIDE\x01partial garbage").unwrap();
+
+    let mut reopened = Vault::open(&path, PW).unwrap();
+    assert_eq!(reopened.entries()[0].title, "before crash");
+    reopened.add(Entry::note("after crash", "y")).unwrap();
+    reopened.save().unwrap();
+    assert!(!tmp.exists());
+    assert_eq!(Vault::open(&path, PW).unwrap().entries().len(), 2);
+}
+
+#[test]
+fn crud_and_search() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    let ids: Vec<_> = sample_entries()
+        .into_iter()
+        .map(|e| vault.add(e).unwrap())
+        .collect();
+
+    let claude = vault.find_by_title("claude").unwrap().id;
+    assert_eq!(vault.search("anthropic").count(), 1);
+    assert_eq!(vault.search("personal").count(), 1);
+    assert_eq!(vault.search("").count(), ids.len());
+
+    vault
+        .update(claude, |e| {
+            e.set_primary_secret("sk-ant-rotated");
+            e.favorite = true;
+            e.id = uuid::Uuid::nil(); // ignored
+        })
+        .unwrap();
+    let e = vault.get(claude).unwrap();
+    assert_eq!(e.primary_secret().expose(), "sk-ant-rotated");
+    assert_eq!(e.history[0].value, SecretString::new("sk-ant-api03-abc"));
+    assert!(e.favorite);
+
+    vault.mark_used(claude).unwrap();
+    assert!(vault.get(claude).unwrap().last_used.is_some());
+
+    let duplicate = vault.get(claude).unwrap().clone();
+    assert!(matches!(
+        vault.add(duplicate),
+        Err(Error::DuplicateEntry(_))
+    ));
+
+    let removed = vault.remove(ids[0]).unwrap();
+    assert_eq!(removed.title, "Email");
+    assert!(matches!(vault.remove(ids[0]), Err(Error::EntryNotFound(_))));
+    assert!(matches!(
+        vault.update(ids[0], |_| {}),
+        Err(Error::EntryNotFound(_))
+    ));
+
+    vault.save().unwrap();
+    assert_eq!(
+        Vault::open(&path, PW).unwrap().entries().len(),
+        ids.len() - 1
+    );
+}
+
+#[test]
+fn debug_output_never_contains_secrets() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    for e in sample_entries() {
+        vault.add(e).unwrap();
+    }
+    let dump = format!("{vault:?} {:?}", vault.entries());
+    for secret in [
+        "sk-ant-api03-abc",
+        "ghp_abcdef",
+        "hunter2",
+        "1111-2222",
+        "JBSWY3DP",
+    ] {
+        assert!(!dump.contains(secret), "{secret} leaked into Debug output");
+    }
+}
+
+/// Measures the real default KDF cost: `cargo test -p hide-core -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn default_kdf_unlock_time() {
+    let (_dir, path) = setup();
+    Vault::create(&path, PW, KdfParams::default()).unwrap();
+    let start = std::time::Instant::now();
+    Vault::open(&path, PW).unwrap();
+    println!("default KDF unlock took {:?}", start.elapsed());
+}

@@ -1,0 +1,8 @@
+/target
+node_modules/
+dist/
+# never commit real vaults
+*.hide
+*.hide.tmp
+*.hide.lock
+*.backups/

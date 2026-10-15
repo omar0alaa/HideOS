@@ -1,0 +1,71 @@
+use std::{io, path::PathBuf};
+
+use uuid::Uuid;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("not a HideOS vault file")]
+    NotAVault,
+
+    #[error("invalid vault file: {0}")]
+    InvalidFormat(&'static str),
+
+    #[error("unsupported vault format version {0}")]
+    UnsupportedVersion(u16),
+
+    #[error("invalid key-derivation parameters: {0}")]
+    InvalidKdfParams(String),
+
+    /// The vault key could not be unwrapped. Either the password is wrong or the
+    /// KDF section of the header (params, salt) was modified; the two are
+    /// cryptographically indistinguishable.
+    #[error("wrong master password")]
+    WrongPassword,
+
+    /// The password was right but the payload failed authentication.
+    #[error("vault contents failed authentication: the file is corrupted or was tampered with")]
+    Corrupted,
+
+    #[error(
+        "vault was modified elsewhere (expected revision {expected}, found {found}); reopen it before saving"
+    )]
+    Conflict { expected: u64, found: u64 },
+
+    #[error("a vault already exists at {}", .0.display())]
+    AlreadyExists(PathBuf),
+
+    #[error("vault file is missing: {}", .0.display())]
+    Missing(PathBuf),
+
+    #[error("no entry with id {0}")]
+    EntryNotFound(Uuid),
+
+    #[error("an entry with id {0} already exists")]
+    DuplicateEntry(Uuid),
+
+    /// Deliberately carries no serde message: those can quote decrypted values.
+    #[error("vault payload is malformed ({0})")]
+    Payload(String),
+
+    #[error("encryption failed")]
+    Encryption,
+
+    #[error("system random number generator failed: {0}")]
+    Random(String),
+}
+
+impl Error {
+    pub(crate) fn payload(e: &serde_json::Error) -> Self {
+        Error::Payload(format!(
+            "{:?} error at line {}, column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    }
+}
