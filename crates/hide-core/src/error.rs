@@ -78,6 +78,9 @@ pub enum Error {
 
     #[error("{0}")]
     Lookup(String),
+
+    #[error("{0}")]
+    Totp(String),
 }
 
 impl Error {

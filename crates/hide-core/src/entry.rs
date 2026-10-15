@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -121,6 +123,8 @@ pub enum Field {
     Url,
     /// The env var name, e.g. `ANTHROPIC_API_KEY`.
     Env,
+    /// The current 2FA code.
+    Totp,
 }
 
 impl Field {
@@ -131,6 +135,7 @@ impl Field {
             Field::Notes => "notes",
             Field::Url => "URL",
             Field::Env => "env var name",
+            Field::Totp => "2FA code",
         }
     }
 }
@@ -282,17 +287,27 @@ impl Entry {
         self.updated = now;
     }
 
-    /// The field's value, or `None` if this entry doesn't have it.
-    pub fn field(&self, field: Field) -> Option<&str> {
-        let value = match (field, &self.kind) {
-            (Field::Secret, _) => self.primary_secret().expose(),
-            (Field::Username, EntryKind::Password { username, .. }) => username,
-            (Field::Notes, _) => self.notes.expose(),
-            (Field::Url, EntryKind::Password { urls, .. }) => urls.first()?,
-            (Field::Env, _) => self.env_var()?,
+    /// The field's value, or `None` if this entry doesn't have it (or its
+    /// 2FA secret is invalid).
+    pub fn field(&self, field: Field) -> Option<Cow<'_, str>> {
+        let value: Cow<'_, str> = match (field, &self.kind) {
+            (Field::Secret, _) => self.primary_secret().expose().into(),
+            (Field::Username, EntryKind::Password { username, .. }) => username.as_str().into(),
+            (Field::Notes, _) => self.notes.expose().into(),
+            (Field::Url, EntryKind::Password { urls, .. }) => urls.first()?.as_str().into(),
+            (Field::Env, _) => self.env_var()?.into(),
+            (Field::Totp, _) => self.totp()?.now().ok()?.code.into(),
             _ => return None,
         };
         (!value.is_empty()).then_some(value)
+    }
+
+    /// The 2FA settings of a TOTP entry or of a login that has 2FA.
+    pub fn totp(&self) -> Option<&TotpConfig> {
+        match &self.kind {
+            EntryKind::Totp(t) | EntryKind::Password { totp: Some(t), .. } => Some(t),
+            _ => None,
+        }
     }
 
     pub fn env_var(&self) -> Option<&str> {

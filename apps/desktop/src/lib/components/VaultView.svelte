@@ -11,6 +11,7 @@
     type EntryInput,
     type EntrySummary,
     type IconName,
+    type KeyTemplate,
     type Kind,
     type SecretField,
     type Status,
@@ -49,6 +50,7 @@
   let confirmDelete = $state<Detail | null>(null);
   let newMenuOpen = $state(false);
   let searchEl = $state<HTMLInputElement>();
+  let templates = $state<KeyTemplate[]>([]);
 
   const modalOpen = $derived(!!form || showGenerator || showSettings || !!confirmDelete);
 
@@ -182,6 +184,7 @@
       scopes: d.scopes,
       issuer: d.issuer,
       account: d.account,
+      totp: null,
     };
   }
 
@@ -283,8 +286,17 @@
     }
   }
 
+  async function manage(provider: string) {
+    try {
+      await api.openManagePage(provider);
+    } catch (e) {
+      handle(e);
+    }
+  }
+
   onMount(() => {
     load();
+    api.keyTemplates().then((t) => (templates = t)).catch(() => {});
     let last = 0;
     const activity = () => {
       const now = Date.now();
@@ -428,7 +440,10 @@
               {e.title}
               {#if e.favorite}<span class="fav"><Icon name="star" size={11} /></span>{/if}
             </span>
-            <span class="sub">{e.subtitle || kindInfo(e.kind).label}</span>
+            <span class="sub">
+              {#if e.hasTotp && e.kind !== "totp"}<span class="has-2fa" title="Has 2FA">2FA</span>{/if}
+              {e.subtitle || kindInfo(e.kind).label}
+            </span>
           </span>
           {#if days !== null && days <= EXPIRING_SOON_DAYS}
             <span class="chip" class:danger={days < 0} class:warn={days >= 0}>
@@ -466,6 +481,8 @@
         onEdit={() => detail && (form = { kind: detail.kind, entry: detail })}
         onDelete={() => (confirmDelete = detail)}
         onFavorite={toggleFavorite}
+        {templates}
+        onManage={manage}
       />
     {:else}
       <div class="placeholder">
@@ -491,6 +508,7 @@
       entry={form.entry}
       onSave={save}
       onReveal={reveal}
+      {templates}
       onClose={() => (form = null)}
     />
   {/key}
@@ -761,6 +779,16 @@
   .sub {
     color: var(--muted);
     font-size: 12.5px;
+  }
+  .has-2fa {
+    margin-right: 4px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--surface-hover);
+    color: var(--text-2);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
   }
   .empty {
     padding: 36px 16px;

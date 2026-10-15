@@ -40,3 +40,25 @@ pub fn clear_if_unchanged(secret: &str) -> Result<bool, Error> {
     clipboard.clear()?;
     Ok(true)
 }
+
+/// The clipboard image as 8-bit greyscale `(width, height, pixels)`, or `None`
+/// if the clipboard holds no image. Used to read 2FA QR codes from screenshots.
+pub fn image_luma() -> Result<Option<(usize, usize, Vec<u8>)>, Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    let image = match clipboard.get_image() {
+        Ok(image) => image,
+        Err(Error::ContentNotAvailable) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let luma = image
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| {
+            let [r, g, b] = [px[0], px[1], px[2]].map(u32::from);
+            ((r * 299 + g * 587 + b * 114) / 1000) as u8
+        })
+        .collect();
+    Ok(Some((image.width, image.height, luma)))
+}

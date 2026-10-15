@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type Kind = "password" | "api_key" | "token" | "totp" | "note";
-export type SecretField = "primary" | "notes" | "username" | "url" | "totp";
+export type SecretField = "primary" | "notes" | "username" | "url" | "totp" | "code";
 
 export interface Status {
   path: string;
@@ -16,6 +16,7 @@ export interface EntrySummary {
   kind: Kind;
   subtitle: string;
   envVar: string | null;
+  hasTotp: boolean;
   tags: string[];
   favorite: boolean;
   expiresAt: string | null;
@@ -63,6 +64,41 @@ export interface EntryInput {
   scopes: string[];
   issuer: string | null;
   account: string | null;
+  /** A login's 2FA secret or otpauth:// URI: null keeps it, "" removes it. */
+  totp: string | null;
+}
+
+export interface TotpCode {
+  code: string;
+  remaining: number;
+  period: number;
+}
+
+export interface KeyTemplate {
+  id: string;
+  name: string;
+  prefixes: string[];
+  envVar: string;
+  kind: "api_key" | "token";
+  manageUrl: string;
+}
+
+export interface ScannedTotp {
+  uri: string;
+  issuer: string;
+  account: string;
+}
+
+export interface HotkeyStatus {
+  hotkey: string;
+  error: string | null;
+}
+
+export interface HelloStatus {
+  available: boolean;
+  enrolled: boolean;
+  expiresAt: string | null;
+  expired: boolean;
 }
 
 // Field names match hide-core's serde structs.
@@ -204,13 +240,55 @@ export const api = {
   answerAgentRequest: (id: number, decision: Decision) =>
     call<void>("answer_agent_request", { id, decision }),
 
+  totpCode: (id: string) => call<TotpCode>("totp_code", { id }),
+  keyTemplates: () => call<KeyTemplate[]>("key_templates"),
+  openManagePage: (provider: string) => call<void>("open_manage_page", { provider }),
+  scanQrFromClipboard: () => call<ScannedTotp>("scan_qr_from_clipboard"),
+  paletteHide: () => call<void>("palette_hide"),
+  showMain: () => call<void>("show_main"),
+  getHotkey: () => call<HotkeyStatus>("get_hotkey"),
+  setHotkey: (hotkey: string) => call<HotkeyStatus>("set_hotkey", { hotkey }),
+  helloStatus: () => call<HelloStatus>("hello_status"),
+  helloEnable: () => call<void>("hello_enable"),
+  helloDisable: () => call<void>("hello_disable"),
+  helloUnlock: () => call<void>("hello_unlock"),
+
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
   onAgentRequest: (handler: (r: ApprovalRequest) => void) =>
     subscribe<ApprovalRequest>("agent-request", handler),
   onAgentRequestDone: (handler: (id: number) => void) =>
     subscribe<number>("agent-request-done", handler),
+  onPaletteShown: (handler: () => void) => subscribe<null>("palette-shown", handler),
 };
+
+/** Which window this page is running in. In a plain browser, `?palette` previews the palette. */
+export async function windowLabel(): Promise<string> {
+  if (inTauri) {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    return getCurrentWindow().label;
+  }
+  return new URLSearchParams(location.search).has("palette") ? "palette" : "main";
+}
+
+/** Matches a pasted key against the catalog; the longest prefix wins. */
+export function detectTemplate(templates: KeyTemplate[], secret: string): KeyTemplate | null {
+  const s = secret.trim();
+  let best: KeyTemplate | null = null;
+  let bestLen = 0;
+  for (const t of templates)
+    for (const p of t.prefixes)
+      if (s.startsWith(p) && s.length > p.length && p.length > bestLen) {
+        best = t;
+        bestLen = p.length;
+      }
+  return best;
+}
+
+export function templateFor(templates: KeyTemplate[], provider: string | null): KeyTemplate | null {
+  const p = (provider ?? "").trim().toLowerCase();
+  return templates.find((t) => t.id === p || t.name.toLowerCase() === p) ?? null;
+}
 
 function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
   if (!inTauri) {
@@ -255,7 +333,7 @@ export type IconName =
   | "search" | "plus" | "x" | "copy" | "eye" | "eye-off" | "lock" | "key" | "user"
   | "star" | "trash" | "pencil" | "shield" | "dice" | "settings" | "clock" | "file"
   | "terminal" | "globe" | "smartphone" | "tag" | "layers" | "ticket" | "alert"
-  | "check" | "refresh";
+  | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard";
 
 /** Days until `iso` (negative when past), or null. */
 export function daysUntil(iso: string | null): number | null {

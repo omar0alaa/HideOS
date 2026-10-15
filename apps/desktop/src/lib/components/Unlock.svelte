@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { tick } from "svelte";
-  import { api, ApiError, type Status } from "$lib/api";
+  import { onMount, tick } from "svelte";
+  import { api, ApiError, type HelloStatus, type Status } from "$lib/api";
   import Icon from "./Icon.svelte";
 
   let {
@@ -17,6 +17,27 @@
   let error = $state<string | null>(null);
   let capsLock = $state(false);
   let passwordEl = $state<HTMLInputElement>();
+  let hello = $state<HelloStatus | null>(null);
+  const canHello = $derived(!creating && !!hello?.enrolled && !hello.expired);
+
+  onMount(() => {
+    if (status.exists) api.helloStatus().then((h) => (hello = h)).catch(() => {});
+  });
+
+  async function unlockWithHello() {
+    busy = true;
+    error = null;
+    try {
+      await api.helloUnlock();
+      onUnlocked();
+    } catch (err) {
+      error = (err as Error).message;
+      hello = await api.helloStatus().catch(() => null);
+      busy = false;
+      await tick();
+      passwordEl?.focus();
+    }
+  }
 
   const tooShort = $derived(creating && password.length > 0 && password.length < 8);
   const mismatch = $derived(creating && confirm.length > 0 && confirm !== password);
@@ -121,6 +142,15 @@
       {/if}
     </button>
 
+    {#if canHello}
+      <div class="or"><span>or</span></div>
+      <button class="btn hello" type="button" onclick={unlockWithHello} disabled={busy}>
+        <Icon name="fingerprint" size={16} /> Unlock with Windows Hello
+      </button>
+    {:else if hello?.expired}
+      <p class="hint">Windows Hello unlock expired. Enter your master password, then turn it on again in Settings.</p>
+    {/if}
+
     <p class="path" title={status.path}>{status.path}</p>
   </form>
 </main>
@@ -196,6 +226,30 @@
   .submit {
     height: 40px;
     margin-top: 4px;
+  }
+  .or {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: -4px 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .or::before,
+  .or::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  .hello {
+    height: 40px;
+  }
+  .hint {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12.5px;
+    text-align: center;
   }
   .path {
     margin: 0;

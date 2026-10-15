@@ -473,3 +473,23 @@ fn revert_discards_unsaved_changes() {
     assert_eq!(vault.entries().len(), 1);
     assert_eq!(vault.entries()[0].title, "kept");
 }
+
+#[test]
+fn open_with_key_round_trips_and_survives_password_change() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("n", "x")).unwrap();
+    vault.save().unwrap();
+    let key = vault.vault_key_bytes();
+
+    vault.change_password(PW, "a new password", None).unwrap();
+    let reopened = Vault::open_with_key(&path, &key).unwrap();
+    assert_eq!(reopened.entries().len(), 1);
+
+    let mut wrong = *key;
+    wrong[0] ^= 1;
+    assert!(matches!(
+        Vault::open_with_key(&path, &wrong),
+        Err(Error::WrongPassword)
+    ));
+}

@@ -5,6 +5,9 @@ A local-first encrypted vault for passwords, API keys (Claude, OpenAI, …), tok
 - **Encryption:** Argon2id → XChaCha20-Poly1305, with a random vault key wrapped by your master password
 - **No server:** the vault is a single file at `%APPDATA%\HideOS\vault.hide` (override with `HIDE_VAULT`)
 - **Clipboard:** copied secrets clear after 30 s and stay out of Windows clipboard history
+- **Quick search:** press **Ctrl+Shift+Space** anywhere to search and copy without opening the app (configurable)
+- **2FA codes:** stores TOTP secrets and shows live codes; import them by pasting a QR screenshot
+- **Windows Hello:** optionally unlock with PIN, fingerprint or face (master password again every 14 days)
 
 See [PLAN.md](PLAN.md) for the roadmap.
 
@@ -14,6 +17,7 @@ See [PLAN.md](PLAN.md) for the roadmap.
 |---|---|
 | `crates/hide-core` | Vault format, crypto, entries, generator |
 | `crates/hide-clipboard` | Clipboard copy and clear, shared by the CLI and the app |
+| `crates/hide-agent` | Named-pipe protocol between the app and the CLI |
 | `crates/hide-cli` | The `hide` command |
 | `apps/desktop` | Tauri 2 + SvelteKit desktop app |
 
@@ -25,7 +29,7 @@ cargo install --path crates/hide-cli
 
 ```bash
 hide init
-hide add api-key "Claude" --provider anthropic --env ANTHROPIC_API_KEY
+hide add api-key "Claude"        # sk-ant-… is recognised: provider + env var filled in
 hide add password "GitHub" -u omar --url https://github.com --generate
 hide add token "GitHub PAT" -p github --env GITHUB_TOKEN --expires 90d
 hide list
@@ -34,6 +38,10 @@ hide get claude --print         # prints to stdout for scripts
 hide show "GitHub PAT" --reveal
 hide edit "GitHub PAT" --new-secret
 hide gen --passphrase --words 6
+hide add totp "AWS root" --secret-stdin < otpauth-uri.txt   # base32 secret or otpauth:// URI
+hide add password "Bank" -u omar --totp     # prompts for the login's 2FA secret too
+hide totp "AWS root"                        # current 6-digit code
+hide providers                              # the key formats HideOS recognises
 hide passwd
 ```
 

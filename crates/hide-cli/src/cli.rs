@@ -18,7 +18,12 @@ pub struct Cli {
     pub password_stdin: bool,
 
     /// Don't ask the HideOS app; always open the vault with the master password
-    #[arg(long, global = true, env = "HIDE_NO_AGENT")]
+    #[arg(
+        long,
+        global = true,
+        env = "HIDE_NO_AGENT",
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     pub no_agent: bool,
 
     #[command(subcommand)]
@@ -112,6 +117,17 @@ pub enum Command {
     /// Show whether the HideOS app is running and unlocked
     Agent,
 
+    /// Print the current 2FA code of an entry
+    Totp {
+        name: String,
+        /// Copy it to the clipboard instead of printing it
+        #[arg(long)]
+        copy: bool,
+    },
+
+    /// List the API key formats HideOS recognises
+    Providers,
+
     /// Internal: clears the clipboard after a delay if it still holds the secret on stdin
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard { after: u64 },
@@ -147,6 +163,8 @@ pub enum Field {
     Url,
     /// The env var name, e.g. ANTHROPIC_API_KEY
     Env,
+    /// The current 2FA code
+    Totp,
 }
 
 impl From<Field> for hide_core::Field {
@@ -157,6 +175,7 @@ impl From<Field> for hide_core::Field {
             Field::Notes => hide_core::Field::Notes,
             Field::Url => hide_core::Field::Url,
             Field::Env => hide_core::Field::Env,
+            Field::Totp => hide_core::Field::Totp,
         }
     }
 }
@@ -188,6 +207,9 @@ pub struct AddArgs {
     /// TOTP account name
     #[arg(long)]
     pub account: Option<String>,
+    /// Also prompt for this login's 2FA secret (or otpauth:// URI)
+    #[arg(long)]
+    pub totp: bool,
 
     #[command(flatten)]
     pub secret: SecretSource,
@@ -220,6 +242,12 @@ pub struct EditArgs {
     pub favorite: bool,
     #[arg(long)]
     pub unfavorite: bool,
+    /// Prompt for a new 2FA secret (or otpauth:// URI) for this login
+    #[arg(long, conflicts_with = "remove_totp")]
+    pub totp: bool,
+    /// Remove this login's 2FA secret
+    #[arg(long)]
+    pub remove_totp: bool,
 
     /// Prompt for a new secret (the old one is kept in history)
     #[arg(long)]

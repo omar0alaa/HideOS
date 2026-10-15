@@ -133,6 +133,21 @@ pub fn derive_key(password: &[u8], salt: &[u8; SALT_LEN], params: &KdfParams) ->
     Ok(Key(out))
 }
 
+/// A key derived from high-entropy material such as a device signature:
+/// SHA-256 over a context label and the material. Not for passwords; use
+/// [`derive_key`] (Argon2id) for those.
+pub fn key_from_material(context: &[u8], material: &[u8]) -> Key {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(context);
+    hasher.update([0u8]);
+    hasher.update(material);
+    let digest = hasher.finalize();
+    let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
+    bytes.copy_from_slice(&digest);
+    Key(bytes)
+}
+
 pub fn seal(key: &Key, nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     key.cipher()
         .encrypt(

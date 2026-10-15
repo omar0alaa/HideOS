@@ -1,6 +1,17 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, KINDS, kindInfo, type EntryDetail, type EntryInput, type Kind, type SecretField } from "$lib/api";
+  import {
+    api,
+    detectTemplate,
+    KINDS,
+    kindInfo,
+    templateFor,
+    type EntryDetail,
+    type EntryInput,
+    type KeyTemplate,
+    type Kind,
+    type SecretField,
+  } from "$lib/api";
   import Generator from "./Generator.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -11,12 +22,14 @@
     onSave,
     onReveal,
     onClose,
+    templates,
   }: {
     kind: Kind;
     entry: EntryDetail | null;
     onSave: (input: EntryInput) => Promise<string | null>;
     onReveal: (field: SecretField) => Promise<string | undefined>;
     onClose: () => void;
+    templates: KeyTemplate[];
   } = $props();
 
   // The form edits a snapshot; later prop changes don't overwrite what's typed.
@@ -42,6 +55,10 @@
   let notesHidden = $state(init.entry?.hasNotes ?? false);
   let noteBodyHidden = $state(editing && init.kind === "note");
   let showGenerator = $state(false);
+  // A login's 2FA: keep what's stored, set a new one, or remove it.
+  let totpMode = $state<"keep" | "set" | "remove">(init.entry?.hasTotp ? "keep" : "set");
+  let totp = $state("");
+  let scanning = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
 
@@ -49,27 +66,56 @@
     { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[kind],
   );
   const isKey = $derived(kind === "api_key" || kind === "token");
+  const detected = $derived(isKey ? detectTemplate(templates, secret) : null);
+  const known = $derived(isKey ? templateFor(templates, provider) : null);
 
-  // Recognise common key formats and fill in provider + env var if empty.
-  const KEY_PATTERNS: [RegExp, string, string][] = [
-    [/^sk-ant-/, "anthropic", "ANTHROPIC_API_KEY"],
-    [/^(ghp_|gho_|ghu_|ghs_|github_pat_)/, "github", "GITHUB_TOKEN"],
-    [/^glpat-/, "gitlab", "GITLAB_TOKEN"],
-    [/^sk-(proj-)?/, "openai", "OPENAI_API_KEY"],
-    [/^xox[abposr]-/, "slack", "SLACK_TOKEN"],
-    [/^AKIA[0-9A-Z]{12,}/, "aws", "AWS_ACCESS_KEY_ID"],
-    [/^hf_/, "huggingface", "HF_TOKEN"],
-    [/^npm_/, "npm", "NPM_TOKEN"],
-    [/^AIza/, "google", "GOOGLE_API_KEY"],
-    [/^(sk|rk)_(live|test)_/, "stripe", "STRIPE_SECRET_KEY"],
-  ];
+  // Recognise known key formats and fill in provider + env var if empty.
+  function onSecretInput() {
+    if (kind === "totp") return fillFromUri(secret);
+    if (!detected) return;
+    if (!provider.trim()) provider = detected.id;
+    if (!envVar.trim()) envVar = detected.envVar;
+  }
 
-  function detectProvider() {
-    if (!isKey) return;
-    const match = KEY_PATTERNS.find(([re]) => re.test(secret.trim()));
-    if (!match) return;
-    if (!provider.trim()) provider = match[1];
-    if (!envVar.trim()) envVar = match[2];
+  function onProviderInput() {
+    const t = templateFor(templates, provider);
+    if (t && !envVar.trim()) envVar = t.envVar;
+  }
+
+  /** Pre-fills issuer/account from an otpauth:// URI so the user sees them. */
+  function fillFromUri(value: string) {
+    if (!value.trim().startsWith("otpauth://")) return;
+    try {
+      const url = new URL(value.trim());
+      const label = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+      const [labelIssuer, labelAccount] = label.includes(":") ? label.split(/:(.*)/s) : ["", label];
+      if (!issuer.trim()) issuer = url.searchParams.get("issuer") ?? labelIssuer.trim();
+      if (!account.trim()) account = labelAccount.trim();
+      if (!title.trim()) title = issuer;
+    } catch {
+      // The backend validates the URI on save.
+    }
+  }
+
+  async function pasteQr(target: "secret" | "totp") {
+    scanning = true;
+    error = null;
+    try {
+      const scanned = await api.scanQrFromClipboard();
+      if (target === "secret") {
+        secret = scanned.uri;
+        if (!issuer.trim()) issuer = scanned.issuer;
+        if (!account.trim()) account = scanned.account;
+        if (!title.trim()) title = scanned.issuer;
+      } else {
+        totp = scanned.uri;
+        totpMode = "set";
+      }
+    } catch (e) {
+      error = (e as Error).message;
+    } finally {
+      scanning = false;
+    }
   }
 
   function normaliseEnv() {
@@ -139,6 +185,12 @@
       scopes: isKey ? list(scopes, /,/) : [],
       issuer: kind === "totp" ? issuer : null,
       account: kind === "totp" ? account : null,
+      totp:
+        kind !== "password" || totpMode === "keep"
+          ? null
+          : totpMode === "remove"
+            ? ""
+            : totp.trim() || (editing ? "" : null),
     };
     saving = true;
     error = await onSave(input);
@@ -201,14 +253,23 @@
             class="input mono"
             type={showSecret ? "text" : "password"}
             bind:value={secret}
-            oninput={detectProvider}
-            placeholder={editing ? "Leave blank to keep the current value" : ""}
+            oninput={onSecretInput}
+            placeholder={editing
+              ? "Leave blank to keep the current value"
+              : kind === "totp"
+                ? "Base32 secret or otpauth:// URI"
+                : ""}
             autocomplete="new-password"
             spellcheck="false"
           />
           <button type="button" class="icon-btn" onclick={() => (showSecret = !showSecret)} title={showSecret ? "Hide" : "Show"}>
             <Icon name={showSecret ? "eye-off" : "eye"} />
           </button>
+          {#if kind === "totp"}
+            <button type="button" class="btn small" onclick={() => pasteQr("secret")} disabled={scanning} title="Read a QR code screenshot from the clipboard">
+              <Icon name="qr" size={13} /> {scanning ? "Reading…" : "Paste QR"}
+            </button>
+          {/if}
           {#if kind === "password"}
             <button type="button" class="btn small" onclick={quickGenerate} title="Generate a 24-character password">
               <Icon name="dice" size={13} /> Generate
@@ -218,7 +279,13 @@
             </button>
           {/if}
         </div>
-        {#if editing}<small>The previous value is kept in the entry's history.</small>{/if}
+        {#if detected}
+          <small class="detected"><Icon name="check" size={12} /> Recognised: {detected.name} key</small>
+        {:else if editing}
+          <small>The previous value is kept in the entry's history.</small>
+        {:else if kind === "totp"}
+          <small>Copy a screenshot of the setup QR code (Win+Shift+S), then click Paste QR.</small>
+        {/if}
       </label>
       {#if showGenerator}
         <div class="inline-gen">
@@ -238,13 +305,58 @@
         <span>Websites</span>
         <textarea class="input" rows="2" bind:value={urls} placeholder="https://example.com — one per line" spellcheck="false"></textarea>
       </label>
+
+      <div class="field">
+        <span>Two-factor (2FA)</span>
+        {#if totpMode === "keep"}
+          <div class="totp-state">
+            <span class="chip"><Icon name="check" size={11} /> Set up</span>
+            <button type="button" class="btn small" onclick={() => (totpMode = "set")}>Replace</button>
+            <button type="button" class="btn small danger" onclick={() => (totpMode = "remove")}>Remove</button>
+          </div>
+        {:else if totpMode === "remove"}
+          <div class="totp-state">
+            <span class="chip danger">Will be removed</span>
+            <button type="button" class="btn small" onclick={() => (totpMode = "keep")}>Undo</button>
+          </div>
+        {:else}
+          <div class="secret">
+            <input
+              class="input mono"
+              type="password"
+              bind:value={totp}
+              placeholder="Optional: 2FA secret or otpauth:// URI"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn small" onclick={() => pasteQr("totp")} disabled={scanning}>
+              <Icon name="qr" size={13} /> {scanning ? "Reading…" : "Paste QR"}
+            </button>
+            {#if init.entry?.hasTotp}
+              <button type="button" class="btn small" onclick={() => (totpMode = "keep")}>Cancel</button>
+            {/if}
+          </div>
+          <small>HideOS then shows the 6-digit codes, so you don't need a phone app for this account.</small>
+        {/if}
+      </div>
     {/if}
 
     {#if isKey}
       <div class="two">
         <label class="field">
           <span>Provider</span>
-          <input class="input" bind:value={provider} placeholder="anthropic" spellcheck="false" />
+          <input
+            class="input"
+            bind:value={provider}
+            oninput={onProviderInput}
+            list="known-providers"
+            placeholder="anthropic"
+            spellcheck="false"
+          />
+          <datalist id="known-providers">
+            {#each templates as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
+          </datalist>
+          {#if known}<small>{known.name} · default {known.envVar}</small>{/if}
         </label>
         <label class="field">
           <span>Env var name</span>
@@ -359,6 +471,17 @@
   }
   .reveal-btn {
     justify-self: start;
+  }
+  .detected {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--ok) !important;
+  }
+  .totp-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .error-text {
     margin: 0;

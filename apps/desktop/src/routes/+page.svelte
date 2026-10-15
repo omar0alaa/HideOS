@@ -1,12 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, type ApprovalRequest, type Decision, type Status } from "$lib/api";
+  import { api, windowLabel, type ApprovalRequest, type Decision, type Status } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
   import Approval from "$lib/components/Approval.svelte";
+  import Palette from "$lib/components/Palette.svelte";
   import Unlock from "$lib/components/Unlock.svelte";
   import VaultView from "$lib/components/VaultView.svelte";
   import Toasts from "$lib/components/Toasts.svelte";
 
+  /** The main window or the quick-search palette; both load this page. */
+  let label = $state<string | null>(null);
   let status = $state<Status | null>(null);
   let notice = $state<string | null>(null);
   let requests = $state<ApprovalRequest[]>([]);
@@ -39,10 +42,19 @@
   }
 
   onMount(() => {
+    let offs: (() => void)[] = [];
+    windowLabel().then((l) => {
+      label = l;
+      if (l === "main") offs = startMain();
+    });
+    return () => offs.forEach((off) => off());
+  });
+
+  function startMain() {
     refreshStatus();
     // Pick up anything that arrived before this page loaded.
     api.agentRequests().then((pending) => (requests = pending)).catch(() => {});
-    const offs = [
+    return [
       api.onLocked(() => locked("idle")),
       api.onAgentRequest((r) => {
         if (!requests.some((x) => x.id === r.id)) requests = [...requests, r];
@@ -50,11 +62,12 @@
       // Timed out, or answered elsewhere.
       api.onAgentRequestDone((id) => (requests = requests.filter((r) => r.id !== id))),
     ];
-    return () => offs.forEach((off) => off());
-  });
+  }
 </script>
 
-{#if status && !status.unlocked}
+{#if label === "palette"}
+  <Palette />
+{:else if status && !status.unlocked}
   <Unlock
     {status}
     {notice}

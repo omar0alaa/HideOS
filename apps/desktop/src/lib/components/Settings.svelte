@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, ApiError, type AgentStatus, type Status, type TrustedProject } from "$lib/api";
+  import {
+    api,
+    ApiError,
+    type AgentStatus,
+    type HelloStatus,
+    type HotkeyStatus,
+    type Status,
+    type TrustedProject,
+  } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -25,14 +33,55 @@
 
   let agent = $state<AgentStatus | null>(null);
   let trusted = $state<TrustedProject[]>([]);
+  let hotkey = $state<HotkeyStatus | null>(null);
+  let hello = $state<HelloStatus | null>(null);
+  let helloBusy = $state(false);
+
+  const HOTKEYS = ["ctrl+shift+space", "ctrl+alt+space", "ctrl+shift+k", "ctrl+alt+h", "alt+shift+space"];
+  const pretty = (h: string) =>
+    h
+      .split("+")
+      .map((k) => k[0].toUpperCase() + k.slice(1))
+      .join(" + ");
 
   onMount(async () => {
     try {
-      [agent, trusted] = await Promise.all([api.agentStatus(), api.listTrustedProjects()]);
+      [agent, trusted, hotkey] = await Promise.all([
+        api.agentStatus(),
+        api.listTrustedProjects(),
+        api.getHotkey(),
+      ]);
+      hello = await api.helloStatus();
     } catch (e) {
       onError(e);
     }
   });
+
+  async function changeHotkey(e: Event) {
+    const value = (e.currentTarget as HTMLSelectElement).value;
+    try {
+      hotkey = await api.setHotkey(value);
+      toast(`Quick search: ${pretty(value)}`);
+    } catch (err) {
+      toast((err as Error).message, "error");
+      hotkey = await api.getHotkey();
+    }
+  }
+
+  async function toggleHello(on: boolean) {
+    helloBusy = true;
+    try {
+      if (on) await api.helloEnable();
+      else await api.helloDisable();
+      hello = await api.helloStatus();
+      toast(on ? "Windows Hello unlock is on" : "Windows Hello unlock is off");
+    } catch (err) {
+      if (err instanceof ApiError && err.kind === "locked") onError(err);
+      else toast((err as Error).message, "error");
+    } finally {
+      helloBusy = false;
+    }
+  }
 
   async function untrust(path: string) {
     try {
@@ -79,6 +128,58 @@
         The CLI uses the same file, so <code>hide list</code> sees everything here. Override it with the
         <code>HIDE_VAULT</code> environment variable.
       </p>
+    </section>
+
+    <section>
+      <h3>Unlock</h3>
+      {#if hello}
+        <div class="setting">
+          <span class="setting-icon"><Icon name="fingerprint" size={18} /></span>
+          <div class="setting-text">
+            <strong>Windows Hello</strong>
+            <span>
+              {#if !hello.available}
+                Set up a Windows Hello PIN or fingerprint in Windows Settings to use this.
+              {:else if hello.enrolled && !hello.expired}
+                On until {new Date(hello.expiresAt!).toLocaleDateString()}. Then you'll enter your master password once to renew it.
+              {:else if hello.expired}
+                Expired. Turn it on again to keep using it.
+              {:else}
+                Unlock with your PIN, fingerprint or face. Your master password is still needed every 14 days.
+              {/if}
+            </span>
+          </div>
+          {#if hello.available}
+            {#if hello.enrolled && !hello.expired}
+              <button class="btn small" disabled={helloBusy} onclick={() => toggleHello(false)}>Turn off</button>
+            {:else}
+              <button class="btn small primary" disabled={helloBusy} onclick={() => toggleHello(true)}>
+                {helloBusy ? "Waiting for Windows Hello…" : "Turn on"}
+              </button>
+            {/if}
+          {/if}
+        </div>
+      {/if}
+      {#if hotkey}
+        <div class="setting">
+          <span class="setting-icon"><Icon name="keyboard" size={18} /></span>
+          <div class="setting-text">
+            <strong>Quick search</strong>
+            <span>
+              {#if hotkey.error}
+                <span class="error-text">Couldn't register {pretty(hotkey.hotkey)}: {hotkey.error}</span>
+              {:else}
+                Press it anywhere to search and copy without opening this window.
+              {/if}
+            </span>
+          </div>
+          <select class="input hotkey" value={hotkey.hotkey} onchange={changeHotkey} aria-label="Quick search shortcut">
+            {#each HOTKEYS.includes(hotkey.hotkey) ? HOTKEYS : [hotkey.hotkey, ...HOTKEYS] as h (h)}
+              <option value={h}>{pretty(h)}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
     </section>
 
     <section>
@@ -187,6 +288,44 @@
     display: flex;
     align-items: center;
     gap: 9px;
+  }
+  .setting {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 0;
+  }
+  .setting + .setting {
+    border-top: 1px solid var(--border);
+  }
+  .setting-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .setting-text {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 1px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .setting-text strong {
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .hotkey {
+    width: auto;
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 13px;
   }
   .agent {
     display: flex;

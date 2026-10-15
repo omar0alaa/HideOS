@@ -98,6 +98,31 @@ impl Vault {
         })
     }
 
+    /// Opens with the raw vault key instead of the password, for device unlock
+    /// (Windows Hello). A wrong key fails like a wrong password.
+    pub fn open_with_key(path: impl AsRef<Path>, key: &[u8; crypto::KEY_LEN]) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let bytes = read_vault_file(&path)?;
+        let (header, ciphertext) = Header::decode(&bytes)?;
+        let vault_key = Key::from_slice(key).expect("KEY_LEN bytes");
+        let data = decrypt_payload(&vault_key, &header, &bytes, ciphertext)
+            .map_err(|_| Error::WrongPassword)?;
+        Ok(Self {
+            path,
+            header,
+            vault_key,
+            data,
+            dirty: false,
+            backup_count: DEFAULT_BACKUP_COUNT,
+        })
+    }
+
+    /// The raw vault key, for wrapping under a device key (Windows Hello).
+    /// It unlocks everything: keep it in memory only, and only as long as needed.
+    pub fn vault_key_bytes(&self) -> Zeroizing<[u8; crypto::KEY_LEN]> {
+        Zeroizing::new(*self.vault_key.as_bytes())
+    }
+
     /// Picks up a newer revision saved by another process (e.g. the CLI while
     /// the GUI is open), using the in-memory vault key, so no password is
     /// needed. This still works after a password change elsewhere, because

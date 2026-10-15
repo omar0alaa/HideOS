@@ -19,7 +19,10 @@ const day = 86_400_000;
 const iso = (offsetDays: number) => new Date(Date.now() + offsetDays * day).toISOString();
 
 let exists = true;
-let unlocked = false;
+let hotkey = "ctrl+shift+space";
+let helloEnrolled = true;
+// `?unlocked` starts unlocked, handy for previewing the palette (`?palette&unlocked`).
+let unlocked = new URLSearchParams(globalThis.location?.search ?? "").has("unlocked");
 let master = "password123";
 
 function make(partial: Partial<MockEntry> & { title: string; kind: Kind; secret: string }): MockEntry {
@@ -52,7 +55,7 @@ const entries: MockEntry[] = [
   make({ title: "Claude API", kind: "api_key", secret: "sk-ant-api03-mock-key", provider: "anthropic", envVar: "ANTHROPIC_API_KEY", tags: ["dev", "ai"], favorite: true, lastUsed: iso(-1) }),
   make({ title: "GitHub PAT", kind: "token", secret: "ghp_mockmockmockmock", provider: "github", envVar: "GITHUB_TOKEN", scopes: ["repo", "workflow"], tags: ["dev"], expiresAt: iso(6), historyCount: 2 }),
   make({ title: "OpenAI", kind: "api_key", secret: "sk-proj-mock", provider: "openai", envVar: "OPENAI_API_KEY", tags: ["ai"] }),
-  make({ title: "Personal email", kind: "password", secret: "correct-horse-battery", username: "omar@example.com", urls: ["https://mail.example.com"], favorite: true, hasNotes: true, notes: "Recovery phone ends in 42" }),
+  make({ title: "Personal email", kind: "password", secret: "correct-horse-battery", username: "omar@example.com", urls: ["https://mail.example.com"], favorite: true, hasNotes: true, notes: "Recovery phone ends in 42", hasTotp: true }),
   make({ title: "Bank", kind: "password", secret: "Xk#9vQ!2mLp@7", username: "omar", urls: ["https://bank.example.com"], tags: ["finance"] }),
   make({ title: "Old staging token", kind: "token", secret: "stg_expired", provider: "vercel", expiresAt: iso(-10) }),
   make({ title: "AWS root 2FA", kind: "totp", secret: "JBSWY3DPEHPK3PXP", issuer: "AWS", account: "root", digits: 6, period: 30 }),
@@ -130,7 +133,7 @@ function summary(e: MockEntry) {
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
 }
 
 function detail(e: MockEntry): EntryDetail {
@@ -209,6 +212,47 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       return;
     }
     case "copy_text":
+      return;
+    case "totp_code": {
+      needUnlocked();
+      find(args.id);
+      const period = 30;
+      const now = Math.floor(Date.now() / 1000);
+      const code = String((Math.floor(now / period) * 7919) % 1_000_000).padStart(6, "0");
+      return { code, remaining: period - (now % period), period };
+    }
+    case "key_templates":
+      return [
+        { id: "anthropic", name: "Anthropic", prefixes: ["sk-ant-"], envVar: "ANTHROPIC_API_KEY", kind: "api_key", manageUrl: "https://console.anthropic.com/settings/keys" },
+        { id: "openai", name: "OpenAI", prefixes: ["sk-proj-", "sk-"], envVar: "OPENAI_API_KEY", kind: "api_key", manageUrl: "https://platform.openai.com/api-keys" },
+        { id: "github", name: "GitHub", prefixes: ["github_pat_", "ghp_"], envVar: "GITHUB_TOKEN", kind: "token", manageUrl: "https://github.com/settings/tokens" },
+        { id: "vercel", name: "Vercel", prefixes: [], envVar: "VERCEL_TOKEN", kind: "token", manageUrl: "https://vercel.com/account/tokens" },
+      ];
+    case "open_manage_page":
+      return;
+    case "scan_qr_from_clipboard":
+      await sleep(300);
+      return { uri: "otpauth://totp/Example:you?secret=JBSWY3DPEHPK3PXP&issuer=Example", issuer: "Example", account: "you" };
+    case "palette_hide":
+    case "show_main":
+      return;
+    case "get_hotkey":
+      return { hotkey, error: null };
+    case "set_hotkey":
+      hotkey = String(args.hotkey);
+      return { hotkey, error: null };
+    case "hello_status":
+      return { available: true, enrolled: helloEnrolled, expiresAt: helloEnrolled ? iso(14) : null, expired: false };
+    case "hello_enable":
+      await sleep(600);
+      helloEnrolled = true;
+      return;
+    case "hello_disable":
+      helloEnrolled = false;
+      return;
+    case "hello_unlock":
+      await sleep(600);
+      unlocked = true;
       return;
     case "save_entry": {
       needUnlocked();

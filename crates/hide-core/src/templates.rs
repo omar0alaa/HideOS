@@ -1,0 +1,264 @@
+//! Known API key and token formats: recognising a pasted key fills in the
+//! provider and env var name and links to where the key is managed.
+
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateKind {
+    ApiKey,
+    Token,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTemplate {
+    /// Stored as the entry's provider, e.g. `anthropic`.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Key prefixes; empty when the provider's keys have no recognisable shape.
+    pub prefixes: &'static [&'static str],
+    pub env_var: &'static str,
+    pub kind: TemplateKind,
+    pub manage_url: &'static str,
+}
+
+const fn t(
+    id: &'static str,
+    name: &'static str,
+    prefixes: &'static [&'static str],
+    env_var: &'static str,
+    kind: TemplateKind,
+    manage_url: &'static str,
+) -> KeyTemplate {
+    KeyTemplate {
+        id,
+        name,
+        prefixes,
+        env_var,
+        kind,
+        manage_url,
+    }
+}
+
+use TemplateKind::{ApiKey, Token};
+
+pub const TEMPLATES: &[KeyTemplate] = &[
+    t(
+        "anthropic",
+        "Anthropic",
+        &["sk-ant-"],
+        "ANTHROPIC_API_KEY",
+        ApiKey,
+        "https://console.anthropic.com/settings/keys",
+    ),
+    t(
+        "openrouter",
+        "OpenRouter",
+        &["sk-or-"],
+        "OPENROUTER_API_KEY",
+        ApiKey,
+        "https://openrouter.ai/keys",
+    ),
+    t(
+        "openai",
+        "OpenAI",
+        &["sk-proj-", "sk-svcacct-", "sk-admin-", "sk-"],
+        "OPENAI_API_KEY",
+        ApiKey,
+        "https://platform.openai.com/api-keys",
+    ),
+    t(
+        "github",
+        "GitHub",
+        &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
+        "GITHUB_TOKEN",
+        Token,
+        "https://github.com/settings/tokens",
+    ),
+    t(
+        "gitlab",
+        "GitLab",
+        &["glpat-"],
+        "GITLAB_TOKEN",
+        Token,
+        "https://gitlab.com/-/user_settings/personal_access_tokens",
+    ),
+    t(
+        "huggingface",
+        "Hugging Face",
+        &["hf_"],
+        "HF_TOKEN",
+        Token,
+        "https://huggingface.co/settings/tokens",
+    ),
+    t(
+        "groq",
+        "Groq",
+        &["gsk_"],
+        "GROQ_API_KEY",
+        ApiKey,
+        "https://console.groq.com/keys",
+    ),
+    t(
+        "xai",
+        "xAI",
+        &["xai-"],
+        "XAI_API_KEY",
+        ApiKey,
+        "https://console.x.ai",
+    ),
+    t(
+        "google",
+        "Google Cloud / Gemini",
+        &["AIza"],
+        "GOOGLE_API_KEY",
+        ApiKey,
+        "https://console.cloud.google.com/apis/credentials",
+    ),
+    t(
+        "aws",
+        "AWS access key",
+        &["AKIA", "ASIA"],
+        "AWS_ACCESS_KEY_ID",
+        ApiKey,
+        "https://console.aws.amazon.com/iam/home#/security_credentials",
+    ),
+    t(
+        "stripe",
+        "Stripe",
+        &["sk_live_", "sk_test_", "rk_live_", "rk_test_"],
+        "STRIPE_SECRET_KEY",
+        ApiKey,
+        "https://dashboard.stripe.com/apikeys",
+    ),
+    t(
+        "slack",
+        "Slack",
+        &["xoxb-", "xoxp-", "xoxa-", "xoxe-"],
+        "SLACK_TOKEN",
+        Token,
+        "https://api.slack.com/apps",
+    ),
+    t(
+        "npm",
+        "npm",
+        &["npm_"],
+        "NPM_TOKEN",
+        Token,
+        "https://www.npmjs.com/",
+    ),
+    t(
+        "pypi",
+        "PyPI",
+        &["pypi-"],
+        "PYPI_API_TOKEN",
+        Token,
+        "https://pypi.org/manage/account/token/",
+    ),
+    t(
+        "digitalocean",
+        "DigitalOcean",
+        &["dop_v1_"],
+        "DIGITALOCEAN_TOKEN",
+        Token,
+        "https://cloud.digitalocean.com/account/api/tokens",
+    ),
+    t(
+        "sendgrid",
+        "SendGrid",
+        &["SG."],
+        "SENDGRID_API_KEY",
+        ApiKey,
+        "https://app.sendgrid.com/settings/api_keys",
+    ),
+    t(
+        "linear",
+        "Linear",
+        &["lin_api_"],
+        "LINEAR_API_KEY",
+        ApiKey,
+        "https://linear.app/settings/api",
+    ),
+    t(
+        "notion",
+        "Notion",
+        &["ntn_", "secret_"],
+        "NOTION_API_KEY",
+        ApiKey,
+        "https://www.notion.so/my-integrations",
+    ),
+    t(
+        "mistral",
+        "Mistral",
+        &[],
+        "MISTRAL_API_KEY",
+        ApiKey,
+        "https://console.mistral.ai/api-keys",
+    ),
+    t(
+        "vercel",
+        "Vercel",
+        &[],
+        "VERCEL_TOKEN",
+        Token,
+        "https://vercel.com/account/tokens",
+    ),
+    t(
+        "cloudflare",
+        "Cloudflare",
+        &[],
+        "CLOUDFLARE_API_TOKEN",
+        Token,
+        "https://dash.cloudflare.com/profile/api-tokens",
+    ),
+];
+
+/// The template whose longest prefix matches, so `sk-ant-…` beats `sk-`.
+pub fn detect(secret: &str) -> Option<&'static KeyTemplate> {
+    let secret = secret.trim();
+    TEMPLATES
+        .iter()
+        .flat_map(|t| t.prefixes.iter().map(move |p| (t, *p)))
+        .filter(|(_, prefix)| secret.starts_with(prefix) && secret.len() > prefix.len())
+        .max_by_key(|(_, prefix)| prefix.len())
+        .map(|(t, _)| t)
+}
+
+/// Matches an entry's provider field by id or display name.
+pub fn for_provider(provider: &str) -> Option<&'static KeyTemplate> {
+    let provider = provider.trim();
+    TEMPLATES
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(provider) || t.name.eq_ignore_ascii_case(provider))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longest_prefix_wins() {
+        assert_eq!(detect("sk-ant-api03-xyz").unwrap().id, "anthropic");
+        assert_eq!(detect("sk-or-v1-abc").unwrap().id, "openrouter");
+        assert_eq!(detect("sk-proj-abc").unwrap().id, "openai");
+        assert_eq!(detect("sk-abc").unwrap().id, "openai");
+        assert_eq!(
+            detect("  github_pat_11AB ").unwrap().env_var,
+            "GITHUB_TOKEN"
+        );
+        assert_eq!(detect("AKIAIOSFODNN7EXAMPLE").unwrap().id, "aws");
+        assert!(detect("sk-").is_none(), "a bare prefix isn't a key");
+        assert!(detect("hunter2").is_none());
+    }
+
+    #[test]
+    fn provider_lookup_and_catalog_sanity() {
+        assert_eq!(for_provider("GitHub").unwrap().id, "github");
+        assert_eq!(for_provider("hugging face").unwrap().id, "huggingface");
+        for t in TEMPLATES {
+            assert!(crate::profile::is_valid_env_var(t.env_var), "{}", t.id);
+            assert!(t.manage_url.starts_with("https://"), "{}", t.id);
+        }
+    }
+}

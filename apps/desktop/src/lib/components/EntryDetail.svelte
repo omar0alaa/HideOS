@@ -1,6 +1,15 @@
 <script lang="ts">
-  import { daysUntil, EXPIRING_SOON_DAYS, kindInfo, type EntryDetail, type SecretField } from "$lib/api";
+  import {
+    daysUntil,
+    EXPIRING_SOON_DAYS,
+    kindInfo,
+    templateFor,
+    type EntryDetail,
+    type KeyTemplate,
+    type SecretField,
+  } from "$lib/api";
   import Icon from "./Icon.svelte";
+  import TotpCode from "./TotpCode.svelte";
 
   let {
     detail,
@@ -10,8 +19,12 @@
     onEdit,
     onDelete,
     onFavorite,
+    templates,
+    onManage,
   }: {
     detail: EntryDetail;
+    templates: KeyTemplate[];
+    onManage: (provider: string) => void;
     onCopy: (field: SecretField, label: string) => void;
     onCopyText: (value: string, label: string) => void;
     onReveal: (field: SecretField) => Promise<string | undefined>;
@@ -50,6 +63,7 @@
     { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[detail.kind],
   );
   const days = $derived(daysUntil(detail.expiresAt));
+  const template = $derived(templateFor(templates, detail.provider));
 
   const fmtDate = (iso: string) =>
     new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
@@ -84,6 +98,15 @@
         <Icon name={revealed[field] !== undefined ? "eye-off" : "eye"} />
       </button>
       <button class="icon-btn" onclick={() => onCopy(field, label)} title="Copy"><Icon name="copy" /></button>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet codeRow(label: string)}
+  <div class="row">
+    <div class="label">{label}</div>
+    <div class="value wide">
+      <TotpCode id={detail.id} onCopy={() => onCopy("code", label)} />
     </div>
   </div>
 {/snippet}
@@ -138,12 +161,23 @@
         {@render textRow(i === 0 ? "Website" : "", url, () => onCopyText(url, "Website"))}
       {/each}
       {#if detail.hasTotp}
+        {@render codeRow("2FA code")}
         {@render secretRow("2FA secret", "totp")}
       {/if}
     {:else if detail.kind === "api_key" || detail.kind === "token"}
       {@render secretRow(secretLabel, "primary")}
       {#if detail.provider}
-        {@render textRow("Provider", detail.provider)}
+        <div class="row">
+          <div class="label">Provider</div>
+          <div class="value">{template?.name ?? detail.provider}</div>
+          <div class="actions">
+            {#if template}
+              <button class="btn small ghost" onclick={() => onManage(detail.provider!)} title={template.manageUrl}>
+                Manage keys <Icon name="external" size={12} />
+              </button>
+            {/if}
+          </div>
+        </div>
       {/if}
       {#if detail.envVar}
         {@render textRow("Env var", detail.envVar, () => onCopyText(detail.envVar!, "Env var name"), true)}
@@ -152,6 +186,7 @@
         {@render textRow("Scopes", detail.scopes.join(", "))}
       {/if}
     {:else if detail.kind === "totp"}
+      {@render codeRow("Code")}
       {@render secretRow(secretLabel, "primary")}
       {#if detail.issuer}{@render textRow("Issuer", detail.issuer)}{/if}
       {#if detail.account}{@render textRow("Account", detail.account)}{/if}
@@ -249,6 +284,9 @@
     color: var(--muted);
     font-size: 12.5px;
     font-weight: 550;
+  }
+  .value.wide {
+    grid-column: 2 / 4;
   }
   .value {
     min-width: 0;

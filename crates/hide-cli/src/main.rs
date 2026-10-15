@@ -18,6 +18,7 @@ use clap::Parser;
 use hide_agent::{Request, Response};
 use hide_core::{
     Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig, Vault, generator,
+    templates,
 };
 use zeroize::Zeroizing;
 
@@ -73,6 +74,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Passwd => passwd(&ctx.path()?, &ctx.input),
         Command::ClearClipboard { after } => clear_clipboard_later(after),
         Command::Agent => agent::status(&ctx),
+        Command::Totp { name, copy } => get(&ctx, &name, Field::Totp, !copy, 30),
+        Command::Providers => providers(),
         Command::Run { source, command } => env_cmd::run(&ctx, &source, &command),
         Command::Env { source, format } => env_cmd::print_env(&ctx, &source, format),
         Command::Profile(cmd) => profile_cmd::run(&ctx, cmd),
@@ -128,8 +131,33 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
     if (args.issuer.is_some() || args.account.is_some()) && args.kind != Kind::Totp {
         bail!("--issuer/--account only apply to totp entries");
     }
+    if args.totp && args.kind != Kind::Password {
+        bail!(
+            "--totp only applies to password entries; add a standalone 2FA secret with `hide add totp`"
+        );
+    }
     let secret = obtain_secret(&args.secret, input, secret_label(args.kind))?;
     let secret = secret.as_str();
+
+    // Recognise known key formats to fill in the provider and env var name.
+    let (mut provider, mut env) = (args.provider.clone(), args.env.clone());
+    if matches!(args.kind, Kind::ApiKey | Kind::Token) {
+        let template = provider
+            .as_deref()
+            .and_then(templates::for_provider)
+            .or_else(|| templates::detect(secret));
+        if let Some(t) = template {
+            provider.get_or_insert_with(|| t.id.to_owned());
+            env.get_or_insert_with(|| t.env_var.to_owned());
+            eprintln!(
+                "{} key; env var {}. Manage keys at {}",
+                t.name,
+                env.as_deref().unwrap_or(""),
+                t.manage_url
+            );
+        }
+    }
+
     let kind = match args.kind {
         Kind::Password => EntryKind::Password {
             username: args.username.clone().unwrap_or_default(),
@@ -138,22 +166,22 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
             totp: None,
         },
         Kind::ApiKey => EntryKind::ApiKey {
-            provider: args.provider.clone().unwrap_or_default(),
+            provider: provider.unwrap_or_default(),
             key: secret.into(),
-            env_var: args.env.clone(),
+            env_var: env,
             scopes: Vec::new(),
         },
         Kind::Token => EntryKind::Token {
-            provider: args.provider.clone().unwrap_or_default(),
+            provider: provider.unwrap_or_default(),
             token: secret.into(),
-            env_var: args.env.clone(),
+            env_var: env,
             scopes: Vec::new(),
         },
-        Kind::Totp => EntryKind::Totp(TotpConfig::new(
-            args.issuer.clone().unwrap_or_else(|| args.title.clone()),
-            args.account.clone().unwrap_or_default(),
+        Kind::Totp => EntryKind::Totp(TotpConfig::from_input(
             secret,
-        )),
+            &args.issuer.clone().unwrap_or_else(|| args.title.clone()),
+            &args.account.clone().unwrap_or_default(),
+        )?),
         Kind::Note => EntryKind::Note {
             body: secret.into(),
         },
@@ -165,6 +193,14 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
     )?;
 
     let mut entry = Entry::new(&args.title, kind).with_tags(args.tags);
+    if args.totp {
+        let uri = input.secret("2FA secret or otpauth:// URI", false)?;
+        let username = args.username.as_deref().unwrap_or("");
+        let config = TotpConfig::from_input(&uri, &args.title, username)?;
+        if let EntryKind::Password { totp, .. } = &mut entry.kind {
+            *totp = Some(config);
+        }
+    }
     if let Some(expires) = &args.expires {
         entry.expires_at = Some(parse_expiry(expires)?);
     }
@@ -200,10 +236,30 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
         (None, true) => Some(None),
         (None, false) => None,
     };
+    if (args.totp || args.remove_totp) && !matches!(entry.kind, EntryKind::Password { .. }) {
+        bail!("--totp/--remove-totp only apply to password entries");
+    }
     let wants_secret = args.new_secret || args.secret.generate || args.secret.secret_stdin;
     let new_secret = if wants_secret {
         let label = secret_label_for(&entry.kind);
         Some(obtain_secret(&args.secret, input, label)?)
+    } else {
+        None
+    };
+    // A TOTP entry's new secret may be an otpauth:// URI with new settings.
+    let new_totp_entry = match (&entry.kind, &new_secret) {
+        (EntryKind::Totp(t), Some(s)) => Some(TotpConfig::from_input(s, &t.issuer, &t.account)?),
+        _ => None,
+    };
+    let login_totp = if args.totp {
+        let username = match &entry.kind {
+            EntryKind::Password { username, .. } => username.clone(),
+            _ => String::new(),
+        };
+        let uri = input.secret("2FA secret or otpauth:// URI", false)?;
+        Some(Some(TotpConfig::from_input(&uri, &entry.title, &username)?))
+    } else if args.remove_totp {
+        Some(None)
     } else {
         None
     };
@@ -213,11 +269,19 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
             e.title = title;
         }
         match &mut e.kind {
-            EntryKind::Password { username, urls, .. } => {
+            EntryKind::Password {
+                username,
+                urls,
+                totp,
+                ..
+            } => {
                 if let Some(u) = args.username {
                     *username = u;
                 }
                 urls.extend(args.add_urls);
+                if let Some(new) = login_totp {
+                    *totp = new;
+                }
             }
             EntryKind::ApiKey {
                 provider, env_var, ..
@@ -249,7 +313,12 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
         if args.unfavorite {
             e.favorite = false;
         }
-        if let Some(secret) = &new_secret {
+        if let Some(config) = new_totp_entry {
+            e.set_primary_secret(config.secret.clone());
+            if let EntryKind::Totp(t) = &mut e.kind {
+                *t = config;
+            }
+        } else if let Some(secret) = &new_secret {
             e.set_primary_secret(secret.as_str());
         }
     })?;
@@ -324,7 +393,13 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
                 lines.push(("URLs", urls.join(", ")));
             }
             if let Some(t) = totp {
-                lines.push(("TOTP", format!("{} ({})", t.issuer, secret(&t.secret))));
+                lines.push(("2FA", format!("{} ({})", t.issuer, secret(&t.secret))));
+                if reveal && let Ok(code) = t.now() {
+                    lines.push((
+                        "2FA code",
+                        format!("{} (valid for {} s)", code.code, code.remaining),
+                    ));
+                }
             }
         }
         EntryKind::ApiKey {
@@ -340,6 +415,9 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
             scopes,
         } => {
             lines.push(("Provider", provider.clone()));
+            if let Some(t) = templates::for_provider(provider) {
+                lines.push(("Manage at", t.manage_url.to_owned()));
+            }
             lines.push((
                 if matches!(e.kind, EntryKind::ApiKey { .. }) {
                     "Key"
@@ -363,6 +441,12 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
                 "Settings",
                 format!("{} digits, {} s, {:?}", t.digits, t.period, t.algorithm),
             ));
+            if reveal && let Ok(code) = t.now() {
+                lines.push((
+                    "Code",
+                    format!("{} (valid for {} s)", code.code, code.remaining),
+                ));
+            }
         }
         EntryKind::Note { body } => lines.push(("Note", secret(body))),
     }
@@ -417,7 +501,7 @@ fn get(ctx: &Ctx, name: &str, field: Field, print: bool, clear_after: u64) -> Re
             let (id, title) = (e.id, e.title.clone());
             let value = e
                 .field(field)
-                .map(|v| Zeroizing::new(v.to_owned()))
+                .map(|v| Zeroizing::new(v.into_owned()))
                 .ok_or_else(|| anyhow!("{title:?} has no {}", field.label()))?;
             vault.mark_used(id)?;
             if let Err(e) = vault.save() {
@@ -520,6 +604,30 @@ fn clear_clipboard_later(after: u64) -> Result<()> {
     io::stdin().lock().read_to_string(&mut secret)?;
     thread::sleep(Duration::from_secs(after));
     hide_clipboard::clear_if_unchanged(&secret)?;
+    Ok(())
+}
+
+fn providers() -> Result<()> {
+    let rows: Vec<[String; 4]> = templates::TEMPLATES
+        .iter()
+        .map(|t| {
+            let prefixes = if t.prefixes.is_empty() {
+                "-".to_owned()
+            } else {
+                t.prefixes.join(" ")
+            };
+            [
+                t.id.to_owned(),
+                t.env_var.to_owned(),
+                prefixes,
+                t.manage_url.to_owned(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["PROVIDER", "ENV VAR", "KEY PREFIXES", "MANAGE KEYS"],
+        &rows,
+    );
     Ok(())
 }
 

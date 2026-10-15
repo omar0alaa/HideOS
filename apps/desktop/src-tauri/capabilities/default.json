@@ -1,7 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: core APIs only. Vault access goes through HideOS commands.",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Main and quick-search windows: core APIs only. Vault access goes through HideOS commands.",
+  "windows": [
+    "main",
+    "palette"
+  ],
+  "permissions": [
+    "core:default"
+  ]
 }

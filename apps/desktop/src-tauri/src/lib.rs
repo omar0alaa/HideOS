@@ -1,6 +1,9 @@
 mod agent;
 mod dto;
+mod hello;
+mod palette;
 mod profiles;
+mod tools;
 
 use std::{
     path::PathBuf,
@@ -13,7 +16,8 @@ use hide_core::{
     Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString, TotpConfig,
     Uuid, Vault, generator,
 };
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_global_shortcut::ShortcutState;
 use zeroize::Zeroizing;
 
 use crate::dto::{
@@ -28,6 +32,7 @@ pub(crate) struct AppState {
     pub(crate) path: PathBuf,
     session: Mutex<Session>,
     pub(crate) agent: agent::AgentState,
+    pub(crate) palette: palette::PaletteState,
 }
 
 pub(crate) struct Session {
@@ -119,7 +124,7 @@ impl AppState {
 }
 
 /// Runs blocking work (Argon2 takes a few hundred ms) off the main thread.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> CmdResult<T> + Send + 'static,
 ) -> CmdResult<T> {
     tauri::async_runtime::spawn_blocking(f)
@@ -285,13 +290,19 @@ fn to_generated(g: generator::Generated) -> Generated {
     }
 }
 
-fn find(vault: &Vault, id: Uuid) -> CmdResult<&Entry> {
+pub(crate) fn find(vault: &Vault, id: Uuid) -> CmdResult<&Entry> {
     vault
         .get(id)
         .ok_or_else(|| CommandError::Invalid("That entry no longer exists.".into()))
 }
 
 fn field_value(e: &Entry, field: SecretField) -> CmdResult<Zeroizing<String>> {
+    if let SecretField::Code = field {
+        let totp = e
+            .totp()
+            .ok_or_else(|| CommandError::Invalid("This entry has no 2FA secret.".into()))?;
+        return Ok(Zeroizing::new(totp.now()?.code));
+    }
     let value = match (field, &e.kind) {
         (SecretField::Primary, _) => e.primary_secret().expose(),
         (SecretField::Notes, _) => e.notes.expose(),
@@ -340,6 +351,14 @@ fn optional(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
+/// A login's optional 2FA: blank means none.
+fn login_totp(input: Option<&str>, title: &str, username: &str) -> CmdResult<Option<TotpConfig>> {
+    match input.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => Ok(Some(TotpConfig::from_input(value, title, username)?)),
+    }
+}
+
 fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
     let title = clean_title(vault, &input.title, None)?;
     let secret = SecretString::new(Zeroizing::new(input.secret.unwrap_or_default()).as_str());
@@ -347,12 +366,16 @@ fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
         return Err(CommandError::Invalid("The secret can't be empty.".into()));
     }
     let kind = match input.kind.as_str() {
-        "password" => EntryKind::Password {
-            username: input.username.unwrap_or_default().trim().to_owned(),
-            password: secret,
-            urls: clean_list(input.urls),
-            totp: None,
-        },
+        "password" => {
+            let username = input.username.unwrap_or_default().trim().to_owned();
+            let totp = login_totp(input.totp.as_deref(), &title, &username)?;
+            EntryKind::Password {
+                username,
+                password: secret,
+                urls: clean_list(input.urls),
+                totp,
+            }
+        }
         "api_key" => EntryKind::ApiKey {
             provider: input.provider.unwrap_or_default().trim().to_owned(),
             key: secret,
@@ -365,11 +388,11 @@ fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
             env_var: optional(input.env_var),
             scopes: clean_list(input.scopes),
         },
-        "totp" => EntryKind::Totp(TotpConfig::new(
-            optional(input.issuer).unwrap_or_else(|| title.clone()),
+        "totp" => EntryKind::Totp(TotpConfig::from_input(
+            secret.expose(),
+            &optional(input.issuer).unwrap_or_else(|| title.clone()),
             input.account.unwrap_or_default().trim(),
-            secret,
-        )),
+        )?),
         "note" => EntryKind::Note { body: secret },
         other => {
             return Err(CommandError::Invalid(format!(
@@ -396,6 +419,20 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
     let title = clean_title(vault, &input.title, Some(id))?;
     let secret = input.secret.map(Zeroizing::new).filter(|s| !s.is_empty());
     let notes = input.notes.map(Zeroizing::new);
+    // Parse 2FA input up front so a bad secret rejects the whole save.
+    let new_totp_entry = match (&existing.kind, &secret) {
+        (EntryKind::Totp(t), Some(s)) => Some(TotpConfig::from_input(
+            s,
+            &optional(input.issuer.clone()).unwrap_or_else(|| t.issuer.clone()),
+            input.account.as_deref().unwrap_or(&t.account).trim(),
+        )?),
+        _ => None,
+    };
+    let username = input.username.clone().unwrap_or_default().trim().to_owned();
+    let new_login_totp = match &input.totp {
+        Some(value) => Some(login_totp(Some(value), &title, &username)?),
+        None => None,
+    };
 
     vault.update(id, |e| {
         e.title = title;
@@ -406,9 +443,17 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
             e.notes = SecretString::new(notes.as_str());
         }
         match &mut e.kind {
-            EntryKind::Password { username, urls, .. } => {
-                *username = input.username.unwrap_or_default().trim().to_owned();
+            EntryKind::Password {
+                username: name,
+                urls,
+                totp,
+                ..
+            } => {
+                *name = username;
                 *urls = clean_list(input.urls);
+                if let Some(new) = new_login_totp {
+                    *totp = new;
+                }
             }
             EntryKind::ApiKey {
                 provider,
@@ -434,7 +479,12 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
             }
             EntryKind::Note { .. } => {}
         }
-        if let Some(secret) = &secret {
+        if let Some(config) = new_totp_entry {
+            e.set_primary_secret(config.secret.clone());
+            if let EntryKind::Totp(t) = &mut e.kind {
+                *t = config;
+            }
+        } else if let Some(secret) = &secret {
             e.set_primary_secret(secret.as_str());
         }
     })?;
@@ -471,10 +521,31 @@ pub fn run() {
                 copied: None,
             }),
             agent: agent::AgentState::default(),
+            palette: palette::PaletteState::default(),
         })
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        palette::toggle(app);
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             spawn_auto_lock(app.handle().clone());
             agent::start(app.handle().clone());
+            palette::setup(app.handle())?;
+            // The hidden palette window would otherwise keep the app running.
+            if let Some(main) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                main.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { .. } = event {
+                        handle.exit(0);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -501,6 +572,18 @@ pub fn run() {
             profiles::delete_profile,
             profiles::list_trusted_projects,
             profiles::untrust_project,
+            tools::totp_code,
+            tools::key_templates,
+            tools::open_manage_page,
+            tools::scan_qr_from_clipboard,
+            palette::palette_hide,
+            palette::show_main,
+            palette::get_hotkey,
+            palette::set_hotkey,
+            hello::hello_status,
+            hello::hello_enable,
+            hello::hello_disable,
+            hello::hello_unlock,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HideOS")

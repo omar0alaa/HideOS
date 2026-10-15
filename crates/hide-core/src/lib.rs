@@ -22,6 +22,8 @@ pub mod paths;
 pub mod profile;
 pub mod project;
 pub mod secret;
+pub mod templates;
+pub mod totp;
 pub mod vault;
 
 pub use crypto::KdfParams;
@@ -32,5 +34,7 @@ pub use paths::default_vault_path;
 pub use profile::{EnvSpec, Profile, ProfileVar, ResolvedVar, VarRef};
 pub use project::{PROJECT_FILE_NAME, Project, ProjectFile, TrustedProject};
 pub use secret::SecretString;
+pub use templates::KeyTemplate;
+pub use totp::TotpCode;
 pub use uuid::Uuid;
 pub use vault::Vault;

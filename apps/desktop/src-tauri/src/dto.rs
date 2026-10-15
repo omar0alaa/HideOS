@@ -22,6 +22,7 @@ pub struct EntrySummary {
     pub kind: &'static str,
     pub subtitle: String,
     pub env_var: Option<String>,
+    pub has_totp: bool,
     pub tags: Vec<String>,
     pub favorite: bool,
     pub expires_at: Option<DateTime<Utc>>,
@@ -51,6 +52,7 @@ impl From<&Entry> for EntrySummary {
             kind: e.kind.type_name(),
             subtitle,
             env_var: e.env_var().map(str::to_owned),
+            has_totp: e.totp().is_some(),
             tags: e.tags.clone(),
             favorite: e.favorite,
             expires_at: e.expires_at,
@@ -173,6 +175,9 @@ pub struct EntryInput {
     pub scopes: Vec<String>,
     pub issuer: Option<String>,
     pub account: Option<String>,
+    /// A login's 2FA secret or otpauth:// URI. `None` keeps it, `""` removes it.
+    #[serde(default)]
+    pub totp: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -182,7 +187,10 @@ pub enum SecretField {
     Notes,
     Username,
     Url,
+    /// The 2FA secret itself.
     Totp,
+    /// The current 2FA code.
+    Code,
 }
 
 #[derive(Serialize)]
