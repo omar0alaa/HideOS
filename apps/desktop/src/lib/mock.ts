@@ -267,6 +267,33 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
         return { status: "valid", detail: "@omar", expiresAt: iso(6), scopes: ["repo", "workflow"], updated: false };
       return { status: "valid", detail: null, expiresAt: null, scopes: null, updated: false };
     }
+    case "pick_import_file":
+      return { path: "C:\\Users\\you\\Downloads\\Chrome Passwords.csv", name: "Chrome Passwords.csv", format: "browser_csv" };
+    case "import_preview":
+      await sleep(400);
+      return {
+        token: 1,
+        preview: {
+          format: args.format ?? "browser_csv",
+          items: [
+            { title: "github.com", kind: "password", status: "new" },
+            { title: "Bank (2)", kind: "password", status: "renamed" },
+            { title: "Personal email", kind: "password", status: "duplicate" },
+            { title: "netflix.com", kind: "password", status: "new" },
+          ],
+          profiles: [],
+          skipped: ["row 7: no password"],
+        },
+      };
+    case "import_apply":
+      await sleep(300);
+      return { added: 3, duplicates: 1, renamed: 1, profiles: 0, skipped: ["row 7: no password"] };
+    case "import_cancel":
+    case "shred_import_source":
+      return;
+    case "export_backup":
+      await sleep(700);
+      return "C:\\Users\\you\\Documents\\HideOS backup.hide";
     case "palette_hide":
     case "show_main":
       return;

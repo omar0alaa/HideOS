@@ -62,3 +62,37 @@ pub fn image_luma() -> Result<Option<(usize, usize, Vec<u8>)>, Error> {
         .collect();
     Ok(Some((image.width, image.height, luma)))
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+
+    fn format_present(name: &str) -> bool {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let id = RegisterClipboardFormatW(wide.as_ptr());
+            id != 0 && IsClipboardFormatAvailable(id) != 0
+        }
+    }
+
+    /// Uses the real clipboard, so it's opt-in: `cargo test -p hide-clipboard -- --ignored`
+    #[test]
+    #[ignore]
+    fn copied_secrets_are_kept_out_of_history_and_cloud() {
+        let secret = "hideos-clipboard-self-test";
+        copy_secret(secret).unwrap();
+        for format in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            assert!(format_present(format), "{format} missing");
+        }
+        assert!(!clear_if_unchanged("something else").unwrap());
+        assert!(clear_if_unchanged(secret).unwrap());
+        assert!(!format_present("CanIncludeInClipboardHistory"), "cleared");
+    }
+}

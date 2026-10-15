@@ -3,6 +3,7 @@ mod check_cmd;
 mod cli;
 mod env_cmd;
 mod input;
+mod io_cmd;
 mod profile_cmd;
 mod scan_cmd;
 
@@ -83,6 +84,29 @@ fn run(cli: Cli) -> Result<()> {
             validate,
             online,
         } => check_cmd::run(&ctx, breach || online, validate || online),
+        Command::Import {
+            file,
+            format,
+            profile,
+            dry_run,
+            delete_source,
+            yes,
+        } => io_cmd::import(
+            &ctx,
+            io_cmd::ImportArgs {
+                file: &file,
+                format,
+                profile,
+                dry_run,
+                delete_source,
+                yes,
+            },
+        ),
+        Command::Export {
+            file,
+            format,
+            plaintext,
+        } => io_cmd::export(&ctx, &file, format, plaintext),
         Command::Scan {
             path,
             git,

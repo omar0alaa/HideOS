@@ -10,10 +10,10 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "4.6.7", features = ["derive", "env"] }
 ctrlc = "3.5.2"
 dunce = "1.0.5"
-hide-agent = { version = "0.1.0", path = "../hide-agent" }
-hide-clipboard = { version = "0.1.0", path = "../hide-clipboard" }
-hide-core = { version = "0.1.0", path = "../hide-core" }
-hide-net = { version = "0.1.0", path = "../hide-net" }
+hide-agent = { path = "../hide-agent" }
+hide-clipboard = { path = "../hide-clipboard" }
+hide-core = { path = "../hide-core" }
+hide-net = { path = "../hide-net" }
 ignore = "0.4.33"
 rpassword = "7.5.4"
 serde_json = "1.0.154"

@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 arboard = "3.7.0"
 zeroize = "1.9.1"
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_DataExchange", "Win32_Foundation"] }

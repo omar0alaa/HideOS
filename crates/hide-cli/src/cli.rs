@@ -141,6 +141,39 @@ pub enum Command {
         online: bool,
     },
 
+    /// Import from a browser, Bitwarden, KeePass, a .env file or a HideOS backup
+    ///
+    /// Shows what will be imported first. Duplicates are skipped and title
+    /// clashes get a number.
+    Import {
+        file: PathBuf,
+        /// Format, if it can't be detected
+        #[arg(long, value_enum)]
+        format: Option<ImportFormatArg>,
+        /// For .env files: also create a profile with the imported variables
+        #[arg(long)]
+        profile: Option<String>,
+        /// Show what would be imported without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite and delete the source file after a successful import
+        #[arg(long)]
+        delete_source: bool,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+
+    /// Export the vault: an encrypted backup with its own password by default
+    Export {
+        file: PathBuf,
+        #[arg(long, value_enum, default_value_t = ExportFormat::Hide)]
+        format: ExportFormat,
+        /// Required for the unencrypted json and csv formats
+        #[arg(long)]
+        plaintext: bool,
+    },
+
     /// Look for leaked secrets in files, git history or staged changes
     ///
     /// Exits with status 1 when anything is found, so it works as a pre-commit hook:
@@ -351,6 +384,29 @@ pub struct EnvArgs {
     /// Don't look for a .hideos file
     #[arg(long)]
     pub no_project: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImportFormatArg {
+    /// Chrome, Edge, Brave or Firefox password CSV
+    Browser,
+    /// Bitwarden unencrypted JSON
+    Bitwarden,
+    KeepassCsv,
+    KeepassXml,
+    Dotenv,
+    /// A HideOS backup
+    Hide,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportFormat {
+    /// Encrypted HideOS backup
+    Hide,
+    /// Plaintext JSON (needs --plaintext)
+    Json,
+    /// Plaintext CSV (needs --plaintext)
+    Csv,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]

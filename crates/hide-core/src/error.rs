@@ -81,6 +81,9 @@ pub enum Error {
 
     #[error("{0}")]
     Totp(String),
+
+    #[error("{0}")]
+    Import(String),
 }
 
 impl Error {

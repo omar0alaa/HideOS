@@ -131,6 +131,38 @@ export type KeyStatus =
 
 export type KeyCheck = KeyStatus & { updated: boolean };
 
+export type ImportFormat = "browser_csv" | "bitwarden" | "keepass_csv" | "keepass_xml" | "dotenv" | "hide";
+
+export const IMPORT_FORMATS: { id: ImportFormat; label: string }[] = [
+  { id: "browser_csv", label: "Browser passwords (Chrome, Edge, Firefox CSV)" },
+  { id: "bitwarden", label: "Bitwarden (unencrypted JSON)" },
+  { id: "keepass_csv", label: "KeePass / KeePassXC (CSV)" },
+  { id: "keepass_xml", label: "KeePass (XML)" },
+  { id: "dotenv", label: ".env file" },
+  { id: "hide", label: "HideOS backup" },
+];
+
+export interface PickedFile {
+  path: string;
+  name: string;
+  format: ImportFormat | null;
+}
+
+export interface ImportPreview {
+  format: ImportFormat;
+  items: { title: string; kind: Kind; status: "new" | "duplicate" | "renamed" }[];
+  profiles: string[];
+  skipped: string[];
+}
+
+export interface ImportSummary {
+  added: number;
+  duplicates: number;
+  renamed: number;
+  profiles: number;
+  skipped: string[];
+}
+
 // Field names match hide-core's serde structs.
 export interface PasswordOptions {
   length: number;
@@ -287,6 +319,14 @@ export const api = {
   breachCheck: () => call<BreachResult>("breach_check"),
   keyCheckSupported: (provider: string) => call<boolean>("key_check_supported", { provider }),
   checkKey: (id: string) => call<KeyCheck>("check_key", { id }),
+
+  pickImportFile: () => call<PickedFile | null>("pick_import_file"),
+  importPreview: (path: string, format: ImportFormat | null, password: string | null, profile: string | null) =>
+    call<{ token: number; preview: ImportPreview }>("import_preview", { path, format, password, profile }),
+  importApply: (token: number) => call<ImportSummary>("import_apply", { token }),
+  importCancel: () => call<void>("import_cancel"),
+  shredImportSource: () => call<void>("shred_import_source"),
+  exportBackup: (password: string) => call<string | null>("export_backup", { password }),
 
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),

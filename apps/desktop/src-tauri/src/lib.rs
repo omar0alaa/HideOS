@@ -1,6 +1,7 @@
 mod agent;
 mod dto;
 mod hello;
+mod io;
 mod palette;
 mod profiles;
 mod security;
@@ -35,6 +36,7 @@ pub(crate) struct AppState {
     pub(crate) agent: agent::AgentState,
     pub(crate) palette: palette::PaletteState,
     pub(crate) reminders: security::Reminders,
+    pub(crate) import: io::ImportState,
 }
 
 pub(crate) struct Session {
@@ -68,6 +70,7 @@ impl AppState {
     fn lock_all(&self) {
         self.session().lock();
         self.agent.reset();
+        self.import.reset();
     }
 
     fn vault_op<T>(&self, touch: bool, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
@@ -528,7 +531,9 @@ pub fn run() {
             agent: agent::AgentState::default(),
             palette: palette::PaletteState::default(),
             reminders: security::Reminders::default(),
+            import: io::ImportState::default(),
         })
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -596,6 +601,12 @@ pub fn run() {
             security::breach_check,
             security::key_check_supported,
             security::check_key,
+            io::pick_import_file,
+            io::import_preview,
+            io::import_apply,
+            io::import_cancel,
+            io::shred_import_source,
+            io::export_backup,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HideOS")

@@ -1,0 +1,8 @@
+# Advisories reviewed and accepted. Both come from the Linux-only GTK stack that
+# Tauri 2 pins (gtk-rs 0.18); they're not compiled into the Windows build, and
+# can't be fixed until Tauri moves to newer gtk-rs.
+[advisories]
+ignore = [
+    "RUSTSEC-2024-0429", # glib 0.18: unsound VariantStrIter (HideOS never calls it)
+    "RUSTSEC-2024-0370", # proc-macro-error: unmaintained, build-time macro only
+]

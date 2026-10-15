@@ -17,6 +17,11 @@ impl Input {
         Self { password_stdin }
     }
 
+    /// Whether passwords come from stdin rather than the terminal.
+    pub fn reads_stdin(&self) -> bool {
+        self.password_stdin
+    }
+
     pub fn master_password(&self) -> Result<Zeroizing<String>> {
         if self.password_stdin {
             return read_stdin_line().context("reading master password from stdin");

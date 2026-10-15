@@ -20,6 +20,7 @@
   import EntryDetail from "./EntryDetail.svelte";
   import EntryForm from "./EntryForm.svelte";
   import Generator from "./Generator.svelte";
+  import ImportDialog from "./ImportDialog.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import ProfilesPane from "./ProfilesPane.svelte";
@@ -49,12 +50,13 @@
   let form = $state<{ kind: Kind; entry: Detail | null } | null>(null);
   let showGenerator = $state(false);
   let showSettings = $state(false);
+  let showImport = $state(false);
   let confirmDelete = $state<Detail | null>(null);
   let newMenuOpen = $state(false);
   let searchEl = $state<HTMLInputElement>();
   let templates = $state<KeyTemplate[]>([]);
 
-  const modalOpen = $derived(!!form || showGenerator || showSettings || !!confirmDelete);
+  const modalOpen = $derived(!!form || showGenerator || showSettings || showImport || !!confirmDelete);
 
   function handle(e: unknown) {
     if (e instanceof ApiError && e.kind === "locked") onLocked("expired");
@@ -539,7 +541,20 @@
 {/if}
 
 {#if showSettings}
-  <Settings {status} onClose={() => (showSettings = false)} onCopyText={copyText} onError={handle} />
+  <Settings
+    {status}
+    onClose={() => (showSettings = false)}
+    onCopyText={copyText}
+    onError={handle}
+    onImport={() => {
+      showSettings = false;
+      showImport = true;
+    }}
+  />
+{/if}
+
+{#if showImport}
+  <ImportDialog onClose={() => (showImport = false)} onImported={load} />
 {/if}
 
 {#if confirmDelete}

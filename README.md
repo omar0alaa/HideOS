@@ -71,6 +71,20 @@ hide run -- pnpm dev                      # finds .hideos in this folder or a pa
 
 **With the desktop app unlocked**, `hide get`, `hide run` and `hide env` ask the app instead of prompting for your master password. Each request shows up in the app with the requesting program, the folder, the command and the exact variables, and waits for your approval: Deny, Allow once, or Allow until locked. `hide agent` shows whether the app is reachable, and `--no-agent` (or `HIDE_NO_AGENT=1`) skips it.
 
+### Import, export and backups
+
+```bash
+hide import "Chrome Passwords.csv" --delete-source   # Chrome/Edge/Brave/Firefox CSV
+hide import bitwarden_export.json                    # Bitwarden unencrypted JSON
+hide import keepass.csv                              # KeePassXC / KeePass 2 CSV or XML
+hide import .env --profile my-app                    # secret-looking vars + a profile
+hide import "HideOS backup.hide"                     # restore or merge a backup
+hide export backup.hide                              # encrypted backup with its own password
+hide export everything.json --format json --plaintext
+```
+
+Imports show a preview first. Duplicates (same title, type and secret) are skipped, and title clashes get a number. `--delete-source` overwrites the plaintext export before deleting it. The desktop app has the same import and backup under **Settings → Backup & import**.
+
 ### Security checks
 
 ```bash

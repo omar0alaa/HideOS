@@ -19,6 +19,7 @@ pub mod error;
 pub mod format;
 pub mod generator;
 pub mod health;
+pub mod import;
 pub mod paths;
 pub mod profile;
 pub mod project;

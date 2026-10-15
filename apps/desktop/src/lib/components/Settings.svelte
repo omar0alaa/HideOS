@@ -18,11 +18,13 @@
     onClose,
     onCopyText,
     onError,
+    onImport,
   }: {
     status: Status;
     onClose: () => void;
     onCopyText: (value: string, label: string) => void;
     onError: (e: unknown) => void;
+    onImport: () => void;
   } = $props();
 
   let current = $state("");
@@ -36,6 +38,28 @@
   let hotkey = $state<HotkeyStatus | null>(null);
   let hello = $state<HelloStatus | null>(null);
   let helloBusy = $state(false);
+  let backupOpen = $state(false);
+  let backupPw = $state("");
+  let backupPw2 = $state("");
+  let backupBusy = $state(false);
+
+  async function backUp(e: SubmitEvent) {
+    e.preventDefault();
+    if (backupPw.length < 8 || backupPw !== backupPw2) return;
+    backupBusy = true;
+    try {
+      const path = await api.exportBackup(backupPw);
+      if (path) {
+        toast("Encrypted backup saved");
+        backupOpen = false;
+        backupPw = backupPw2 = "";
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      backupBusy = false;
+    }
+  }
 
   const HOTKEYS = ["ctrl+shift+space", "ctrl+alt+space", "ctrl+shift+k", "ctrl+alt+h", "alt+shift+space"];
   const pretty = (h: string) =>
@@ -128,6 +152,41 @@
         The CLI uses the same file, so <code>hide list</code> sees everything here. Override it with the
         <code>HIDE_VAULT</code> environment variable.
       </p>
+    </section>
+
+    <section>
+      <h3>Backup & import</h3>
+      <div class="setting">
+        <span class="setting-icon"><Icon name="shield" size={18} /></span>
+        <div class="setting-text">
+          <strong>Encrypted backup</strong>
+          <span>A copy of your entries and profiles, protected by a password you choose. Restore it with Import.</span>
+        </div>
+        {#if !backupOpen}
+          <button class="btn small" onclick={() => (backupOpen = true)}>Back up…</button>
+        {/if}
+      </div>
+      {#if backupOpen}
+        <form class="pw-form backup" onsubmit={backUp}>
+          <input class="input mono" type="password" bind:value={backupPw} placeholder="Backup password (8+ characters)" autocomplete="new-password" />
+          <input class="input mono" type="password" bind:value={backupPw2} placeholder="Confirm backup password" autocomplete="new-password" />
+          {#if backupPw2 && backupPw !== backupPw2}<p class="error-text">Passwords don't match.</p>{/if}
+          <div class="row-buttons">
+            <button class="btn" type="button" onclick={() => (backupOpen = false)}>Cancel</button>
+            <button class="btn primary" type="submit" disabled={backupBusy || backupPw.length < 8 || backupPw !== backupPw2}>
+              {backupBusy ? "Encrypting…" : "Choose where to save"}
+            </button>
+          </div>
+        </form>
+      {/if}
+      <div class="setting">
+        <span class="setting-icon"><Icon name="layers" size={18} /></span>
+        <div class="setting-text">
+          <strong>Import</strong>
+          <span>From Chrome, Edge, Firefox, Bitwarden, KeePass, a .env file or a HideOS backup.</span>
+        </div>
+        <button class="btn small" onclick={onImport}>Import…</button>
+      </div>
     </section>
 
     <section>
@@ -375,6 +434,14 @@
     margin: 0;
     padding: 9px 12px;
     border-top: 1px solid var(--border);
+  }
+  .backup {
+    margin: 2px 0 10px 46px;
+  }
+  .row-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
   }
   .pw-form {
     display: grid;
