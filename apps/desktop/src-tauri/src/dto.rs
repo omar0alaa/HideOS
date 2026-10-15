@@ -21,6 +21,7 @@ pub struct EntrySummary {
     pub title: String,
     pub kind: &'static str,
     pub subtitle: String,
+    pub env_var: Option<String>,
     pub tags: Vec<String>,
     pub favorite: bool,
     pub expires_at: Option<DateTime<Utc>>,
@@ -49,6 +50,7 @@ impl From<&Entry> for EntrySummary {
             title: e.title.clone(),
             kind: e.kind.type_name(),
             subtitle,
+            env_var: e.env_var().map(str::to_owned),
             tags: e.tags.clone(),
             favorite: e.favorite,
             expires_at: e.expires_at,
@@ -204,7 +206,13 @@ impl From<hide_core::Error> for CommandError {
     fn from(e: hide_core::Error) -> Self {
         match e {
             hide_core::Error::WrongPassword => CommandError::WrongPassword,
-            hide_core::Error::Generator(m) => CommandError::Invalid(m),
+            hide_core::Error::Generator(m)
+            | hide_core::Error::Profile(m)
+            | hide_core::Error::Project(m)
+            | hide_core::Error::Lookup(m) => CommandError::Invalid(m),
+            e @ (hide_core::Error::Env(_)
+            | hide_core::Error::EntryNotFound(_)
+            | hide_core::Error::ProfileNotFound(_)) => CommandError::Invalid(e.to_string()),
             e => CommandError::Failed(e.to_string()),
         }
     }

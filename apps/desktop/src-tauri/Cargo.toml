@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+hide-agent = { version = "0.1.0", path = "../../../crates/hide-agent", features = ["server"] }
 hide-clipboard = { path = "../../../crates/hide-clipboard" }
 hide-core = { path = "../../../crates/hide-core" }
 serde = { version = "1", features = ["derive"] }

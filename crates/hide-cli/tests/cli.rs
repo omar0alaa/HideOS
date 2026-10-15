@@ -53,18 +53,35 @@ impl Env {
     }
 }
 
+/// No agent ever listens here, so a running HideOS app can't affect tests.
+const NO_AGENT_PIPE: &str = r"\\.\pipe\hideos-cli-tests-no-agent";
+
 fn run_hide(vault: &Path, args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hide"))
-        .arg("--vault")
+    run_hide_with(vault, args, stdin, NO_AGENT_PIPE, None)
+}
+
+fn run_hide_with(
+    vault: &Path,
+    args: &[&str],
+    stdin: &str,
+    pipe: &str,
+    cwd: Option<&Path>,
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hide"));
+    cmd.arg("--vault")
         .arg(vault)
         .arg("--password-stdin")
         .args(args)
         .env_remove("HIDE_VAULT")
+        .env_remove("HIDE_NO_AGENT")
+        .env("HIDE_AGENT_PIPE", pipe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().unwrap();
     child
         .stdin
         .take()

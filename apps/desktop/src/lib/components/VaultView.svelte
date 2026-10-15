@@ -21,6 +21,7 @@
   import Generator from "./Generator.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
+  import ProfilesPane from "./ProfilesPane.svelte";
   import Settings from "./Settings.svelte";
 
   let {
@@ -33,7 +34,8 @@
     | { type: "favorites" }
     | { type: "expiring" }
     | { type: "kind"; kind: Kind }
-    | { type: "tag"; tag: string };
+    | { type: "tag"; tag: string }
+    | { type: "profiles" };
 
   let entries = $state<EntrySummary[]>([]);
   let loaded = $state(false);
@@ -96,6 +98,8 @@
         return e.kind === f.kind;
       case "tag":
         return e.tags.includes(f.tag);
+      case "profiles":
+        return false;
     }
   }
 
@@ -128,7 +132,9 @@
           ? "Expiring soon"
           : filter.type === "kind"
             ? kindInfo(filter.kind).plural
-            : `#${filter.tag}`,
+            : filter.type === "tag"
+              ? `#${filter.tag}`
+              : "Profiles",
   );
 
   async function copy(field: SecretField, label: string) {
@@ -334,6 +340,9 @@
         {@render navItem({ type: "kind", kind: k.kind }, k.icon, k.plural)}
       {/each}
 
+      <div class="section">Developer</div>
+      {@render navItem({ type: "profiles" }, "terminal", "Profiles")}
+
       {#if tags.length}
         <div class="section">Tags</div>
         {#each tags as tag (tag)}
@@ -355,6 +364,9 @@
     </div>
   </aside>
 
+  {#if filter.type === "profiles"}
+    <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
+  {:else}
   <section class="list-pane">
     <header class="list-head">
       <div class="search">
@@ -469,6 +481,7 @@
       </div>
     {/if}
   </section>
+  {/if}
 </div>
 
 {#if form}

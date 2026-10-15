@@ -1,5 +1,10 @@
+<script module lang="ts">
+  // Open modals, innermost last, so Escape only closes the top one.
+  const stack: symbol[] = [];
+</script>
+
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { onMount, type Snippet } from "svelte";
   import Icon from "./Icon.svelte";
 
   let {
@@ -16,8 +21,14 @@
     footer?: Snippet;
   } = $props();
 
+  const self = Symbol();
+  onMount(() => {
+    stack.push(self);
+    return () => stack.splice(stack.indexOf(self), 1);
+  });
+
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && stack.at(-1) === self) {
       e.stopPropagation();
       onClose();
     }

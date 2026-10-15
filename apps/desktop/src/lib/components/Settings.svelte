@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { api, ApiError, type Status } from "$lib/api";
+  import { onMount } from "svelte";
+  import { api, ApiError, type AgentStatus, type Status, type TrustedProject } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -21,6 +22,27 @@
   let confirm = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
+
+  let agent = $state<AgentStatus | null>(null);
+  let trusted = $state<TrustedProject[]>([]);
+
+  onMount(async () => {
+    try {
+      [agent, trusted] = await Promise.all([api.agentStatus(), api.listTrustedProjects()]);
+    } catch (e) {
+      onError(e);
+    }
+  });
+
+  async function untrust(path: string) {
+    try {
+      await api.untrustProject(path);
+      trusted = trusted.filter((t) => t.path !== path);
+      toast("Project file no longer trusted");
+    } catch (e) {
+      onError(e);
+    }
+  }
 
   const canChange = $derived(!busy && current.length > 0 && next.length >= 8 && next === confirm);
 
@@ -57,6 +79,31 @@
         The CLI uses the same file, so <code>hide list</code> sees everything here. Override it with the
         <code>HIDE_VAULT</code> environment variable.
       </p>
+    </section>
+
+    <section>
+      <h3>Command line</h3>
+      {#if agent}
+        <p class="agent" class:bad={!agent.running}>
+          <span class="dot"></span>
+          {#if agent.running}
+            The <code>hide</code> CLI asks this app for secrets while it's unlocked. You approve each request here.
+          {:else}
+            {agent.error ?? "The CLI agent isn't running."}
+          {/if}
+        </p>
+      {/if}
+      <div class="trusted">
+        <div class="trusted-head">Trusted project files</div>
+        {#each trusted as t (t.path)}
+          <div class="trusted-row">
+            <span class="mono path" title={t.path}>{t.path}</span>
+            <button class="btn small" onclick={() => untrust(t.path)}>Revoke</button>
+          </div>
+        {:else}
+          <p class="hint none">None yet. <code>hide project trust</code> lets the CLI use a <code>.hideos</code> file without asking.</p>
+        {/each}
+      </div>
     </section>
 
     <section>
@@ -140,6 +187,55 @@
     display: flex;
     align-items: center;
     gap: 9px;
+  }
+  .agent {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    margin: 0 0 10px;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    transform: translateY(-1px);
+  }
+  .agent.bad {
+    color: var(--danger);
+  }
+  .agent.bad .dot {
+    background: var(--danger);
+  }
+  .trusted {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .trusted-head {
+    padding: 7px 12px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .trusted-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 6px 6px 12px;
+    border-top: 1px solid var(--border);
+  }
+  .trusted-row .path {
+    flex: 1;
+  }
+  .none {
+    margin: 0;
+    padding: 9px 12px;
+    border-top: 1px solid var(--border);
   }
   .pw-form {
     display: grid;

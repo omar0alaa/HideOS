@@ -39,6 +39,30 @@ hide passwd
 
 For scripts, `--password-stdin` reads the master password from the first line of stdin, and `--secret-stdin` reads the secret from the rest of it.
 
+### Injecting secrets into dev tools
+
+A **profile** groups entries under env var names. `hide run` passes them to one command only, so no `.env` file ever touches disk.
+
+```bash
+hide profile create hideos-dev
+hide profile add hideos-dev Claude                  # uses the entry's env var name
+hide profile add hideos-dev "GitHub PAT" --as GH_TOKEN
+hide run --profile hideos-dev -- pnpm dev
+hide run --with OPENAI_API_KEY=OpenAI -- python app.py
+```
+
+A **`.hideos` file** in a project names what that project needs. It holds names only, never secrets, so it's safe to commit:
+
+```bash
+hide project init --profile hideos-dev    # writes .hideos
+hide project trust                        # once, pinned to the file's contents
+hide run -- pnpm dev                      # finds .hideos in this folder or a parent
+```
+
+**With the desktop app unlocked**, `hide get`, `hide run` and `hide env` ask the app instead of prompting for your master password. Each request shows up in the app with the requesting program, the folder, the command and the exact variables, and waits for your approval: Deny, Allow once, or Allow until locked. `hide agent` shows whether the app is reachable, and `--no-agent` (or `HIDE_NO_AGENT=1`) skips it.
+
+`hide env --profile p` prints variables as dotenv, PowerShell or JSON when a tool can't be wrapped in `hide run`.
+
 ## Desktop app
 
 ```bash

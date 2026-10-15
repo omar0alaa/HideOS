@@ -17,6 +17,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub password_stdin: bool,
 
+    /// Don't ask the HideOS app; always open the vault with the master password
+    #[arg(long, global = true, env = "HIDE_NO_AGENT")]
+    pub no_agent: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -77,6 +81,37 @@ pub enum Command {
     /// Change the master password
     Passwd,
 
+    /// Run a command with secrets injected as environment variables
+    ///
+    /// Uses --profile/--with if given, otherwise the nearest .hideos file.
+    /// Example: hide run --profile dev -- npm run dev
+    Run {
+        #[command(flatten)]
+        source: EnvArgs,
+        /// The command to run, after `--`
+        #[arg(required = true, last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+
+    /// Print secrets as environment variables (plaintext; prefer `hide run`)
+    Env {
+        #[command(flatten)]
+        source: EnvArgs,
+        #[arg(long, value_enum, default_value_t = EnvFormat::Dotenv)]
+        format: EnvFormat,
+    },
+
+    /// Manage profiles: named sets of entries to inject together
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+
+    /// Manage .hideos project files
+    #[command(subcommand)]
+    Project(ProjectCommand),
+
+    /// Show whether the HideOS app is running and unlocked
+    Agent,
+
     /// Internal: clears the clipboard after a delay if it still holds the secret on stdin
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard { after: u64 },
@@ -112,6 +147,18 @@ pub enum Field {
     Url,
     /// The env var name, e.g. ANTHROPIC_API_KEY
     Env,
+}
+
+impl From<Field> for hide_core::Field {
+    fn from(f: Field) -> Self {
+        match f {
+            Field::Secret => hide_core::Field::Secret,
+            Field::Username => hide_core::Field::Username,
+            Field::Notes => hide_core::Field::Notes,
+            Field::Url => hide_core::Field::Url,
+            Field::Env => hide_core::Field::Env,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -226,4 +273,91 @@ pub struct GenArgs {
     /// Copy to the clipboard instead of printing
     #[arg(long)]
     pub copy: bool,
+}
+
+#[derive(Args)]
+pub struct EnvArgs {
+    /// Inject a profile's variables
+    #[arg(short, long)]
+    pub profile: Option<String>,
+    /// Inject an entry: NAME=Entry title, or just the title to use its env var name
+    #[arg(short = 'w', long = "with", value_name = "[NAME=]ENTRY")]
+    pub with: Vec<String>,
+    /// Use this .hideos file instead of searching from the current directory up
+    #[arg(long, conflicts_with = "no_project")]
+    pub project: Option<PathBuf>,
+    /// Don't look for a .hideos file
+    #[arg(long)]
+    pub no_project: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EnvFormat {
+    /// NAME="value" lines
+    Dotenv,
+    /// $env:NAME = 'value' lines
+    Powershell,
+    /// A JSON object
+    Json,
+}
+
+#[derive(Subcommand)]
+pub enum ProfileCommand {
+    /// List profiles
+    #[command(visible_alias = "ls")]
+    List,
+    /// Show a profile's variables
+    Show { name: String },
+    /// Create an empty profile
+    Create {
+        name: String,
+        #[arg(short, long)]
+        description: Option<String>,
+    },
+    /// Add an entry to a profile, or point an existing variable at another entry
+    Add {
+        profile: String,
+        entry: String,
+        /// Variable name [default: the entry's env var name]
+        #[arg(long = "as", value_name = "NAME")]
+        env_var: Option<String>,
+    },
+    /// Remove a variable from a profile
+    #[command(name = "rm-var")]
+    RemoveVar { profile: String, env_var: String },
+    /// Rename a profile
+    Rename { profile: String, new_name: String },
+    /// Delete a profile (its entries are kept)
+    Delete {
+        profile: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProjectCommand {
+    /// Create a .hideos file in the current directory
+    Init {
+        #[arg(short, long)]
+        profile: Option<String>,
+        /// NAME=Entry title
+        #[arg(short = 'w', long = "with", value_name = "NAME=ENTRY")]
+        with: Vec<String>,
+        /// Overwrite an existing .hideos file
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the .hideos file that applies to the current directory
+    Show,
+    /// Let `hide run` use the current .hideos file without asking (until it changes)
+    Trust {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Stop trusting the current .hideos file
+    Untrust {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }

@@ -1,6 +1,14 @@
 // Dev-only stand-in for the Rust backend so the UI can be previewed in a plain
 // browser (`pnpm dev`). Never bundled into release builds.
-import type { EntryDetail, EntryInput, Kind, PassphraseOptions, PasswordOptions } from "./api";
+import type {
+  ApprovalRequest,
+  EntryDetail,
+  EntryInput,
+  Kind,
+  PassphraseOptions,
+  PasswordOptions,
+  ProfileInput,
+} from "./api";
 
 interface MockEntry extends EntryDetail {
   secret: string;
@@ -51,13 +59,78 @@ const entries: MockEntry[] = [
   make({ title: "Recovery codes", kind: "note", secret: "1111-2222\n3333-4444\n5555-6666" }),
 ];
 
+interface MockProfile {
+  id: string;
+  name: string;
+  description: string;
+  vars: { envVar: string; entryId: string }[];
+  updated: string;
+}
+
+const byTitle = (t: string) => entries.find((e) => e.title === t)!.id;
+const profiles: MockProfile[] = [
+  {
+    id: crypto.randomUUID(),
+    name: "hideos-dev",
+    description: "Keys for working on HideOS",
+    vars: [
+      { envVar: "ANTHROPIC_API_KEY", entryId: byTitle("Claude API") },
+      { envVar: "GITHUB_TOKEN", entryId: byTitle("GitHub PAT") },
+    ],
+    updated: iso(-2),
+  },
+];
+let trusted = [{ path: "G:\\Personal Hobby Projects\\HideOS\\.hideos", trustedAt: iso(-5) }];
+
+function profileDto(p: MockProfile) {
+  return {
+    ...p,
+    vars: p.vars.map((v) => {
+      const e = entries.find((x) => x.id === v.entryId);
+      return { ...v, entryTitle: e?.title ?? null, entryKind: e?.kind ?? null };
+    }),
+  };
+}
+
+// Events, so the approval dialog can be previewed: run
+// `__hideosMock.request()` in the browser console.
+const listeners = new Map<string, Set<(p: unknown) => void>>();
+export function mockListen(event: string, fn: (p: unknown) => void) {
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event)!.add(fn);
+  return () => listeners.get(event)?.delete(fn);
+}
+function emit(event: string, payload: unknown) {
+  listeners.get(event)?.forEach((fn) => fn(payload));
+}
+const pending: ApprovalRequest[] = [];
+let nextRequest = 1;
+(globalThis as Record<string, unknown>).__hideosMock = {
+  request(exe = "C:\\Users\\you\\.cargo\\bin\\hide.exe") {
+    const r: ApprovalRequest = {
+      id: nextRequest++,
+      clientExe: exe,
+      clientPid: 4242,
+      cwd: "G:\\Personal Hobby Projects\\HideOS",
+      command: "pnpm --dir apps/desktop tauri dev",
+      source: "Profile “hideos-dev”",
+      items: [
+        { name: "ANTHROPIC_API_KEY", entry: "Claude API" },
+        { name: "GITHUB_TOKEN", entry: "GitHub PAT" },
+      ],
+    };
+    pending.push(r);
+    emit("agent-request", r);
+  },
+};
+
 function summary(e: MockEntry) {
   const subtitle =
     e.kind === "password" ? (e.username ?? "")
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
 }
 
 function detail(e: MockEntry): EntryDetail {
@@ -164,7 +237,50 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "delete_entry":
       needUnlocked();
       entries.splice(entries.indexOf(find(args.id)), 1);
+      profiles.forEach((p) => (p.vars = p.vars.filter((v) => v.entryId !== args.id)));
       return;
+    case "list_profiles":
+      needUnlocked();
+      return [...profiles].sort((a, b) => a.name.localeCompare(b.name)).map(profileDto);
+    case "save_profile": {
+      needUnlocked();
+      const input = args.input as ProfileInput;
+      const name = input.name.trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(name))
+        return fail("invalid", `profile names use letters, digits, '.', '_' and '-' (got "${name}")`);
+      if (profiles.some((p) => p.name.toLowerCase() === name.toLowerCase() && p.id !== input.id))
+        return fail("invalid", `a profile named "${name}" already exists`);
+      const bad = input.vars.find((v) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(v.envVar));
+      if (bad) return fail("invalid", `"${bad.envVar}" isn't a valid variable name`);
+      const fields = { name, description: input.description.trim(), vars: input.vars, updated: new Date().toISOString() };
+      if (input.id) {
+        Object.assign(profiles.find((p) => p.id === input.id)!, fields);
+        return input.id;
+      }
+      const p = { id: crypto.randomUUID(), ...fields };
+      profiles.push(p);
+      return p.id;
+    }
+    case "delete_profile":
+      needUnlocked();
+      profiles.splice(profiles.findIndex((p) => p.id === args.id), 1);
+      return;
+    case "list_trusted_projects":
+      needUnlocked();
+      return trusted;
+    case "untrust_project":
+      trusted = trusted.filter((t) => t.path !== args.path);
+      return;
+    case "agent_status":
+      return { running: true, pipe: "\\\\.\\pipe\\hideos-agent-you", error: null };
+    case "agent_requests":
+      return [...pending];
+    case "answer_agent_request": {
+      const i = pending.findIndex((r) => r.id === args.id);
+      if (i >= 0) pending.splice(i, 1);
+      emit("agent-request-done", args.id);
+      return;
+    }
     case "generate_password": {
       const o = args.options as PasswordOptions;
       const sets = [o.lowercase && "abcdefghijklmnopqrstuvwxyz", o.uppercase && "ABCDEFGHIJKLMNOPQRSTUVWXYZ", o.digits && "0123456789", o.symbols && "!@#$%^&*()-_=+[]{};:,.<>?/~"].filter(Boolean).join("");

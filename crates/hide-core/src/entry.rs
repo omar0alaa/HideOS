@@ -109,6 +109,32 @@ pub enum TotpAlgorithm {
     Sha512,
 }
 
+/// A copyable piece of an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Field {
+    /// Password, key, token, TOTP seed or note body.
+    Secret,
+    Username,
+    Notes,
+    /// The first website.
+    Url,
+    /// The env var name, e.g. `ANTHROPIC_API_KEY`.
+    Env,
+}
+
+impl Field {
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Secret => "secret",
+            Field::Username => "username",
+            Field::Notes => "notes",
+            Field::Url => "URL",
+            Field::Env => "env var name",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryItem {
     pub value: SecretString,
@@ -254,6 +280,19 @@ impl Entry {
             }
         }
         self.updated = now;
+    }
+
+    /// The field's value, or `None` if this entry doesn't have it.
+    pub fn field(&self, field: Field) -> Option<&str> {
+        let value = match (field, &self.kind) {
+            (Field::Secret, _) => self.primary_secret().expose(),
+            (Field::Username, EntryKind::Password { username, .. }) => username,
+            (Field::Notes, _) => self.notes.expose(),
+            (Field::Url, EntryKind::Password { urls, .. }) => urls.first()?,
+            (Field::Env, _) => self.env_var()?,
+            _ => return None,
+        };
+        (!value.is_empty()).then_some(value)
     }
 
     pub fn env_var(&self) -> Option<&str> {

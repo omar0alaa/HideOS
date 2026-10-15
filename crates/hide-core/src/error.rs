@@ -60,6 +60,24 @@ pub enum Error {
 
     #[error("{0}")]
     Generator(String),
+
+    #[error("{0}")]
+    Profile(String),
+
+    #[error("no profile named {0:?}")]
+    ProfileNotFound(String),
+
+    /// One line per problem, e.g. a missing entry or an invalid variable name.
+    #[error("couldn't build the environment:
+  {}", .0.join("
+  "))]
+    Env(Vec<String>),
+
+    #[error("{0}")]
+    Project(String),
+
+    #[error("{0}")]
+    Lookup(String),
 }
 
 impl Error {

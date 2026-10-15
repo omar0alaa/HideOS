@@ -1,5 +1,8 @@
+mod agent;
 mod cli;
+mod env_cmd;
 mod input;
+mod profile_cmd;
 
 use std::{
     io::{self, Read, Write},
@@ -12,6 +15,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use clap::Parser;
+use hide_agent::{Request, Response};
 use hide_core::{
     Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig, Vault, generator,
 };
@@ -32,52 +36,67 @@ fn main() -> ExitCode {
     }
 }
 
+/// What every command needs: where the vault is and how to unlock it.
+pub struct Ctx {
+    input: Input,
+    vault: Option<PathBuf>,
+    no_agent: bool,
+}
+
+impl Ctx {
+    fn path(&self) -> Result<PathBuf> {
+        self.vault
+            .clone()
+            .or_else(hide_core::default_vault_path)
+            .ok_or_else(|| anyhow!("couldn't find your data directory; pass --vault <path>"))
+    }
+
+    fn unlock(&self) -> Result<Vault> {
+        let path = self.path()?;
+        if !path.exists() {
+            bail!("no vault at {}; run `hide init` first", path.display());
+        }
+        let password = self.input.master_password()?;
+        Ok(Vault::open(&path, &password)?)
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
-    let input = Input::new(cli.password_stdin);
-    let path = || vault_path(cli.vault.clone());
+    let ctx = Ctx {
+        input: Input::new(cli.password_stdin),
+        vault: cli.vault,
+        no_agent: cli.no_agent,
+    };
     match cli.command {
-        Command::Init => init(&path()?, &input),
+        Command::Init => init(&ctx.path()?, &ctx.input),
         Command::Gen(args) => generate(&args),
-        Command::Passwd => passwd(&path()?, &input),
+        Command::Passwd => passwd(&ctx.path()?, &ctx.input),
         Command::ClearClipboard { after } => clear_clipboard_later(after),
+        Command::Agent => agent::status(&ctx),
+        Command::Run { source, command } => env_cmd::run(&ctx, &source, &command),
+        Command::Env { source, format } => env_cmd::print_env(&ctx, &source, format),
+        Command::Profile(cmd) => profile_cmd::run(&ctx, cmd),
+        Command::Project(cmd) => env_cmd::project(&ctx, cmd),
+        Command::Get {
+            name,
+            field,
+            print,
+            clear_after,
+        } => get(&ctx, &name, field, print, clear_after),
         command => {
-            let mut vault = unlock(&path()?, &input)?;
+            let mut vault = ctx.unlock()?;
             match command {
-                Command::Add(args) => add(&mut vault, args, &input),
+                Command::Add(args) => add(&mut vault, args, &ctx.input),
                 Command::List { query, tag, kind } => {
                     list(&vault, query.as_deref(), tag.as_deref(), kind)
                 }
                 Command::Show { name, reveal } => show(&vault, &name, reveal),
-                Command::Get {
-                    name,
-                    field,
-                    print,
-                    clear_after,
-                } => get(&mut vault, &name, field, print, clear_after),
-                Command::Edit(args) => edit(&mut vault, args, &input),
+                Command::Edit(args) => edit(&mut vault, args, &ctx.input),
                 Command::Remove { name, yes } => remove(&mut vault, &name, yes),
-                Command::Init
-                | Command::Gen(_)
-                | Command::Passwd
-                | Command::ClearClipboard { .. } => {
-                    unreachable!("handled above")
-                }
+                _ => unreachable!("handled above"),
             }
         }
     }
-}
-
-fn vault_path(flag: Option<PathBuf>) -> Result<PathBuf> {
-    flag.or_else(hide_core::default_vault_path)
-        .ok_or_else(|| anyhow!("couldn't find your data directory; pass --vault <path>"))
-}
-
-fn unlock(path: &Path, input: &Input) -> Result<Vault> {
-    if !path.exists() {
-        bail!("no vault at {}; run `hide init` first", path.display());
-    }
-    let password = input.master_password()?;
-    Ok(Vault::open(path, &password)?)
 }
 
 fn init(path: &Path, input: &Input) -> Result<()> {
@@ -375,31 +394,46 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
     Ok(())
 }
 
-fn get(vault: &mut Vault, name: &str, field: Field, print: bool, clear_after: u64) -> Result<()> {
-    let e = resolve(vault, name)?;
-    let (id, title) = (e.id, e.title.clone());
-    let value: Zeroizing<String> = Zeroizing::new(match field {
-        Field::Secret => e.primary_secret().expose().to_owned(),
-        Field::Username => match &e.kind {
-            EntryKind::Password { username, .. } if !username.is_empty() => username.clone(),
-            _ => bail!("{title:?} has no username"),
+fn get(ctx: &Ctx, name: &str, field: Field, print: bool, clear_after: u64) -> Result<()> {
+    let field = hide_core::Field::from(field);
+    let request = Request::Get {
+        entry: name.to_owned(),
+        field,
+        context: hide_agent::Context {
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|d| d.display().to_string()),
+            command: Some(format!("hide get {name}")),
         },
-        Field::Notes if !e.notes.is_empty() => e.notes.expose().to_owned(),
-        Field::Notes => bail!("{title:?} has no notes"),
-        Field::Url => match &e.kind {
-            EntryKind::Password { urls, .. } if !urls.is_empty() => urls[0].clone(),
-            _ => bail!("{title:?} has no URL"),
-        },
-        Field::Env => e
-            .env_var()
-            .ok_or_else(|| anyhow!("{title:?} has no env var name"))?
-            .to_owned(),
-    });
+    };
+    let (title, value) = match agent::ask(ctx, request)? {
+        Some(Response::Secret { title, value }) => {
+            (title, Zeroizing::new(value.expose().to_owned()))
+        }
+        Some(other) => bail!("unexpected reply from HideOS: {other:?}"),
+        None => {
+            let mut vault = ctx.unlock()?;
+            let e = vault.lookup(name)?;
+            let (id, title) = (e.id, e.title.clone());
+            let value = e
+                .field(field)
+                .map(|v| Zeroizing::new(v.to_owned()))
+                .ok_or_else(|| anyhow!("{title:?} has no {}", field.label()))?;
+            vault.mark_used(id)?;
+            if let Err(e) = vault.save() {
+                eprintln!("warning: couldn't record last use: {e}");
+            }
+            (title, value)
+        }
+    };
 
     if print {
         let mut out = io::stdout().lock();
         out.write_all(value.as_bytes())?;
-        out.write_all(b"\n")?;
+        out.write_all(
+            b"
+",
+        )?;
     } else {
         hide_clipboard::copy_secret(&value).context("couldn't copy to the clipboard")?;
         if clear_after > 0 {
@@ -408,11 +442,6 @@ fn get(vault: &mut Vault, name: &str, field: Field, print: bool, clear_after: u6
         } else {
             eprintln!("Copied {title:?} to the clipboard.");
         }
-    }
-
-    vault.mark_used(id)?;
-    if let Err(e) = vault.save() {
-        eprintln!("warning: couldn't record last use: {e}");
     }
     Ok(())
 }
@@ -505,24 +534,8 @@ fn obtain_secret(src: &SecretSource, input: &Input, label: &str) -> Result<Zeroi
     input.secret(label, src.secret_stdin)
 }
 
-/// Exact title match first, then a search that must hit exactly one entry.
-fn resolve<'a>(vault: &'a Vault, name: &str) -> Result<&'a Entry> {
-    if let Some(e) = vault.find_by_title(name) {
-        return Ok(e);
-    }
-    let matches: Vec<&Entry> = vault.search(name).collect();
-    match matches.as_slice() {
-        [] => bail!("no entry matches {name:?}"),
-        [one] => Ok(one),
-        many => bail!(
-            "{name:?} matches {} entries: {}; use the exact title",
-            many.len(),
-            many.iter()
-                .map(|e| format!("{:?}", e.title))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+pub(crate) fn resolve<'a>(vault: &'a Vault, name: &str) -> Result<&'a Entry> {
+    Ok(vault.lookup(name)?)
 }
 
 fn ensure_fields_apply(kind: &EntryKind, login_fields: bool, key_fields: bool) -> Result<()> {
@@ -609,7 +622,7 @@ fn local_time(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn print_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
+pub(crate) fn print_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
     let mut widths = headers.map(|h| h.chars().count());
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {

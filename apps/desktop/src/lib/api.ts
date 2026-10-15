@@ -15,6 +15,7 @@ export interface EntrySummary {
   title: string;
   kind: Kind;
   subtitle: string;
+  envVar: string | null;
   tags: string[];
   favorite: boolean;
   expiresAt: string | null;
@@ -86,6 +87,53 @@ export interface Generated {
   entropyBits: number;
 }
 
+export interface ProfileVar {
+  envVar: string;
+  entryId: string;
+  /** Null when the entry was deleted. */
+  entryTitle: string | null;
+  entryKind: Kind | null;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  description: string;
+  vars: ProfileVar[];
+  updated: string;
+}
+
+export interface ProfileInput {
+  id: string | null;
+  name: string;
+  description: string;
+  vars: { envVar: string; entryId: string }[];
+}
+
+export interface TrustedProject {
+  path: string;
+  trustedAt: string;
+}
+
+export interface AgentStatus {
+  running: boolean;
+  pipe: string;
+  error: string | null;
+}
+
+/** A CLI request waiting for the user's decision. */
+export interface ApprovalRequest {
+  id: number;
+  clientExe: string | null;
+  clientPid: number | null;
+  cwd: string | null;
+  command: string | null;
+  source: string;
+  items: { name: string; entry: string }[];
+}
+
+export type Decision = "deny" | "once" | "session";
+
 export type ErrorKind = "locked" | "wrongPassword" | "invalid" | "failed";
 
 export class ApiError extends Error {
@@ -146,23 +194,50 @@ export const api = {
   generatePassphrase: (options: PassphraseOptions) =>
     call<Generated>("generate_passphrase", { options }),
 
+  listProfiles: () => call<Profile[]>("list_profiles"),
+  saveProfile: (input: ProfileInput) => call<string>("save_profile", { input }),
+  deleteProfile: (id: string) => call<void>("delete_profile", { id }),
+  listTrustedProjects: () => call<TrustedProject[]>("list_trusted_projects"),
+  untrustProject: (path: string) => call<void>("untrust_project", { path }),
+  agentStatus: () => call<AgentStatus>("agent_status"),
+  agentRequests: () => call<ApprovalRequest[]>("agent_requests"),
+  answerAgentRequest: (id: number, decision: Decision) =>
+    call<void>("answer_agent_request", { id, decision }),
+
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
-  onLocked(handler: (reason: string) => void): () => void {
-    if (!inTauri) return () => {};
-    let unlisten: (() => void) | undefined;
+  onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
+  onAgentRequest: (handler: (r: ApprovalRequest) => void) =>
+    subscribe<ApprovalRequest>("agent-request", handler),
+  onAgentRequestDone: (handler: (id: number) => void) =>
+    subscribe<number>("agent-request-done", handler),
+};
+
+function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
+  if (!inTauri) {
+    if (!import.meta.env.DEV) return () => {};
+    let off: (() => void) | undefined;
     let cancelled = false;
-    import("@tauri-apps/api/event").then(({ listen }) =>
-      listen<string>("vault-locked", (e) => handler(e.payload)).then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      }),
-    );
+    import("./mock").then(({ mockListen }) => {
+      if (!cancelled) off = mockListen(event, handler as (p: unknown) => void);
+    });
     return () => {
       cancelled = true;
-      unlisten?.();
+      off?.();
     };
-  },
-};
+  }
+  let unlisten: (() => void) | undefined;
+  let cancelled = false;
+  import("@tauri-apps/api/event").then(({ listen }) =>
+    listen<T>(event, (e) => handler(e.payload)).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    }),
+  );
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
 
 export const KINDS: { kind: Kind; label: string; plural: string; icon: IconName }[] = [
   { kind: "password", label: "Login", plural: "Logins", icon: "globe" },

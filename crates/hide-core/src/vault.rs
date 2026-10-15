@@ -15,6 +15,8 @@ use crate::{
     entry::Entry,
     error::{Error, Result},
     format::{HEADER_LEN, Header, KDF_SECTION_LEN, WRAPPED_KEY_LEN},
+    profile::Profile,
+    project::TrustedProject,
 };
 
 pub const DEFAULT_BACKUP_COUNT: usize = 10;
@@ -22,9 +24,13 @@ pub const DEFAULT_BACKUP_COUNT: usize = 10;
 /// Decrypted payload. New fields must be `#[serde(default)]` so older vaults
 /// keep opening.
 #[derive(Default, Serialize, Deserialize)]
-struct VaultData {
+pub(crate) struct VaultData {
     #[serde(default)]
-    entries: Vec<Entry>,
+    pub entries: Vec<Entry>,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub trusted_projects: Vec<TrustedProject>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -35,8 +41,8 @@ pub struct Vault {
     path: PathBuf,
     header: Header,
     vault_key: Key,
-    data: VaultData,
-    dirty: bool,
+    pub(crate) data: VaultData,
+    pub(crate) dirty: bool,
     backup_count: usize,
 }
 
@@ -206,6 +212,27 @@ impl Vault {
             .find(|e| e.title.eq_ignore_ascii_case(title))
     }
 
+    /// Exact title first, then a search that must match exactly one entry.
+    /// This is how the CLI and the agent turn a name into an entry.
+    pub fn lookup(&self, name: &str) -> Result<&Entry> {
+        if let Some(e) = self.find_by_title(name) {
+            return Ok(e);
+        }
+        let matches: Vec<&Entry> = self.search(name).collect();
+        match matches.as_slice() {
+            [] => Err(Error::Lookup(format!("no entry matches {name:?}"))),
+            [one] => Ok(one),
+            many => Err(Error::Lookup(format!(
+                "{name:?} matches {} entries: {}; use the exact title",
+                many.len(),
+                many.iter()
+                    .map(|e| format!("{:?}", e.title))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
     pub fn search(&self, query: &str) -> impl Iterator<Item = &Entry> + use<'_> {
         let query = query.to_owned();
         self.data.entries.iter().filter(move |e| e.matches(&query))
@@ -239,6 +266,9 @@ impl Vault {
             .position(|e| e.id == id)
             .ok_or(Error::EntryNotFound(id))?;
         self.dirty = true;
+        for profile in &mut self.data.profiles {
+            profile.vars.retain(|v| v.entry != id);
+        }
         Ok(self.data.entries.remove(index))
     }
 

@@ -1,4 +1,6 @@
+mod agent;
 mod dto;
+mod profiles;
 
 use std::{
     path::PathBuf,
@@ -22,13 +24,14 @@ const AUTO_LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
 const CLIPBOARD_CLEAR_AFTER: Duration = hide_clipboard::DEFAULT_CLEAR_AFTER;
 const MIN_MASTER_PASSWORD_LEN: usize = 8;
 
-struct AppState {
-    path: PathBuf,
+pub(crate) struct AppState {
+    pub(crate) path: PathBuf,
     session: Mutex<Session>,
+    pub(crate) agent: agent::AgentState,
 }
 
-struct Session {
-    vault: Option<Vault>,
+pub(crate) struct Session {
+    pub(crate) vault: Option<Vault>,
     last_activity: Instant,
     /// Last secret we copied, so locking or quitting can clear it.
     copied: Option<Zeroizing<String>>,
@@ -44,26 +47,38 @@ impl Session {
 }
 
 impl AppState {
-    fn session(&self) -> MutexGuard<'_, Session> {
+    pub(crate) fn session(&self) -> MutexGuard<'_, Session> {
         self.session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Runs `f` on the unlocked vault after picking up changes made elsewhere
-    /// (e.g. by the CLI).
-    fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+    pub(crate) fn touch(&self) {
+        self.session().last_activity = Instant::now();
+    }
+
+    /// Locks the vault and drops any pending or remembered CLI approvals.
+    fn lock_all(&self) {
+        self.session().lock();
+        self.agent.reset();
+    }
+
+    fn vault_op<T>(&self, touch: bool, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
         let mut session = self.session();
-        session.last_activity = Instant::now();
+        if touch {
+            session.last_activity = Instant::now();
+        }
         let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
         vault.refresh()?;
         f(vault)
     }
 
-    /// Like `with_vault`, then saves. On failure the in-memory vault is reverted
-    /// to what's on disk, so the UI never shows changes that weren't saved.
-    fn mutate<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
-        self.with_vault(|vault| {
+    fn mutate_op<T>(
+        &self,
+        touch: bool,
+        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
+    ) -> CmdResult<T> {
+        self.vault_op(touch, |vault| {
             let result = f(vault).and_then(|out| {
                 vault.save()?;
                 Ok(out)
@@ -73,6 +88,33 @@ impl AppState {
             }
             result
         })
+    }
+
+    /// Runs `f` on the unlocked vault after picking up changes made elsewhere
+    /// (e.g. by the CLI). Counts as user activity.
+    pub(crate) fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+        self.vault_op(true, f)
+    }
+
+    /// Like `with_vault`, then saves. On failure the in-memory vault is reverted
+    /// to what's on disk, so the UI never shows changes that weren't saved.
+    pub(crate) fn mutate<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+        self.mutate_op(true, f)
+    }
+
+    /// For CLI requests, which mustn't keep an idle vault unlocked.
+    pub(crate) fn with_vault_quiet<T>(
+        &self,
+        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
+    ) -> CmdResult<T> {
+        self.vault_op(false, f)
+    }
+
+    pub(crate) fn mutate_quiet<T>(
+        &self,
+        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
+    ) -> CmdResult<T> {
+        self.mutate_op(false, f)
     }
 }
 
@@ -135,7 +177,7 @@ async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
 
 #[tauri::command]
 fn lock(state: State<'_, AppState>) {
-    state.session().lock();
+    state.lock_all();
 }
 
 /// Records user activity for auto-lock; returns whether the vault is still unlocked.
@@ -405,17 +447,12 @@ fn spawn_auto_lock(app: AppHandle) {
         loop {
             thread::sleep(Duration::from_secs(5));
             let state = app.state::<AppState>();
-            let locked = {
-                let mut session = state.session();
-                let idle = session.last_activity.elapsed() >= AUTO_LOCK_AFTER;
-                if session.vault.is_some() && idle {
-                    session.lock();
-                    true
-                } else {
-                    false
-                }
+            let idle = {
+                let session = state.session();
+                session.vault.is_some() && session.last_activity.elapsed() >= AUTO_LOCK_AFTER
             };
-            if locked {
+            if idle {
+                state.lock_all();
                 let _ = app.emit("vault-locked", "idle");
             }
         }
@@ -433,9 +470,11 @@ pub fn run() {
                 last_activity: Instant::now(),
                 copied: None,
             }),
+            agent: agent::AgentState::default(),
         })
         .setup(|app| {
             spawn_auto_lock(app.handle().clone());
+            agent::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -454,12 +493,20 @@ pub fn run() {
             delete_entry,
             generate_password,
             generate_passphrase,
+            agent::agent_requests,
+            agent::answer_agent_request,
+            agent::agent_status,
+            profiles::list_profiles,
+            profiles::save_profile,
+            profiles::delete_profile,
+            profiles::list_trusted_projects,
+            profiles::untrust_project,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HideOS")
         .run(|app, event| {
             if let RunEvent::Exit = event {
-                app.state::<AppState>().session().lock();
+                app.state::<AppState>().lock_all();
             }
         });
 }
