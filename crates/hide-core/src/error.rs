@@ -61,6 +61,10 @@ pub enum Error {
     #[error("{0}")]
     Generator(String),
 
+    /// A custom field's name or value was rejected.
+    #[error("{0}")]
+    Field(String),
+
     #[error("{0}")]
     Profile(String),
 

@@ -110,7 +110,9 @@ fn bitwarden_json() {
       "folders": [{"id": "f1", "name": "Work"}],
       "items": [
         {"type": 1, "name": "Email", "folderId": "f1", "favorite": true, "notes": "n",
-         "fields": [{"name": "PIN", "value": "1234", "type": 1}],
+         "fields": [{"name": "PIN", "value": "1234", "type": 1},
+                    {"name": "Client ID", "value": "123.apps", "type": 0},
+                    {"name": "  ", "value": "nameless", "type": 0}],
          "login": {"username": "me", "password": "pw1", "totp": "otpauth://totp/Mail:me?secret=JBSWY3DPEHPK3PXP",
                    "uris": [{"uri": "https://mail.example.com"}, {"uri": "https://alt.example.com"}]}},
         {"type": 2, "name": "Recovery", "notes": "codes 1 2 3"},
@@ -128,7 +130,14 @@ fn bitwarden_json() {
     assert!(email.favorite);
     assert_eq!(email.tags, ["Work"]);
     assert!(email.totp().is_some());
-    assert!(email.notes.expose().contains("PIN: 1234"));
+    assert_eq!(email.notes.expose(), "n");
+    let pin = email.custom("pin").unwrap();
+    assert_eq!((pin.value.expose(), pin.secret), ("1234", true));
+    let client_id = email.custom("Client ID").unwrap();
+    assert_eq!(
+        (client_id.value.expose(), client_id.secret),
+        ("123.apps", false)
+    );
     match &email.kind {
         EntryKind::Password { urls, .. } => assert_eq!(urls.len(), 2),
         other => panic!("{other:?}"),
@@ -140,7 +149,12 @@ fn bitwarden_json() {
             .contains("Number: 4111111111111111")
     );
     assert!(plan.entries[3].notes.expose().contains("2FA: not-base32!"));
-    assert_eq!(plan.skipped.len(), 3, "{:?}", plan.skipped);
+    assert_eq!(plan.skipped.len(), 4, "{:?}", plan.skipped);
+    assert!(
+        plan.skipped.iter().any(|s| s.contains("can't be empty")),
+        "{:?}",
+        plan.skipped
+    );
 
     let err = import::parse(
         ImportFormat::Bitwarden,
@@ -266,8 +280,14 @@ fn encrypted_backup_round_trip_keeps_profiles() {
             Some("ANTHROPIC_API_KEY"),
         ))
         .unwrap();
+    v.update(key, |e| {
+        e.set_custom("Client ID", "123.apps", false).unwrap();
+        e.set_custom("Webhook secret", "whsec_x", true).unwrap();
+    })
+    .unwrap();
     let mut p = Profile::new("dev");
-    p.set_var("ANTHROPIC_API_KEY", key);
+    p.set_var("ANTHROPIC_API_KEY", key, None);
+    p.set_var("CLIENT_ID", key, Some("Client ID".into()));
     v.add_profile(p).unwrap();
     v.save().unwrap();
 
@@ -299,17 +319,21 @@ fn encrypted_backup_round_trip_keeps_profiles() {
     assert_eq!(plan.format, ImportFormat::Hide);
     let summary = fresh.import(plan).unwrap();
     assert_eq!((summary.added, summary.profiles), (1, 1));
+    let resolved = fresh
+        .resolve_env(&hide_core::EnvSpec {
+            profile: Some("dev".into()),
+            vars: vec![],
+        })
+        .unwrap();
+    assert_eq!(resolved[0].value.expose(), "sk-ant-x");
     assert_eq!(
-        fresh
-            .resolve_env(&hide_core::EnvSpec {
-                profile: Some("dev".into()),
-                vars: vec![]
-            })
-            .unwrap()[0]
-            .value
-            .expose(),
-        "sk-ant-x"
+        resolved[1].value.expose(),
+        "123.apps",
+        "custom fields survive"
     );
+    let restored = fresh.find_by_title("Claude").unwrap();
+    assert!(restored.custom("webhook secret").unwrap().secret);
+    assert!(!restored.custom("Client ID").unwrap().secret);
 
     // Importing the same backup again adds nothing.
     let again = fresh

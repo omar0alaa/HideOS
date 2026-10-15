@@ -30,14 +30,16 @@ pub mod totp;
 pub mod vault;
 
 pub use crypto::KdfParams;
-pub use entry::{Entry, EntryKind, Field, HistoryItem, TotpAlgorithm, TotpConfig};
+pub use entry::{
+    CustomField, Entry, EntryKind, Field, FieldRef, HistoryItem, TotpAlgorithm, TotpConfig,
+};
 pub use error::{Error, Result};
 pub use generator::{PassphraseOptions, PasswordOptions};
 pub use paths::default_vault_path;
 pub use profile::{EnvSpec, Profile, ProfileVar, ResolvedVar, VarRef};
 pub use project::{PROJECT_FILE_NAME, Project, ProjectFile, TrustedProject};
 pub use secret::SecretString;
-pub use templates::KeyTemplate;
+pub use templates::{KeyTemplate, TemplateField};
 pub use totp::TotpCode;
 pub use uuid::Uuid;
 pub use vault::Vault;

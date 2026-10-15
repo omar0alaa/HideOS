@@ -192,6 +192,8 @@
       issuer: d.issuer,
       account: d.account,
       totp: null,
+      // Resend the field list unchanged; a null value keeps the stored secret.
+      fields: d.fields.map((f) => ({ name: f.name, secret: f.secret, value: f.value })),
     };
   }
 

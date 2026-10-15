@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use hide_agent::{
-    Context, EnvSource, EnvVar, ErrorCode, Field, Request, Response,
+    Context, EnvSource, EnvVar, ErrorCode, Field, FieldRef, Request, Response,
     client::{ClientError, request_to},
     server::{self, ClientInfo},
 };
@@ -68,7 +68,7 @@ async fn round_trips_and_reports_client_process() {
             &n,
             &Request::Get {
                 entry: "x".into(),
-                field: Field::Secret,
+                field: FieldRef::Builtin(Field::Secret),
                 context: Context::default(),
             },
         )

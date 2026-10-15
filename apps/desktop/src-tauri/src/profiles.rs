@@ -25,9 +25,13 @@ pub struct ProfileDto {
 pub struct ProfileVarDto {
     env_var: String,
     entry_id: Uuid,
+    /// `None` for the entry's main secret, else the custom field's name.
+    field: Option<String>,
     /// `None` if the entry was deleted.
     entry_title: Option<String>,
     entry_kind: Option<&'static str>,
+    /// The entry no longer has the field this variable names.
+    missing_field: bool,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +50,8 @@ pub struct ProfileInput {
 pub struct ProfileVarInput {
     env_var: String,
     entry_id: Uuid,
+    #[serde(default)]
+    field: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -74,8 +80,13 @@ pub fn list_profiles(state: State<'_, AppState>) -> CmdResult<Vec<ProfileDto>> {
                         ProfileVarDto {
                             env_var: var.env_var.clone(),
                             entry_id: var.entry,
+                            field: var.field.clone(),
                             entry_title: entry.map(|e| e.title.clone()),
                             entry_kind: entry.map(|e| e.kind.type_name()),
+                            missing_field: match (entry, &var.field) {
+                                (Some(e), Some(name)) => e.custom(name).is_none(),
+                                _ => false,
+                            },
                         }
                     })
                     .collect(),
@@ -96,6 +107,10 @@ pub fn save_profile(state: State<'_, AppState>, input: ProfileInput) -> CmdResul
         .map(|v| ProfileVar {
             env_var: v.env_var.trim().to_owned(),
             entry: v.entry_id,
+            field: v
+                .field
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty()),
         })
         .collect();
     state.mutate(|v| match input.id {

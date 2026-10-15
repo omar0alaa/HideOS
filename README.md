@@ -9,6 +9,8 @@ A local-first encrypted vault for passwords, API keys (Claude, OpenAI, …), tok
 - **2FA codes:** stores TOTP secrets and shows live codes; import them by pasting a QR screenshot
 - **Windows Hello:** optionally unlock with PIN, fingerprint or face (master password again every 14 days)
 - **Security checks:** weak, reused and old passwords, keys due for rotation, expiry reminders, breach checks and "does this key still work?"
+- **More than one value per entry:** credentials that come in pairs, like an OAuth client ID and client secret, live in one entry
+- **Themes:** light, dark or follow Windows, with five colour presets each
 
 See [PLAN.md](PLAN.md) for the roadmap.
 
@@ -85,6 +87,32 @@ hide export everything.json --format json --plaintext
 
 Imports show a preview first. Duplicates (same title, type and secret) are skipped, and title clashes get a number. `--delete-source` overwrites the plaintext export before deleting it. The desktop app has the same import and backup under **Settings → Backup & import**.
 
+### Entries with more than one secret
+
+Some credentials aren't a single string. A Google Drive API credential has a client ID *and* a
+client secret; AWS has an access key ID *and* a secret access key. Any entry can carry extra named
+fields beside its main secret, each marked secret (masked until revealed) or not (a client ID is
+not worth hiding).
+
+```bash
+hide add api-key "Google Drive API" --plain-field "Client ID=4815162342-x.apps.googleusercontent.com"
+hide edit "Google Drive API" --set-field "Refresh token=1//0g-..."
+hide get "Google Drive API" --field "Client ID"
+hide show "Google Drive API"          # lists every field; secret ones need --reveal
+```
+
+A profile variable can point at a specific field, so one entry can supply several variables:
+
+```bash
+hide profile add google-app "Google Drive API" --as GOOGLE_CLIENT_ID --field "Client ID"
+hide profile add google-app "Google Drive API" --as GOOGLE_CLIENT_SECRET
+hide run --profile google-app -- python upload.py
+```
+
+In the desktop app the same fields appear under **Extra fields** when adding or editing an entry,
+and known providers offer their companion values (Google OAuth suggests *Client ID*, Stripe
+suggests *Publishable key* and *Webhook signing secret*) as one-click chips.
+
 ### Security checks
 
 ```bash
@@ -116,6 +144,13 @@ pnpm --dir apps/desktop tauri build
 ```
 
 Running `pnpm --dir apps/desktop dev` in a regular browser loads a mock backend with sample data, which is handy for UI work. The mock is stripped from release builds.
+
+### Themes
+
+**Settings → Appearance** picks light, dark or follow-Windows, plus a colour preset: five for light
+and five for dark. The choice applies instantly to every window, including the quick-search palette,
+and is remembered between runs. Every preset is checked against WCAG contrast ratios, so body text
+stays readable.
 
 ## Tests
 

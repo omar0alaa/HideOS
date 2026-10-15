@@ -515,11 +515,7 @@ fn parse_bitwarden(text: &str, plan: &mut ImportPlan) -> Result<()> {
         let title = Some(s(&item["name"]))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "Imported item".into());
-        let mut notes = s(&item["notes"]);
-        // Custom fields go into the notes so nothing is lost.
-        for field in item["fields"].as_array().into_iter().flatten() {
-            notes.push_str(&format!("\n{}: {}", s(&field["name"]), s(&field["value"])));
-        }
+        let notes = s(&item["notes"]);
         let lines = |pairs: &[(&str, String)]| -> String {
             pairs
                 .iter()
@@ -608,6 +604,14 @@ fn parse_bitwarden(text: &str, plan: &mut ImportPlan) -> Result<()> {
             }
         };
         let mut entry = entry;
+        // Bitwarden custom fields: type 1 is hidden, anything else is text.
+        for field in item["fields"].as_array().into_iter().flatten() {
+            let name = s(&field["name"]);
+            let secret = field["type"].as_u64() == Some(1);
+            if let Err(e) = entry.set_custom(&name, s(&field["value"]).as_str(), secret) {
+                plan.skipped.push(format!("{}: {e}", entry.title));
+            }
+        }
         entry.favorite = item["favorite"] == true;
         if let Some(folder) = item["folderId"].as_str().and_then(|id| folders.get(id)) {
             entry.tags.push((*folder).to_owned());
@@ -714,7 +718,7 @@ fn parse_dotenv(text: &str, profile_name: Option<&str>, plan: &mut ImportPlan) -
             Entry::api_key(name.clone(), provider, value.as_str(), Some(&name))
         };
         if let Some(p) = &mut profile {
-            p.set_var(name.clone(), entry.id);
+            p.set_var(name.clone(), entry.id, None);
         }
         plan.entries.push(entry);
     }

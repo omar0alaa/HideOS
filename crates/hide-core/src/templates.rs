@@ -21,6 +21,17 @@ pub struct KeyTemplate {
     pub env_var: &'static str,
     pub kind: TemplateKind,
     pub manage_url: &'static str,
+    /// Values this credential needs beside the main secret, e.g. an OAuth
+    /// client ID. Offered as custom fields when adding an entry.
+    pub extra_fields: &'static [TemplateField],
+}
+
+/// An extra field a template suggests; `secret` decides whether it's masked.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateField {
+    pub name: &'static str,
+    pub secret: bool,
 }
 
 const fn t(
@@ -31,6 +42,19 @@ const fn t(
     kind: TemplateKind,
     manage_url: &'static str,
 ) -> KeyTemplate {
+    tx(id, name, prefixes, env_var, kind, manage_url, &[])
+}
+
+/// [`t`] plus extra fields.
+const fn tx(
+    id: &'static str,
+    name: &'static str,
+    prefixes: &'static [&'static str],
+    env_var: &'static str,
+    kind: TemplateKind,
+    manage_url: &'static str,
+    extra_fields: &'static [TemplateField],
+) -> KeyTemplate {
     KeyTemplate {
         id,
         name,
@@ -38,7 +62,19 @@ const fn t(
         env_var,
         kind,
         manage_url,
+        extra_fields,
     }
+}
+
+const fn plain(name: &'static str) -> TemplateField {
+    TemplateField {
+        name,
+        secret: false,
+    }
+}
+
+const fn hidden(name: &'static str) -> TemplateField {
+    TemplateField { name, secret: true }
 }
 
 use TemplateKind::{ApiKey, Token};
@@ -116,21 +152,43 @@ pub const TEMPLATES: &[KeyTemplate] = &[
         ApiKey,
         "https://console.cloud.google.com/apis/credentials",
     ),
-    t(
+    tx(
+        "google_oauth",
+        "Google OAuth (Drive, Gmail…)",
+        &["GOCSPX-"],
+        "GOOGLE_CLIENT_SECRET",
+        ApiKey,
+        "https://console.cloud.google.com/apis/credentials",
+        &[plain("Client ID")],
+    ),
+    // The main secret here is the access key ID, which is what the AKIA/ASIA
+    // prefixes and AWS_ACCESS_KEY_ID name, so the extra field is its partner.
+    tx(
         "aws",
         "AWS access key",
         &["AKIA", "ASIA"],
         "AWS_ACCESS_KEY_ID",
         ApiKey,
         "https://console.aws.amazon.com/iam/home#/security_credentials",
+        &[hidden("Secret access key")],
     ),
-    t(
+    tx(
         "stripe",
         "Stripe",
         &["sk_live_", "sk_test_", "rk_live_", "rk_test_"],
         "STRIPE_SECRET_KEY",
         ApiKey,
         "https://dashboard.stripe.com/apikeys",
+        &[plain("Publishable key"), hidden("Webhook signing secret")],
+    ),
+    tx(
+        "twilio",
+        "Twilio",
+        &[],
+        "TWILIO_AUTH_TOKEN",
+        Token,
+        "https://console.twilio.com/us1/account/manage-account/general-settings",
+        &[plain("Account SID")],
     ),
     t(
         "slack",
@@ -256,9 +314,21 @@ mod tests {
     fn provider_lookup_and_catalog_sanity() {
         assert_eq!(for_provider("GitHub").unwrap().id, "github");
         assert_eq!(for_provider("hugging face").unwrap().id, "huggingface");
+        assert_eq!(for_provider("google_oauth").unwrap().extra_fields.len(), 1);
         for t in TEMPLATES {
             assert!(crate::profile::is_valid_env_var(t.env_var), "{}", t.id);
             assert!(t.manage_url.starts_with("https://"), "{}", t.id);
+            for (i, field) in t.extra_fields.iter().enumerate() {
+                assert!(!field.name.trim().is_empty(), "{}", t.id);
+                assert!(
+                    !t.extra_fields[..i]
+                        .iter()
+                        .any(|f| f.name.eq_ignore_ascii_case(field.name)),
+                    "{} repeats {:?}",
+                    t.id,
+                    field.name
+                );
+            }
         }
     }
 }

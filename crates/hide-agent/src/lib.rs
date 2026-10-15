@@ -11,11 +11,11 @@ pub mod server;
 #[cfg(windows)]
 mod win;
 
-pub use hide_core::Field;
 use hide_core::{EnvSpec, SecretString};
+pub use hide_core::{Field, FieldRef};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Caps a single message so a misbehaving peer can't make us buffer forever.
 pub const MAX_MESSAGE_LEN: u64 = 1 << 20;
 /// Overrides the pipe name, e.g. for tests or a second vault.
@@ -54,7 +54,7 @@ pub enum Request {
     /// One field of one entry, for `hide get`.
     Get {
         entry: String,
-        field: Field,
+        field: FieldRef,
         #[serde(default)]
         context: Context,
     },
@@ -149,6 +149,25 @@ mod tests {
         assert_eq!(json["request"]["type"], "env");
         assert_eq!(json["request"]["source"]["kind"], "spec");
         assert_eq!(json["request"]["source"]["profile"], "dev");
+        let back: RequestEnvelope = serde_json::from_value(json).unwrap();
+        assert_eq!(back.request, req.request);
+    }
+
+    #[test]
+    fn custom_field_requests_round_trip() {
+        let req = RequestEnvelope {
+            v: PROTOCOL_VERSION,
+            request: Request::Get {
+                entry: "Google Drive".into(),
+                field: FieldRef::parse("Client ID"),
+                context: Context::default(),
+            },
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            json["request"]["field"],
+            serde_json::json!({ "custom": "Client ID" })
+        );
         let back: RequestEnvelope = serde_json::from_value(json).unwrap();
         assert_eq!(back.request, req.request);
     }

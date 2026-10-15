@@ -4,8 +4,10 @@
     api,
     daysUntil,
     EXPIRING_SOON_DAYS,
+    fieldKey,
     kindInfo,
     templateFor,
+    type CustomField,
     type EntryDetail,
     type KeyCheck,
     type KeyTemplate,
@@ -40,7 +42,7 @@
   } = $props();
 
   const REVEAL_FOR_MS = 30_000;
-  let revealed = $state<Partial<Record<SecretField, string>>>({});
+  let revealed = $state<Record<string, string>>({});
   let hideTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Hide revealed values whenever another entry is selected.
@@ -52,14 +54,15 @@
   });
 
   async function toggle(field: SecretField) {
-    if (revealed[field] !== undefined) {
-      const { [field]: _, ...rest } = revealed;
+    const key = fieldKey(field);
+    if (revealed[key] !== undefined) {
+      const { [key]: _, ...rest } = revealed;
       revealed = rest;
       return;
     }
     const value = await onReveal(field);
     if (value === undefined) return;
-    revealed = { ...revealed, [field]: value };
+    revealed = { ...revealed, [key]: value };
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => (revealed = {}), REVEAL_FOR_MS);
   }
@@ -129,26 +132,35 @@
 </script>
 
 {#snippet secretRow(label: string, field: SecretField, multiline = false)}
+  {@const shown = revealed[fieldKey(field)]}
   <div class="row">
     <div class="label">{label}</div>
     <div class="value">
-      {#if revealed[field] !== undefined}
+      {#if shown !== undefined}
         {#if multiline}
-          <pre class="mono revealed">{revealed[field]}</pre>
+          <pre class="mono revealed">{shown}</pre>
         {:else}
-          <span class="mono revealed">{revealed[field]}</span>
+          <span class="mono revealed">{shown}</span>
         {/if}
       {:else}
         <span class="dots" aria-label="Hidden">••••••••••••</span>
       {/if}
     </div>
     <div class="actions">
-      <button class="icon-btn" onclick={() => toggle(field)} title={revealed[field] !== undefined ? "Hide" : "Reveal"}>
-        <Icon name={revealed[field] !== undefined ? "eye-off" : "eye"} />
+      <button class="icon-btn" onclick={() => toggle(field)} title={shown !== undefined ? "Hide" : "Reveal"}>
+        <Icon name={shown !== undefined ? "eye-off" : "eye"} />
       </button>
       <button class="icon-btn" onclick={() => onCopy(field, label)} title="Copy"><Icon name="copy" /></button>
     </div>
   </div>
+{/snippet}
+
+{#snippet customRow(f: CustomField)}
+  {#if f.secret}
+    {@render secretRow(f.name, { custom: f.name })}
+  {:else}
+    {@render textRow(f.name, f.value ?? "", () => onCopyText(f.value ?? "", f.name), true)}
+  {/if}
 {/snippet}
 
 {#snippet codeRow(label: string)}
@@ -257,6 +269,10 @@
     {:else}
       {@render secretRow(secretLabel, "primary", true)}
     {/if}
+
+    {#each detail.fields as f (f.name)}
+      {@render customRow(f)}
+    {/each}
   </section>
 
   {#if detail.hasNotes}
@@ -329,7 +345,7 @@
     margin-bottom: 14px;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
     overflow: hidden;
   }
   .row {

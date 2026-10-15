@@ -45,8 +45,8 @@ fn pairs(vars: &[hide_core::ResolvedVar]) -> Vec<(String, String)> {
 fn profile_resolves_and_survives_reopen() {
     let (dir, mut v) = vault();
     let mut p = Profile::new("hideos-dev");
-    p.set_var("ANTHROPIC_API_KEY", id(&v, "Claude"));
-    p.set_var("DATABASE_PASSWORD", id(&v, "DB"));
+    p.set_var("ANTHROPIC_API_KEY", id(&v, "Claude"), None);
+    p.set_var("DATABASE_PASSWORD", id(&v, "DB"), None);
     v.add_profile(p).unwrap();
     v.save().unwrap();
 
@@ -68,7 +68,7 @@ fn profile_resolves_and_survives_reopen() {
 fn explicit_vars_override_and_default_to_entry_env_name() {
     let (_dir, mut v) = vault();
     let mut p = Profile::new("p");
-    p.set_var("GITHUB_TOKEN", id(&v, "Claude"));
+    p.set_var("GITHUB_TOKEN", id(&v, "Claude"), None);
     v.add_profile(p).unwrap();
 
     let spec = EnvSpec {
@@ -82,6 +82,44 @@ fn explicit_vars_override_and_default_to_entry_env_name() {
             ("PW".into(), "db-pass".into())
         ]
     );
+}
+
+#[test]
+fn profile_vars_can_point_at_a_custom_field() {
+    let (_dir, mut v) = vault();
+    let claude = id(&v, "Claude");
+    v.update(claude, |e| {
+        e.set_custom("Client ID", "123.apps", false).unwrap()
+    })
+    .unwrap();
+    let mut p = Profile::new("p");
+    p.set_var("ANTHROPIC_API_KEY", claude, None);
+    p.set_var("CLIENT_ID", claude, Some("client id".into()));
+    v.add_profile(p).unwrap();
+
+    let spec = EnvSpec {
+        profile: Some("p".into()),
+        vars: vec![],
+    };
+    assert_eq!(
+        pairs(&v.resolve_env(&spec).unwrap()),
+        [
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-1".into()),
+            ("CLIENT_ID".into(), "123.apps".into())
+        ]
+    );
+
+    // Dropping the field is reported per variable, not silently ignored.
+    v.update(claude, |e| assert!(e.remove_custom("Client ID")))
+        .unwrap();
+    match v.resolve_env(&spec) {
+        Err(Error::Env(problems)) => {
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(problems[0].contains("CLIENT_ID"), "{problems:?}");
+            assert!(problems[0].contains("client id"), "{problems:?}");
+        }
+        other => panic!("expected Env error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -108,7 +146,7 @@ fn profile_validation() {
     assert!(v.add_profile(Profile::new("DUP")).is_err());
 
     let mut bad_var = Profile::new("x");
-    bad_var.set_var("1BAD", id(&v, "DB"));
+    bad_var.set_var("1BAD", id(&v, "DB"), None);
     assert!(v.add_profile(bad_var).is_err());
 
     // An invalid edit is rolled back.
@@ -130,8 +168,8 @@ fn deleting_an_entry_removes_it_from_profiles() {
     let (_dir, mut v) = vault();
     let claude = id(&v, "Claude");
     let mut p = Profile::new("p");
-    p.set_var("ANTHROPIC_API_KEY", claude);
-    p.set_var("GITHUB_TOKEN", id(&v, "GitHub PAT"));
+    p.set_var("ANTHROPIC_API_KEY", claude, None);
+    p.set_var("GITHUB_TOKEN", id(&v, "GitHub PAT"), None);
     v.add_profile(p).unwrap();
 
     v.remove(claude).unwrap();

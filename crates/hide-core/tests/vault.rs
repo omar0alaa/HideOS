@@ -26,8 +26,18 @@ fn sample_entries() -> Vec<Entry> {
         urls.push("https://mail.example.com".into());
         *totp = Some(TotpConfig::new("Example", "omar", "JBSWY3DPEHPK3PXP"));
     }
+    let mut oauth = Entry::api_key(
+        "Google Drive",
+        "google_oauth",
+        "GOCSPX-client-secret",
+        Some("GOOGLE_CLIENT_SECRET"),
+    );
+    oauth
+        .set_custom("Client ID", "123.apps.googleusercontent.com", false)
+        .unwrap();
     vec![
         login,
+        oauth,
         Entry::api_key(
             "Claude",
             "anthropic",
@@ -64,6 +74,12 @@ fn round_trip_all_entry_types() {
     }
     let vault = Vault::open(&path, PW).unwrap();
     assert_eq!(vault.entries(), entries.as_slice());
+    let oauth = vault.find_by_title("Google Drive").unwrap();
+    assert_eq!(
+        oauth.custom("client id").unwrap().value.expose(),
+        "123.apps.googleusercontent.com"
+    );
+    assert!(!oauth.custom("Client ID").unwrap().secret);
     assert_eq!(vault.kdf_params(), cheap());
     assert!(!vault.is_dirty());
 }
@@ -79,6 +95,8 @@ fn file_contains_no_plaintext() {
 
     let raw = fs::read(&path).unwrap();
     for needle in [
+        "GOCSPX-client-secret",
+        "123.apps.googleusercontent.com",
         "sk-ant-api03-abc",
         "ghp_abcdef",
         "hunter2",
@@ -552,14 +570,36 @@ fn scanner_finds_exact_vault_secrets() {
     vault
         .add(Entry::note("Recovery", "correct-horse-db"))
         .unwrap();
+    let mut drive = Entry::api_key("Drive", "google_oauth", "GOCSPX-main-secret", None);
+    drive
+        .set_custom("Webhook secret", "whsec-field-secret", true)
+        .unwrap();
+    drive
+        .set_custom("Client ID", "123456.apps.googleusercontent.com", false)
+        .unwrap();
+    vault.add(drive).unwrap();
 
-    let text = "DATABASE_URL=postgres://admin:correct-horse-db@localhost/app\npw=abc\n";
+    let text = "DATABASE_URL=postgres://admin:correct-horse-db@localhost/app\npw=abc\n\
+                const hook = \"whsec-field-secret\";\n\
+                client = \"123456.apps.googleusercontent.com\"\n";
     let findings = Scanner::new().with_vault_secrets(&vault).scan(text);
-    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings.len(), 2, "{findings:?}");
     assert_eq!(
         findings[0].kind,
-        FindingKind::VaultSecret { entry: "DB".into() }
+        FindingKind::VaultSecret {
+            entry: "DB".into(),
+            field: None
+        }
     );
     assert_eq!(findings[0].column, 31);
     assert!(!findings[0].preview.contains("horse"));
+    assert_eq!(
+        findings[1].kind,
+        FindingKind::VaultSecret {
+            entry: "Drive".into(),
+            field: Some("Webhook secret".into())
+        },
+        "fields that aren't secret are left alone"
+    );
+    assert!(!findings[1].preview.contains("field-secret"));
 }

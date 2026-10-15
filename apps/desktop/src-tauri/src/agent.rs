@@ -16,7 +16,7 @@ use hide_agent::{
     Context, EnvSource, EnvVar, ErrorCode, Request, Response,
     server::{self, ClientInfo},
 };
-use hide_core::{Field, Project, SecretString, Uuid, Vault};
+use hide_core::{FieldRef, Project, SecretString, Uuid, Vault};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 
@@ -150,7 +150,7 @@ fn handle(app: &AppHandle, client: ClientInfo, request: Request) -> Response {
             field,
             context,
         } => {
-            let prepared = match state.with_vault_quiet(|v| prepare_get(v, &entry, field)) {
+            let prepared = match state.with_vault_quiet(|v| prepare_get(v, &entry, &field)) {
                 Ok(p) => p,
                 Err(e) => return error_response(e),
             };
@@ -213,10 +213,10 @@ fn prepare_env(vault: &Vault, source: &EnvSource) -> CmdResult<Prepared<Vec<EnvV
 fn prepare_get(
     vault: &Vault,
     name: &str,
-    field: Field,
+    field: &FieldRef,
 ) -> CmdResult<Prepared<(String, SecretString)>> {
     let e = vault.lookup(name)?;
-    let value = e.field(field).ok_or_else(|| {
+    let value = e.field_ref(field).ok_or_else(|| {
         CommandError::Invalid(format!(
             "\u{201c}{}\u{201d} has no {}.",
             e.title,
@@ -227,7 +227,7 @@ fn prepare_get(
         scope: format!("get:{}:{field:?}", e.id),
         source: "A single value".to_owned(),
         items: vec![ApprovalItem {
-            name: field.label().to_owned(),
+            name: field.label().into_owned(),
             entry: e.title.clone(),
         }],
         entry_ids: vec![e.id],

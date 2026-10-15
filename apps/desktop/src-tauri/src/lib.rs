@@ -14,9 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::dto::CustomFieldInput;
 use hide_core::{
-    Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString, TotpConfig,
-    Uuid, Vault, generator,
+    CustomField, Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString,
+    TotpConfig, Uuid, Vault, generator,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
@@ -320,6 +321,12 @@ fn field_value(e: &Entry, field: SecretField) -> CmdResult<Zeroizing<String>> {
         }
         (SecretField::Totp, EntryKind::Password { totp: Some(t), .. })
         | (SecretField::Totp, EntryKind::Totp(t)) => t.secret.expose(),
+        (SecretField::Custom(name), _) => {
+            let found = e.custom(name.as_str()).ok_or_else(|| {
+                CommandError::Invalid(format!("“{name}” isn't a field on this entry."))
+            })?;
+            found.value.expose()
+        }
         _ => "",
     };
     if value.is_empty() {
@@ -367,6 +374,28 @@ fn login_totp(input: Option<&str>, title: &str, username: &str) -> CmdResult<Opt
     }
 }
 
+/// Validates the submitted fields against a scratch copy, so a bad one can't
+/// half-apply. A `None` value means "keep what's stored", which needs `current`.
+fn resolve_fields(current: &Entry, input: &[CustomFieldInput]) -> CmdResult<Vec<CustomField>> {
+    let mut scratch = current.clone();
+    scratch.fields.clear();
+    for f in input {
+        let name = f.name.trim();
+        let value = match &f.value {
+            Some(v) => SecretString::new(Zeroizing::new(v.clone()).as_str()),
+            None => current
+                .custom(name)
+                .map(|c| c.value.clone())
+                .ok_or_else(|| CommandError::Invalid(format!("“{name}” has no value.")))?,
+        };
+        if value.is_empty() {
+            return Err(CommandError::Invalid(format!("“{name}” has no value.")));
+        }
+        scratch.set_custom(name, value, f.secret)?;
+    }
+    Ok(scratch.fields)
+}
+
 fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
     let title = clean_title(vault, &input.title, None)?;
     let secret = SecretString::new(Zeroizing::new(input.secret.unwrap_or_default()).as_str());
@@ -409,6 +438,7 @@ fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
         }
     };
     let mut entry = Entry::new(title, kind).with_tags(clean_list(input.tags));
+    entry.fields = resolve_fields(&entry, &input.fields)?;
     entry.favorite = input.favorite;
     entry.expires_at = input.expires_at;
     if let Some(notes) = input.notes {
@@ -427,6 +457,7 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
     let title = clean_title(vault, &input.title, Some(id))?;
     let secret = input.secret.map(Zeroizing::new).filter(|s| !s.is_empty());
     let notes = input.notes.map(Zeroizing::new);
+    let fields = resolve_fields(existing, &input.fields)?;
     // Parse 2FA input up front so a bad secret rejects the whole save.
     let new_totp_entry = match (&existing.kind, &secret) {
         (EntryKind::Totp(t), Some(s)) => Some(TotpConfig::from_input(
@@ -444,6 +475,7 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
 
     vault.update(id, |e| {
         e.title = title;
+        e.fields = fields;
         e.tags = clean_list(input.tags);
         e.favorite = input.favorite;
         e.expires_at = input.expires_at;

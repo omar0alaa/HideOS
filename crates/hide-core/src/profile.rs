@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    entry::Entry,
     error::{Error, Result},
     secret::SecretString,
     vault::Vault,
@@ -30,6 +31,9 @@ pub struct Profile {
 pub struct ProfileVar {
     pub env_var: String,
     pub entry: Uuid,
+    /// Which of the entry's custom fields to inject; `None` is its main secret.
+    #[serde(default)]
+    pub field: Option<String>,
 }
 
 impl Profile {
@@ -45,12 +49,20 @@ impl Profile {
         }
     }
 
-    /// Adds or re-points `env_var`.
-    pub fn set_var(&mut self, env_var: impl Into<String>, entry: Uuid) {
+    /// Adds or re-points `env_var`. `field` names a custom field of the entry,
+    /// or `None` for its main secret.
+    pub fn set_var(&mut self, env_var: impl Into<String>, entry: Uuid, field: Option<String>) {
         let env_var = env_var.into();
         match self.vars.iter_mut().find(|v| v.env_var == env_var) {
-            Some(existing) => existing.entry = entry,
-            None => self.vars.push(ProfileVar { env_var, entry }),
+            Some(existing) => {
+                existing.entry = entry;
+                existing.field = field;
+            }
+            None => self.vars.push(ProfileVar {
+                env_var,
+                entry,
+                field,
+            }),
         }
     }
 
@@ -116,6 +128,14 @@ impl VarRef {
                 entry: s.trim().to_owned(),
             },
         }
+    }
+}
+
+/// A custom field's value, or the entry's main secret when `field` is `None`.
+fn value_of(entry: &Entry, field: Option<&str>) -> Option<SecretString> {
+    match field {
+        None => Some(entry.primary_secret().clone()),
+        Some(name) => entry.custom(name).map(|f| f.value.clone()),
     }
 }
 
@@ -232,16 +252,26 @@ impl Vault {
                 None => problems.push(format!("no profile named {name:?}")),
                 Some(profile) => {
                     for var in &profile.vars {
-                        match self.get(var.entry) {
-                            Some(e) => put(ResolvedVar {
+                        let Some(e) = self.get(var.entry) else {
+                            problems.push(format!(
+                                "{} in profile {:?} points to a deleted entry",
+                                var.env_var, profile.name
+                            ));
+                            continue;
+                        };
+                        match value_of(e, var.field.as_deref()) {
+                            Some(value) => put(ResolvedVar {
                                 env_var: var.env_var.clone(),
                                 entry_id: e.id,
                                 entry_title: e.title.clone(),
-                                value: e.primary_secret().clone(),
+                                value,
                             }),
                             None => problems.push(format!(
-                                "{} in profile {:?} points to a deleted entry",
-                                var.env_var, profile.name
+                                "{} in profile {:?} wants the {:?} field of {:?}, which it no longer has",
+                                var.env_var,
+                                profile.name,
+                                var.field.as_deref().unwrap_or_default(),
+                                e.title
                             )),
                         }
                     }

@@ -25,9 +25,15 @@
   // Editor state for the selected profile.
   let name = $state("");
   let description = $state("");
-  let addEntryId = $state("");
+  /** Either `<entryId>` for the main secret, or `<entryId>::<field name>`. */
+  let addTarget = $state("");
   let addEnvVar = $state("");
   let envAutoFilled = $state(true);
+
+  const splitTarget = (t: string): { entryId: string; field: string | null } => {
+    const at = t.indexOf("::");
+    return at < 0 ? { entryId: t, field: null } : { entryId: t.slice(0, at), field: t.slice(at + 2) };
+  };
 
   const selected = $derived(profiles.find((p) => p.id === selectedId) ?? null);
   const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -49,7 +55,7 @@
     const p = profiles.find((x) => x.id === id);
     if (!p) return;
     if (id !== selectedId) {
-      addEntryId = "";
+      addTarget = "";
       addEnvVar = "";
       envAutoFilled = true;
     }
@@ -63,7 +69,7 @@
       id: p.id,
       name: p.name,
       description: p.description,
-      vars: p.vars.map((v) => ({ envVar: v.envVar, entryId: v.entryId })),
+      vars: p.vars.map((v) => ({ envVar: v.envVar, entryId: v.entryId, field: v.field })),
       ...patch,
     };
   }
@@ -102,23 +108,25 @@
     }
   }
 
-  // Suggest the entry's own env var name, or derive one from its title.
+  const toEnvName = (s: string) =>
+    s
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .replace(/^(\d)/, "_$1");
+
+  // Suggest the entry's own env var name, or derive one from the chosen value.
   function onPickEntry() {
-    const e = entries.find((x) => x.id === addEntryId);
+    const { entryId, field } = splitTarget(addTarget);
+    const e = entries.find((x) => x.id === entryId);
     if (!e || (!envAutoFilled && addEnvVar)) return;
-    addEnvVar =
-      e.envVar ??
-      e.title
-        .toUpperCase()
-        .replace(/[^A-Z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "")
-        .replace(/^(\d)/, "_$1");
+    addEnvVar = field ? toEnvName(field) : (e.envVar ?? toEnvName(e.title));
     envAutoFilled = true;
   }
 
   async function addVar(e: SubmitEvent) {
     e.preventDefault();
-    if (!selected || !addEntryId) return;
+    if (!selected || !addTarget) return;
     const envVar = addEnvVar.trim();
     if (!ENV_RE.test(envVar)) {
       toast(`“${envVar}” isn't a valid variable name.`, "error");
@@ -126,10 +134,10 @@
     }
     const vars = selected.vars
       .filter((v) => v.envVar !== envVar)
-      .map((v) => ({ envVar: v.envVar, entryId: v.entryId }));
-    vars.push({ envVar, entryId: addEntryId });
+      .map((v) => ({ envVar: v.envVar, entryId: v.entryId, field: v.field }));
+    vars.push({ envVar, ...splitTarget(addTarget) });
     if (await save(inputFor(selected, { vars }))) {
-      addEntryId = "";
+      addTarget = "";
       addEnvVar = "";
       envAutoFilled = true;
     }
@@ -141,7 +149,7 @@
       inputFor(selected, {
         vars: selected.vars
           .filter((v) => v.envVar !== envVar)
-          .map((v) => ({ envVar: v.envVar, entryId: v.entryId })),
+          .map((v) => ({ envVar: v.envVar, entryId: v.entryId, field: v.field })),
       }),
     );
   }
@@ -252,9 +260,12 @@
             <span class="mono env">{v.envVar}</span>
             <span class="arrow">←</span>
             {#if v.entryTitle && v.entryKind}
-              <span class="target">
+              <span class="target" class:missing={v.missingField}>
                 <span class="dot" style:--c="var(--kind-{v.entryKind})"><Icon name={kindInfo(v.entryKind).icon} size={12} /></span>
-                {v.entryTitle}
+                <span class="target-name">
+                  {v.entryTitle}{#if v.field}<span class="field-part"> &middot; {v.field}</span>{/if}
+                </span>
+                {#if v.missingField}<span class="chip danger">No such field</span>{/if}
               </span>
             {:else}
               <span class="target missing">Deleted entry</span>
@@ -266,12 +277,15 @@
         {/each}
 
         <form class="add" onsubmit={addVar}>
-          <select class="input" bind:value={addEntryId} onchange={onPickEntry} aria-label="Entry">
-            <option value="" disabled>Choose an entry…</option>
+          <select class="input" bind:value={addTarget} onchange={onPickEntry} aria-label="Value to inject">
+            <option value="" disabled>Choose a value…</option>
             {#each grouped as g (g.kind)}
               <optgroup label={g.plural}>
                 {#each g.entries as e (e.id)}
                   <option value={e.id}>{e.title}</option>
+                  {#each e.fieldNames as name (name)}
+                    <option value="{e.id}::{name}">{e.title} → {name}</option>
+                  {/each}
                 {/each}
               </optgroup>
             {/each}
@@ -284,7 +298,7 @@
             spellcheck="false"
             aria-label="Variable name"
           />
-          <button class="btn" type="submit" disabled={!addEntryId || !addEnvVar.trim()}>
+          <button class="btn" type="submit" disabled={!addTarget || !addEnvVar.trim()}>
             <Icon name="plus" size={14} /> Add
           </button>
         </form>
@@ -452,7 +466,7 @@
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
     overflow: hidden;
   }
   .card-head {
@@ -488,6 +502,15 @@
   }
   .target.missing {
     color: var(--danger);
+  }
+  .target-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .field-part {
+    color: var(--muted);
+    font-weight: 400;
   }
   .dot {
     flex: none;

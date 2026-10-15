@@ -58,8 +58,9 @@ pub enum Command {
     /// Copy a field to the clipboard (auto-cleared), or print it with --print
     Get {
         name: String,
-        #[arg(long, value_enum, default_value_t = Field::Secret)]
-        field: Field,
+        /// secret, username, notes, url, env, totp, or a custom field's name
+        #[arg(long, default_value = "secret", value_name = "FIELD")]
+        field: String,
         /// Write to stdout instead of the clipboard
         #[arg(long)]
         print: bool,
@@ -221,32 +222,6 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Field {
-    /// Password, key, token, TOTP seed or note body
-    Secret,
-    Username,
-    Notes,
-    Url,
-    /// The env var name, e.g. ANTHROPIC_API_KEY
-    Env,
-    /// The current 2FA code
-    Totp,
-}
-
-impl From<Field> for hide_core::Field {
-    fn from(f: Field) -> Self {
-        match f {
-            Field::Secret => hide_core::Field::Secret,
-            Field::Username => hide_core::Field::Username,
-            Field::Notes => hide_core::Field::Notes,
-            Field::Url => hide_core::Field::Url,
-            Field::Env => hide_core::Field::Env,
-            Field::Totp => hide_core::Field::Totp,
-        }
-    }
-}
-
 #[derive(Args)]
 pub struct AddArgs {
     #[arg(value_enum)]
@@ -277,6 +252,12 @@ pub struct AddArgs {
     /// Also prompt for this login's 2FA secret (or otpauth:// URI)
     #[arg(long)]
     pub totp: bool,
+    /// Extra secret value, e.g. an OAuth client secret; NAME alone prompts for it
+    #[arg(long = "field", value_name = "NAME[=VALUE]")]
+    pub fields: Vec<String>,
+    /// Extra value that isn't secret, e.g. an OAuth client ID
+    #[arg(long = "plain-field", value_name = "NAME=VALUE")]
+    pub plain_fields: Vec<String>,
 
     #[command(flatten)]
     pub secret: SecretSource,
@@ -315,6 +296,16 @@ pub struct EditArgs {
     /// Remove this login's 2FA secret
     #[arg(long)]
     pub remove_totp: bool,
+
+    /// Add or replace an extra secret value; NAME alone prompts for it
+    #[arg(long = "set-field", value_name = "NAME[=VALUE]")]
+    pub set_fields: Vec<String>,
+    /// Add or replace an extra value that isn't secret
+    #[arg(long = "set-plain-field", value_name = "NAME=VALUE")]
+    pub set_plain_fields: Vec<String>,
+    /// Remove an extra value
+    #[arg(long = "rm-field", value_name = "NAME")]
+    pub rm_fields: Vec<String>,
 
     /// Prompt for a new secret (the old one is kept in history)
     #[arg(long)]
@@ -439,6 +430,9 @@ pub enum ProfileCommand {
         /// Variable name [default: the entry's env var name]
         #[arg(long = "as", value_name = "NAME")]
         env_var: Option<String>,
+        /// Inject this custom field of the entry instead of its main secret
+        #[arg(long, value_name = "NAME")]
+        field: Option<String>,
     },
     /// Remove a variable from a profile
     #[command(name = "rm-var")]

@@ -54,7 +54,10 @@ pub fn run(
 
     for hit in &hits {
         let what = match &hit.finding.kind {
-            FindingKind::VaultSecret { entry } => format!("your secret from {entry:?}"),
+            FindingKind::VaultSecret { entry, field } => match field {
+                Some(f) => format!("your {f:?} field from {entry:?}"),
+                None => format!("your secret from {entry:?}"),
+            },
             FindingKind::KnownFormat { provider } => format!("{provider} key format"),
         };
         println!(

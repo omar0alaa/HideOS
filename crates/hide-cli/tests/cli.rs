@@ -135,6 +135,100 @@ fn add_list_show_get_api_key() {
 }
 
 #[test]
+fn custom_fields_through_add_show_get_and_edit() {
+    let env = Env::new();
+    env.ok(
+        &[
+            "add",
+            "api-key",
+            "Google Drive",
+            "-p",
+            "google_oauth",
+            "--plain-field",
+            "Client ID=123.apps.googleusercontent.com",
+            "--field",
+            "Webhook secret=whsec_abc",
+            "--secret-stdin",
+        ],
+        &format!("{PW}\nGOCSPX-client-secret\n"),
+    );
+
+    let shown = env.unlocked(&["show", "Google Drive"]);
+    assert!(
+        shown.contains("Client ID  123.apps.googleusercontent.com"),
+        "{shown}"
+    );
+    assert!(shown.contains("Webhook secret  ********"), "{shown}");
+    assert!(!shown.contains("whsec_abc"));
+    assert!(
+        env.unlocked(&["show", "Google Drive", "--reveal"])
+            .contains("whsec_abc")
+    );
+
+    assert_eq!(
+        env.unlocked(&["get", "Google Drive", "--print"]),
+        "GOCSPX-client-secret\n"
+    );
+    assert_eq!(
+        env.unlocked(&["get", "Google Drive", "--field", "client id", "--print"]),
+        "123.apps.googleusercontent.com\n"
+    );
+    // Old spellings of the built-in fields still work.
+    assert_eq!(
+        env.unlocked(&["get", "Google Drive", "--field", "env", "--print"]),
+        "GOOGLE_CLIENT_SECRET\n"
+    );
+
+    let err = env.fails(
+        &["get", "Google Drive", "--field", "Nope", "--print"],
+        &format!("{PW}\n"),
+    );
+    assert!(
+        err.contains("Client ID") && err.contains("Webhook secret"),
+        "{err}"
+    );
+
+    // A bare --field would have to prompt, and stdin holds the master password.
+    let err = env.fails(
+        &["add", "note", "X", "--field", "PIN", "--secret-stdin"],
+        &format!("{PW}\nbody\n"),
+    );
+    assert!(err.contains("NAME=VALUE"), "{err}");
+    assert!(
+        env.fails(
+            &["add", "note", "Y", "--plain-field", "PIN", "--secret-stdin"],
+            &format!("{PW}\nbody\n")
+        )
+        .contains("--plain-field needs NAME=VALUE")
+    );
+
+    env.unlocked(&[
+        "edit",
+        "Google Drive",
+        "--set-plain-field",
+        "client id=456.apps.googleusercontent.com",
+        "--set-field",
+        "Refresh token=rt_1",
+        "--rm-field",
+        "webhook secret",
+    ]);
+    let shown = env.unlocked(&["show", "Google Drive"]);
+    assert!(shown.contains("Client ID  456.apps"), "{shown}");
+    assert!(!shown.contains("Webhook secret"), "{shown}");
+    assert!(shown.contains("Refresh token  ********"), "{shown}");
+    assert!(
+        !shown.contains("previous value"),
+        "custom fields stay out of history"
+    );
+
+    let err = env.fails(
+        &["edit", "Google Drive", "--rm-field", "ghost"],
+        &format!("{PW}\n"),
+    );
+    assert!(err.contains("has no \"ghost\" field"), "{err}");
+}
+
+#[test]
 fn wrong_password_is_rejected() {
     let env = Env::new();
     let err = env.fails(&["list"], "not it\n");

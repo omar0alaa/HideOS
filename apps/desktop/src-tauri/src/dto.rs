@@ -2,7 +2,7 @@
 //! secret values; those only cross over through `reveal_secret`.
 
 use chrono::{DateTime, Utc};
-use hide_core::{Entry, EntryKind, Uuid};
+use hide_core::{CustomField, Entry, EntryKind, Uuid};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -24,6 +24,8 @@ pub struct EntrySummary {
     pub env_var: Option<String>,
     pub provider: Option<String>,
     pub has_totp: bool,
+    /// Names only. A summary never carries a field's value.
+    pub field_names: Vec<String>,
     pub tags: Vec<String>,
     pub favorite: bool,
     pub expires_at: Option<DateTime<Utc>>,
@@ -62,6 +64,7 @@ impl From<&Entry> for EntrySummary {
                 _ => None,
             },
             has_totp: e.totp().is_some(),
+            field_names: e.fields.iter().map(|f| f.name.clone()).collect(),
             tags: e.tags.clone(),
             favorite: e.favorite,
             expires_at: e.expires_at,
@@ -87,6 +90,7 @@ pub struct EntryDetail {
     pub username: Option<String>,
     pub urls: Vec<String>,
     pub has_totp: bool,
+    pub fields: Vec<CustomFieldDto>,
     pub provider: Option<String>,
     pub env_var: Option<String>,
     pub scopes: Vec<String>,
@@ -113,6 +117,7 @@ impl From<&Entry> for EntryDetail {
             username: None,
             urls: Vec::new(),
             has_totp: false,
+            fields: e.fields.iter().map(CustomFieldDto::from).collect(),
             provider: None,
             env_var: None,
             scopes: Vec::new(),
@@ -160,6 +165,34 @@ impl From<&Entry> for EntryDetail {
     }
 }
 
+/// An extra named value. `value` is carried only when it isn't secret.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFieldDto {
+    pub name: String,
+    pub secret: bool,
+    pub value: Option<String>,
+}
+
+impl From<&CustomField> for CustomFieldDto {
+    fn from(f: &CustomField) -> Self {
+        Self {
+            name: f.name.clone(),
+            secret: f.secret,
+            value: (!f.secret).then(|| f.value.expose().to_owned()),
+        }
+    }
+}
+
+/// One submitted field. A `None` value keeps whatever is already stored.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomFieldInput {
+    pub name: String,
+    pub secret: bool,
+    pub value: Option<String>,
+}
+
 /// Add (no `id`) or update an entry. For `secret` and `notes`, `None` keeps
 /// the stored value on update.
 #[derive(Deserialize)]
@@ -187,9 +220,12 @@ pub struct EntryInput {
     /// A login's 2FA secret or otpauth:// URI. `None` keeps it, `""` removes it.
     #[serde(default)]
     pub totp: Option<String>,
+    /// The complete list; anything left out is dropped from the entry.
+    #[serde(default)]
+    pub fields: Vec<CustomFieldInput>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretField {
     Primary,
@@ -200,6 +236,8 @@ pub enum SecretField {
     Totp,
     /// The current 2FA code.
     Code,
+    /// An extra named field, by name.
+    Custom(String),
 }
 
 #[derive(Serialize)]
@@ -223,7 +261,8 @@ impl From<hide_core::Error> for CommandError {
     fn from(e: hide_core::Error) -> Self {
         match e {
             hide_core::Error::WrongPassword => CommandError::WrongPassword,
-            hide_core::Error::Generator(m)
+            hide_core::Error::Field(m)
+            | hide_core::Error::Generator(m)
             | hide_core::Error::Profile(m)
             | hide_core::Error::Project(m)
             | hide_core::Error::Lookup(m) => CommandError::Invalid(m),

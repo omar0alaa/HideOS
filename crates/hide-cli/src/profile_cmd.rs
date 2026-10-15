@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow, bail};
 use hide_core::{Profile, Vault};
 
-use crate::{Ctx, cli::ProfileCommand, input::confirm, print_table, resolve};
+use crate::{Ctx, cli::ProfileCommand, custom_field_list, input::confirm, print_table, resolve};
 
 fn find<'a>(vault: &'a Vault, name: &str) -> Result<&'a Profile> {
     vault
@@ -48,7 +48,11 @@ pub fn run(ctx: &Ctx, cmd: ProfileCommand) -> Result<()> {
                     let target = vault
                         .get(var.entry)
                         .map_or("(deleted entry)".to_owned(), |e| format!("{:?}", e.title));
-                    println!("  {:width$}  ← {target}", var.env_var);
+                    let field = var
+                        .field
+                        .as_deref()
+                        .map_or("main secret".to_owned(), |f| format!("field {f:?}"));
+                    println!("  {:width$}  ← {target} ({field})", var.env_var);
                 }
                 println!("\nUse it with: hide run --profile {} -- <command>", p.name);
             }
@@ -64,17 +68,32 @@ pub fn run(ctx: &Ctx, cmd: ProfileCommand) -> Result<()> {
             profile,
             entry,
             env_var,
+            field,
         } => {
             let id = find(&vault, &profile)?.id;
             let e = resolve(&vault, &entry)?;
             let (entry_id, title) = (e.id, e.title.clone());
+            // Store the field under its own spelling, not the one typed.
+            let field = match &field {
+                None => None,
+                Some(name) => match e.custom(name) {
+                    Some(f) => Some(f.name.clone()),
+                    None => bail!(
+                        "{title:?} has no {name:?} field; it has: {}",
+                        custom_field_list(e)
+                    ),
+                },
+            };
             let name = match env_var.or_else(|| e.env_var().map(str::to_owned)) {
                 Some(n) => n,
                 None => bail!("{title:?} has no env var name; pass --as NAME"),
             };
-            vault.update_profile(id, |p| p.set_var(name.clone(), entry_id))?;
+            vault.update_profile(id, |p| p.set_var(name.clone(), entry_id, field.clone()))?;
             vault.save()?;
-            eprintln!("{profile}: {name} ← {title:?}");
+            match &field {
+                Some(f) => eprintln!("{profile}: {name} ← {title:?} field {f:?}"),
+                None => eprintln!("{profile}: {name} ← {title:?}"),
+            }
         }
         ProfileCommand::RemoveVar { profile, env_var } => {
             let id = find(&vault, &profile)?.id;

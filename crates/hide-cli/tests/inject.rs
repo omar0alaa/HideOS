@@ -188,6 +188,79 @@ fn run_injects_profile_and_with_vars_and_passes_exit_code() {
     );
 }
 
+/// A Google Drive credential: the client secret is the entry's secret, the
+/// client ID a custom field, and one profile injects both.
+#[test]
+fn two_vars_can_point_at_two_fields_of_one_entry() {
+    let env = Env::new();
+    env.ok(
+        &[
+            "add",
+            "api-key",
+            "Google Drive",
+            "-p",
+            "google_oauth",
+            "--plain-field",
+            "Client ID=123.apps.googleusercontent.com",
+            "--secret-stdin",
+        ],
+        "GOCSPX-client-secret\n",
+    );
+    assert_eq!(
+        env.ok(&["get", "Google Drive", "--print"], "").trim(),
+        "GOCSPX-client-secret"
+    );
+    assert_eq!(
+        env.ok(
+            &["get", "Google Drive", "--field", "Client ID", "--print"],
+            ""
+        )
+        .trim(),
+        "123.apps.googleusercontent.com"
+    );
+
+    env.ok(&["profile", "create", "drive"], "");
+    env.ok(&["profile", "add", "drive", "Google Drive"], "");
+    env.ok(
+        &[
+            "profile",
+            "add",
+            "drive",
+            "Google Drive",
+            "--as",
+            "GOOGLE_CLIENT_ID",
+            "--field",
+            "client id",
+        ],
+        "",
+    );
+    let shown = env.ok(&["profile", "show", "drive"], "");
+    assert!(shown.contains("field \"Client ID\""), "{shown}");
+    assert!(shown.contains("GOOGLE_CLIENT_SECRET"), "{shown}");
+
+    let cmd = [
+        "--",
+        "cmd",
+        "/C",
+        "echo",
+        "%GOOGLE_CLIENT_ID% %GOOGLE_CLIENT_SECRET%",
+    ]
+    .map(String::from)
+    .to_vec();
+    let out = env.ok(&args(&["run", "--profile", "drive"], &cmd), "");
+    // cmd keeps the quotes it needed around the argument.
+    assert_eq!(
+        out.trim().trim_matches('"'),
+        "123.apps.googleusercontent.com GOCSPX-client-secret"
+    );
+
+    let err = env.fails_in(
+        None,
+        &["profile", "add", "drive", "Google Drive", "--field", "Nope"],
+    );
+    assert!(err.contains("it has: Client ID"), "{err}");
+}
+
 #[test]
 fn env_formats() {
     let env = Env::new();

@@ -20,13 +20,13 @@ use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use clap::Parser;
 use hide_agent::{Request, Response};
 use hide_core::{
-    Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig, Vault, generator,
-    templates,
+    Entry, EntryKind, Field, FieldRef, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig,
+    Vault, generator, templates,
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    cli::{AddArgs, Cli, Command, EditArgs, Field, GenArgs, Kind, SecretSource},
+    cli::{AddArgs, Cli, Command, EditArgs, GenArgs, Kind, SecretSource},
     input::{Input, confirm},
 };
 
@@ -77,7 +77,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Passwd => passwd(&ctx.path()?, &ctx.input),
         Command::ClearClipboard { after } => clear_clipboard_later(after),
         Command::Agent => agent::status(&ctx),
-        Command::Totp { name, copy } => get(&ctx, &name, Field::Totp, !copy, 30),
+        Command::Totp { name, copy } => get(&ctx, &name, FieldRef::Builtin(Field::Totp), !copy, 30),
         Command::Providers => providers(),
         Command::Check {
             breach,
@@ -123,7 +123,7 @@ fn run(cli: Cli) -> Result<()> {
             field,
             print,
             clear_after,
-        } => get(&ctx, &name, field, print, clear_after),
+        } => get(&ctx, &name, FieldRef::parse(&field), print, clear_after),
         command => {
             let mut vault = ctx.unlock()?;
             match command {
@@ -176,6 +176,12 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
     }
     let secret = obtain_secret(&args.secret, input, secret_label(args.kind))?;
     let secret = secret.as_str();
+    let custom = custom_fields(
+        &args.fields,
+        &args.plain_fields,
+        ("--field", "--plain-field"),
+        input,
+    )?;
 
     // Recognise known key formats to fill in the provider and env var name.
     let (mut provider, mut env) = (args.provider.clone(), args.env.clone());
@@ -193,6 +199,17 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
                 env.as_deref().unwrap_or(""),
                 t.manage_url
             );
+            if custom.is_empty() && !t.extra_fields.is_empty() {
+                eprintln!(
+                    "{} credentials also have: {} (add them with --field/--plain-field)",
+                    t.name,
+                    t.extra_fields
+                        .iter()
+                        .map(|f| f.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
     }
 
@@ -242,6 +259,9 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
     if let Some(expires) = &args.expires {
         entry.expires_at = Some(parse_expiry(expires)?);
     }
+    for (name, value, secret) in &custom {
+        entry.set_custom(name, value.as_str(), *secret)?;
+    }
     vault.add(entry)?;
     vault.save()?;
     eprintln!("Added {:?}.", args.title);
@@ -277,6 +297,21 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
     if (args.totp || args.remove_totp) && !matches!(entry.kind, EntryKind::Password { .. }) {
         bail!("--totp/--remove-totp only apply to password entries");
     }
+    for name in &args.rm_fields {
+        if entry.custom(name).is_none() {
+            bail!(
+                "{:?} has no {name:?} field; it has: {}",
+                entry.title,
+                custom_field_list(entry)
+            );
+        }
+    }
+    let custom = custom_fields(
+        &args.set_fields,
+        &args.set_plain_fields,
+        ("--set-field", "--set-plain-field"),
+        input,
+    )?;
     let wants_secret = args.new_secret || args.secret.generate || args.secret.secret_stdin;
     let new_secret = if wants_secret {
         let label = secret_label_for(&entry.kind);
@@ -302,9 +337,18 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
         None
     };
 
+    let mut rejected = None;
     vault.update(id, |e| {
         if let Some(title) = args.title {
             e.title = title;
+        }
+        for name in &args.rm_fields {
+            e.remove_custom(name);
+        }
+        for (name, value, secret) in &custom {
+            if let Err(e) = e.set_custom(name, value.as_str(), *secret) {
+                rejected.get_or_insert(e);
+            }
         }
         match &mut e.kind {
             EntryKind::Password {
@@ -360,6 +404,9 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
             e.set_primary_secret(secret.as_str());
         }
     })?;
+    if let Some(e) = rejected {
+        return Err(e.into());
+    }
     vault.save()?;
     eprintln!(
         "Updated {:?}.",
@@ -452,7 +499,9 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
             env_var,
             scopes,
         } => {
-            lines.push(("Provider", provider.clone()));
+            if !provider.is_empty() {
+                lines.push(("Provider", provider.clone()));
+            }
             if let Some(t) = templates::for_provider(provider) {
                 lines.push(("Manage at", t.manage_url.to_owned()));
             }
@@ -488,6 +537,14 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
         }
         EntryKind::Note { body } => lines.push(("Note", secret(body))),
     }
+    for field in &e.fields {
+        let value = if field.secret {
+            secret(&field.value)
+        } else {
+            field.value.expose().to_owned()
+        };
+        lines.push((field.name.as_str(), value));
+    }
     if !e.tags.is_empty() {
         lines.push(("Tags", e.tags.join(", ")));
     }
@@ -516,11 +573,10 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
     Ok(())
 }
 
-fn get(ctx: &Ctx, name: &str, field: Field, print: bool, clear_after: u64) -> Result<()> {
-    let field = hide_core::Field::from(field);
+fn get(ctx: &Ctx, name: &str, field: FieldRef, print: bool, clear_after: u64) -> Result<()> {
     let request = Request::Get {
         entry: name.to_owned(),
-        field,
+        field: field.clone(),
         context: hide_agent::Context {
             cwd: std::env::current_dir()
                 .ok()
@@ -538,9 +594,15 @@ fn get(ctx: &Ctx, name: &str, field: Field, print: bool, clear_after: u64) -> Re
             let e = vault.lookup(name)?;
             let (id, title) = (e.id, e.title.clone());
             let value = e
-                .field(field)
+                .field_ref(&field)
                 .map(|v| Zeroizing::new(v.into_owned()))
-                .ok_or_else(|| anyhow!("{title:?} has no {}", field.label()))?;
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{title:?} has no {}; it has: {}",
+                        field.label(),
+                        available_fields(e)
+                    )
+                })?;
             vault.mark_used(id)?;
             if let Err(e) = vault.save() {
                 eprintln!("warning: couldn't record last use: {e}");
@@ -682,6 +744,74 @@ fn obtain_secret(src: &SecretSource, input: &Input, label: &str) -> Result<Zeroi
 
 pub(crate) fn resolve<'a>(vault: &'a Vault, name: &str) -> Result<&'a Entry> {
     Ok(vault.lookup(name)?)
+}
+
+/// Repeated `--field`/`--plain-field` arguments, as (name, value, secret).
+fn custom_fields(
+    secret_args: &[String],
+    plain_args: &[String],
+    flags: (&str, &str),
+    input: &Input,
+) -> Result<Vec<(String, Zeroizing<String>, bool)>> {
+    let mut out = Vec::new();
+    for (args, secret, flag) in [(secret_args, true, flags.0), (plain_args, false, flags.1)] {
+        for arg in args {
+            let (name, value) = parse_field_arg(arg, flag, secret, input)?;
+            out.push((name, value, secret));
+        }
+    }
+    Ok(out)
+}
+
+/// `NAME=VALUE`, or a bare `NAME` to be prompted for a hidden value.
+fn parse_field_arg(
+    arg: &str,
+    flag: &str,
+    secret: bool,
+    input: &Input,
+) -> Result<(String, Zeroizing<String>)> {
+    if let Some((name, value)) = arg.split_once('=') {
+        return Ok((name.trim().to_owned(), Zeroizing::new(value.to_owned())));
+    }
+    let name = arg.trim().to_owned();
+    if !secret {
+        bail!("{flag} needs NAME=VALUE (got {arg:?})");
+    }
+    if input.reads_stdin() {
+        bail!(
+            "{flag} {name:?} has no value and stdin is taken by the master password; use {flag} NAME=VALUE"
+        );
+    }
+    Ok((name.clone(), input.secret(&name, false)?))
+}
+
+/// Field names `hide get` would accept for this entry.
+fn available_fields(e: &Entry) -> String {
+    const BUILTINS: [Field; 6] = [
+        Field::Secret,
+        Field::Username,
+        Field::Notes,
+        Field::Url,
+        Field::Env,
+        Field::Totp,
+    ];
+    let names: Vec<String> = BUILTINS
+        .iter()
+        .filter(|f| e.field(**f).is_some())
+        .map(|f| FieldRef::Builtin(*f).to_string())
+        .chain(e.custom_names().map(str::to_owned))
+        .collect();
+    names.join(", ")
+}
+
+/// This entry's custom field names, or `none`.
+pub(crate) fn custom_field_list(e: &Entry) -> String {
+    let names: Vec<&str> = e.custom_names().collect();
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 fn ensure_fields_apply(kind: &EntryKind, login_fields: bool, key_fields: bool) -> Result<()> {

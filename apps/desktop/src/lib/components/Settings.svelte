@@ -12,6 +12,7 @@
   import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
+  import ThemePicker from "./ThemePicker.svelte";
 
   let {
     status,
@@ -152,6 +153,11 @@
         The CLI uses the same file, so <code>hide list</code> sees everything here. Override it with the
         <code>HIDE_VAULT</code> environment variable.
       </p>
+    </section>
+
+    <section>
+      <h3>Appearance</h3>
+      <ThemePicker />
     </section>
 
     <section>

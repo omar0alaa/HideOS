@@ -25,7 +25,12 @@ pub enum FindingKind {
     /// Shaped like a provider's key; may or may not be one of yours.
     KnownFormat { provider: &'static str },
     /// One of your vault's secrets, verbatim.
-    VaultSecret { entry: String },
+    VaultSecret {
+        entry: String,
+        /// The custom field it came from; absent for the entry's main secret.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -42,7 +47,14 @@ pub struct Finding {
 
 pub struct Scanner {
     pattern: Regex,
-    known: Vec<(Zeroizing<String>, String)>,
+    known: Vec<Known>,
+}
+
+/// One exact value to look for, and where it came from.
+struct Known {
+    value: Zeroizing<String>,
+    entry: String,
+    field: Option<String>,
 }
 
 impl Default for Scanner {
@@ -76,19 +88,31 @@ impl Scanner {
         }
     }
 
-    /// Also look for the vault's own passwords, keys, tokens and 2FA secrets.
+    /// Also look for the vault's own passwords, keys, tokens, 2FA secrets and
+    /// secret custom fields.
     pub fn with_vault_secrets(mut self, vault: &Vault) -> Self {
         for e in vault.entries() {
-            if matches!(e.kind, EntryKind::Note { .. }) {
-                continue;
+            // A note's body is prose, not a value to search for.
+            if !matches!(e.kind, EntryKind::Note { .. }) {
+                self.remember(e.primary_secret().expose(), &e.title, None);
             }
-            let secret = e.primary_secret().expose();
-            if secret.chars().count() >= MIN_KNOWN_SECRET_LEN {
-                self.known
-                    .push((Zeroizing::new(secret.to_owned()), e.title.clone()));
+            // Fields that aren't secret (client IDs, account SIDs) belong in
+            // source code, so matching them would only be noise.
+            for field in e.fields.iter().filter(|f| f.secret) {
+                self.remember(field.value.expose(), &e.title, Some(&field.name));
             }
         }
         self
+    }
+
+    fn remember(&mut self, value: &str, entry: &str, field: Option<&str>) {
+        if value.chars().count() >= MIN_KNOWN_SECRET_LEN {
+            self.known.push(Known {
+                value: Zeroizing::new(value.to_owned()),
+                entry: entry.to_owned(),
+                field: field.map(str::to_owned),
+            });
+        }
     }
 
     pub fn scan(&self, text: &str) -> Vec<Finding> {
@@ -99,16 +123,18 @@ impl Scanner {
             }
             let mut seen: Vec<(usize, usize)> = Vec::new();
             // Exact vault secrets first: they're the most useful to report.
-            for (secret, title) in &self.known {
+            for known in &self.known {
+                let secret = known.value.as_str();
                 let mut from = 0;
-                while let Some(pos) = line[from..].find(secret.as_str()) {
+                while let Some(pos) = line[from..].find(secret) {
                     let start = from + pos;
                     seen.push((start, start + secret.len()));
                     findings.push(Finding {
                         line: index + 1,
                         column: line[..start].chars().count() + 1,
                         kind: FindingKind::VaultSecret {
-                            entry: title.clone(),
+                            entry: known.entry.clone(),
+                            field: known.field.clone(),
                         },
                         preview: mask(secret),
                     });

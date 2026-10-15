@@ -1,5 +1,9 @@
 //! An offline security report: weak, reused and old secrets, and expiry.
 //! Breach and key-validity checks need the network and live in `hide-net`.
+//!
+//! Custom fields are deliberately out of scope: they hold things like client
+//! IDs and webhook secrets rather than passwords, so scoring their strength or
+//! counting them as reuse would be noise.
 
 use std::collections::HashMap;
 

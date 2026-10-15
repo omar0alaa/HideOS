@@ -2,6 +2,7 @@
 // browser (`pnpm dev`). Never bundled into release builds.
 import type {
   ApprovalRequest,
+  CustomFieldInput,
   EntryDetail,
   EntryInput,
   Kind,
@@ -10,9 +11,10 @@ import type {
   ProfileInput,
 } from "./api";
 
-interface MockEntry extends EntryDetail {
+interface MockEntry extends Omit<EntryDetail, "fields"> {
   secret: string;
   notes: string;
+  fields: { name: string; secret: boolean; value: string }[];
 }
 
 const day = 86_400_000;
@@ -47,6 +49,7 @@ function make(partial: Partial<MockEntry> & { title: string; kind: Kind; secret:
     digits: null,
     period: null,
     notes: "",
+    fields: [],
     ...partial,
   };
 }
@@ -59,6 +62,18 @@ const entries: MockEntry[] = [
   make({ title: "Bank", kind: "password", secret: "Xk#9vQ!2mLp@7", username: "omar", urls: ["https://bank.example.com"], tags: ["finance"] }),
   make({ title: "Old staging token", kind: "token", secret: "stg_expired", provider: "vercel", expiresAt: iso(-10) }),
   make({ title: "AWS root 2FA", kind: "totp", secret: "JBSWY3DPEHPK3PXP", issuer: "AWS", account: "root", digits: 6, period: 30 }),
+  make({
+    title: "Google Drive API",
+    kind: "api_key",
+    secret: "GOCSPX-mock-client-secret",
+    provider: "google_oauth",
+    envVar: "GOOGLE_CLIENT_SECRET",
+    tags: ["dev"],
+    fields: [
+      { name: "Client ID", secret: false, value: "4815162342-mock.apps.googleusercontent.com" },
+      { name: "Refresh token", secret: true, value: "1//0g-mock-refresh-token" },
+    ],
+  }),
   make({ title: "Recovery codes", kind: "note", secret: "1111-2222\n3333-4444\n5555-6666" }),
 ];
 
@@ -66,7 +81,7 @@ interface MockProfile {
   id: string;
   name: string;
   description: string;
-  vars: { envVar: string; entryId: string }[];
+  vars: { envVar: string; entryId: string; field: string | null }[];
   updated: string;
 }
 
@@ -77,8 +92,10 @@ const profiles: MockProfile[] = [
     name: "hideos-dev",
     description: "Keys for working on HideOS",
     vars: [
-      { envVar: "ANTHROPIC_API_KEY", entryId: byTitle("Claude API") },
-      { envVar: "GITHUB_TOKEN", entryId: byTitle("GitHub PAT") },
+      { envVar: "ANTHROPIC_API_KEY", entryId: byTitle("Claude API"), field: null },
+      { envVar: "GITHUB_TOKEN", entryId: byTitle("GitHub PAT"), field: null },
+      { envVar: "GOOGLE_CLIENT_ID", entryId: byTitle("Google Drive API"), field: "Client ID" },
+      { envVar: "GOOGLE_CLIENT_SECRET", entryId: byTitle("Google Drive API"), field: null },
     ],
     updated: iso(-2),
   },
@@ -90,7 +107,9 @@ function profileDto(p: MockProfile) {
     ...p,
     vars: p.vars.map((v) => {
       const e = entries.find((x) => x.id === v.entryId);
-      return { ...v, entryTitle: e?.title ?? null, entryKind: e?.kind ?? null };
+      const missingField =
+        !!v.field && !!e && !e.fields.some((f) => f.name.toLowerCase() === v.field!.toLowerCase());
+      return { ...v, entryTitle: e?.title ?? null, entryKind: e?.kind ?? null, missingField };
     }),
   };
 }
@@ -133,15 +152,38 @@ function summary(e: MockEntry) {
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, fieldNames: e.fields.map((f) => f.name), hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
 }
 
 function detail(e: MockEntry): EntryDetail {
   const { secret: _s, notes: _n, ...rest } = e;
-  return { ...rest, hasNotes: e.notes.length > 0 };
+  return {
+    ...rest,
+    hasNotes: e.notes.length > 0,
+    fields: e.fields.map((f) => ({ name: f.name, secret: f.secret, value: f.secret ? null : f.value })),
+  };
 }
 
 const fail = (kind: string, message?: string) => Promise.reject({ kind, message });
+
+/** Mirrors the backend's validation. Returns an error message, or null. */
+function applyFields(e: MockEntry, input: CustomFieldInput[]): string | null {
+  const out: MockEntry["fields"] = [];
+  for (const f of input) {
+    const name = f.name.trim();
+    if (!name) return "Give every field a name.";
+    if (name.length > 64) return `“${name.slice(0, 20)}…” is too long for a field name.`;
+    if (out.some((x) => x.name.toLowerCase() === name.toLowerCase()))
+      return `This entry already has a field called “${name}”.`;
+    const kept = e.fields.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    const value = f.value ?? kept?.value ?? "";
+    if (!value) return `“${name}” has no value.`;
+    out.push({ name, secret: f.secret, value });
+  }
+  if (out.length > 32) return "An entry can hold at most 32 extra fields.";
+  e.fields = out;
+  return null;
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function find(id: unknown) {
@@ -151,7 +193,15 @@ function find(id: unknown) {
 }
 
 function field(e: MockEntry, f: unknown): string {
-  const v = f === "primary" ? e.secret : f === "notes" ? e.notes : f === "username" ? (e.username ?? "") : f === "url" ? (e.urls[0] ?? "") : e.secret;
+  let v: string;
+  if (f && typeof f === "object" && "custom" in f) {
+    const name = String((f as { custom: string }).custom);
+    const found = e.fields.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!found) throw { kind: "invalid", message: `“${name}” isn't a field on this entry.` };
+    v = found.value;
+  } else {
+    v = f === "primary" ? e.secret : f === "notes" ? e.notes : f === "username" ? (e.username ?? "") : f === "url" ? (e.urls[0] ?? "") : e.secret;
+  }
   if (!v) throw { kind: "invalid", message: "Nothing to copy." };
   return v;
 }
@@ -223,10 +273,12 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     }
     case "key_templates":
       return [
-        { id: "anthropic", name: "Anthropic", prefixes: ["sk-ant-"], envVar: "ANTHROPIC_API_KEY", kind: "api_key", manageUrl: "https://console.anthropic.com/settings/keys" },
-        { id: "openai", name: "OpenAI", prefixes: ["sk-proj-", "sk-"], envVar: "OPENAI_API_KEY", kind: "api_key", manageUrl: "https://platform.openai.com/api-keys" },
-        { id: "github", name: "GitHub", prefixes: ["github_pat_", "ghp_"], envVar: "GITHUB_TOKEN", kind: "token", manageUrl: "https://github.com/settings/tokens" },
-        { id: "vercel", name: "Vercel", prefixes: [], envVar: "VERCEL_TOKEN", kind: "token", manageUrl: "https://vercel.com/account/tokens" },
+        { id: "anthropic", name: "Anthropic", prefixes: ["sk-ant-"], envVar: "ANTHROPIC_API_KEY", kind: "api_key", manageUrl: "https://console.anthropic.com/settings/keys", extraFields: [] },
+        { id: "openai", name: "OpenAI", prefixes: ["sk-proj-", "sk-"], envVar: "OPENAI_API_KEY", kind: "api_key", manageUrl: "https://platform.openai.com/api-keys", extraFields: [] },
+        { id: "github", name: "GitHub", prefixes: ["github_pat_", "ghp_"], envVar: "GITHUB_TOKEN", kind: "token", manageUrl: "https://github.com/settings/tokens", extraFields: [] },
+        { id: "google_oauth", name: "Google OAuth (Drive, Gmail…)", prefixes: ["GOCSPX-"], envVar: "GOOGLE_CLIENT_SECRET", kind: "api_key", manageUrl: "https://console.cloud.google.com/apis/credentials", extraFields: [{ name: "Client ID", secret: false }] },
+        { id: "stripe", name: "Stripe", prefixes: ["sk_live_", "sk_test_"], envVar: "STRIPE_SECRET_KEY", kind: "api_key", manageUrl: "https://dashboard.stripe.com/apikeys", extraFields: [{ name: "Publishable key", secret: false }, { name: "Webhook signing secret", secret: true }] },
+        { id: "vercel", name: "Vercel", prefixes: [], envVar: "VERCEL_TOKEN", kind: "token", manageUrl: "https://vercel.com/account/tokens", extraFields: [] },
       ];
     case "open_manage_page":
       return;
@@ -332,10 +384,14 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
         Object.assign(e, fields);
         if (input.secret) { e.secret = input.secret; e.historyCount++; }
         if (input.notes !== null) e.notes = input.notes;
+        const err = applyFields(e, input.fields ?? []);
+        if (err) return fail("invalid", err);
         return e.id;
       }
       if (!input.secret) return fail("invalid", "The secret can't be empty.");
       const e = make({ ...fields, kind: input.kind, secret: input.secret, notes: input.notes ?? "", created: new Date().toISOString() });
+      const err = applyFields(e, input.fields ?? []);
+      if (err) return fail("invalid", err);
       entries.push(e);
       return e.id;
     }

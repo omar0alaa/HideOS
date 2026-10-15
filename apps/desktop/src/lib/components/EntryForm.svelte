@@ -5,7 +5,9 @@
     detectTemplate,
     KINDS,
     kindInfo,
+    MAX_CUSTOM_FIELDS,
     templateFor,
+    type CustomFieldInput,
     type EntryDetail,
     type EntryInput,
     type KeyTemplate,
@@ -62,12 +64,39 @@
   let saving = $state(false);
   let error = $state<string | null>(null);
 
+  /** One extra named value. `existing` rows keep their stored secret if left blank. */
+  interface FieldRow {
+    name: string;
+    secret: boolean;
+    value: string;
+    existing: boolean;
+    show: boolean;
+  }
+  let fields = $state<FieldRow[]>(
+    (init.entry?.fields ?? []).map((f) => ({
+      name: f.name,
+      secret: f.secret,
+      value: f.value ?? "",
+      existing: true,
+      show: false,
+    })),
+  );
+
+  function addField(name = "", secret = true) {
+    if (fields.length >= MAX_CUSTOM_FIELDS) return;
+    fields = [...fields, { name, secret, value: "", existing: false, show: !secret }];
+  }
+
+  const taken = (name: string) => fields.some((f) => f.name.trim().toLowerCase() === name.toLowerCase());
+
   const secretLabel = $derived(
     { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[kind],
   );
   const isKey = $derived(kind === "api_key" || kind === "token");
   const detected = $derived(isKey ? detectTemplate(templates, secret) : null);
   const known = $derived(isKey ? templateFor(templates, provider) : null);
+  /** Companion values this provider issues that aren't on the entry yet. */
+  const suggested = $derived((known ?? detected)?.extraFields.filter((f) => !taken(f.name)) ?? []);
 
   // Recognise known key formats and fill in provider + env var if empty.
   function onSecretInput() {
@@ -168,6 +197,21 @@
       error = `Enter the ${secretLabel.toLowerCase()}.`;
       return;
     }
+    const named = fields.map((f) => f.name.trim());
+    if (named.some((n) => !n)) {
+      error = "Give every extra field a name.";
+      return;
+    }
+    const clash = named.find((n, i) => named.findIndex((m) => m.toLowerCase() === n.toLowerCase()) !== i);
+    if (clash) {
+      error = `There are two fields called \u201c${clash}\u201d.`;
+      return;
+    }
+    const blank = fields.find((f) => !f.existing && !f.value);
+    if (blank) {
+      error = `Enter a value for \u201c${blank.name.trim()}\u201d.`;
+      return;
+    }
     const input: EntryInput = {
       id: init.entry?.id ?? null,
       kind,
@@ -185,6 +229,14 @@
       scopes: isKey ? list(scopes, /,/) : [],
       issuer: kind === "totp" ? issuer : null,
       account: kind === "totp" ? account : null,
+      fields: fields.map(
+        (f): CustomFieldInput => ({
+          name: f.name.trim(),
+          secret: f.secret,
+          // Blank on an existing secret means "keep what's stored".
+          value: f.existing && f.value === "" ? null : f.value,
+        }),
+      ),
       totp:
         kind !== "password" || totpMode === "keep"
           ? null
@@ -382,6 +434,73 @@
       </div>
     {/if}
 
+    <div class="field">
+      <span>Extra fields</span>
+      {#if fields.length}
+        <div class="fields">
+          {#each fields as f, i (i)}
+            <div class="field-row">
+              <input
+                class="input name"
+                bind:value={f.name}
+                placeholder="Client ID"
+                aria-label="Field name"
+                spellcheck="false"
+              />
+              <div class="secret">
+                <input
+                  class="input mono"
+                  type={f.secret && !f.show ? "password" : "text"}
+                  bind:value={f.value}
+                  placeholder={f.existing && f.secret ? "Leave blank to keep" : "Value"}
+                  aria-label="Field value"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                {#if f.secret}
+                  <button type="button" class="icon-btn" onclick={() => (f.show = !f.show)} title={f.show ? "Hide" : "Show"}>
+                    <Icon name={f.show ? "eye-off" : "eye"} />
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="icon-btn"
+                  class:on-accent={f.secret}
+                  onclick={() => (f.secret = !f.secret)}
+                  title={f.secret ? "Hidden: click to show it in the list" : "Shown in plain text: click to hide it"}
+                  aria-pressed={f.secret}
+                >
+                  <Icon name={f.secret ? "lock" : "eye"} />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onclick={() => (fields = fields.filter((_, j) => j !== i))}
+                  title="Remove this field"
+                >
+                  <Icon name="x" />
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <div class="add-field">
+        <button type="button" class="btn small" onclick={() => addField()} disabled={fields.length >= MAX_CUSTOM_FIELDS}>
+          <Icon name="plus" size={13} /> Add field
+        </button>
+        {#each suggested as sf (sf.name)}
+          <button type="button" class="btn small ghost" onclick={() => addField(sf.name, sf.secret)}>
+            <Icon name="plus" size={12} /> {sf.name}
+          </button>
+        {/each}
+      </div>
+      <small>
+        For credentials with more than one value, like an OAuth client ID beside its client secret. The lock
+        decides whether a value is masked in the entry.
+      </small>
+    </div>
+
     <div class="two">
       <label class="field">
         <span>Tags</span>
@@ -482,6 +601,23 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .fields {
+    display: grid;
+    gap: 6px;
+  }
+  .field-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+    gap: 6px;
+  }
+  .field-row .name {
+    font-weight: 550;
+  }
+  .add-field {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .error-text {
     margin: 0;

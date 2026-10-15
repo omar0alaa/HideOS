@@ -2,3 +2,4 @@
 # build time here (static adapter), but there's no reason to keep it.
 overrides:
   cookie: "^0.7.2"
+nodeLinker: hoisted

@@ -1,7 +1,35 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type Kind = "password" | "api_key" | "token" | "totp" | "note";
-export type SecretField = "primary" | "notes" | "username" | "url" | "totp" | "code";
+/** A copyable piece of an entry. `{ custom }` addresses an extra named field. */
+export type SecretField =
+  | "primary"
+  | "notes"
+  | "username"
+  | "url"
+  | "totp"
+  | "code"
+  | { custom: string };
+
+/** An extra named value, e.g. an OAuth client ID beside its client secret. */
+export interface CustomField {
+  name: string;
+  /** Masked until revealed. Client IDs and account SIDs are usually false. */
+  secret: boolean;
+  /** Carried for non-secret fields only; secret ones need `revealSecret`. */
+  value: string | null;
+}
+
+/** One field as submitted by the form. A null `value` keeps what's stored. */
+export interface CustomFieldInput {
+  name: string;
+  secret: boolean;
+  value: string | null;
+}
+
+export const MAX_CUSTOM_FIELDS = 32;
+
+export const fieldKey = (f: SecretField) => (typeof f === "string" ? f : `custom:${f.custom}`);
 
 export interface Status {
   path: string;
@@ -18,6 +46,8 @@ export interface EntrySummary {
   envVar: string | null;
   provider: string | null;
   hasTotp: boolean;
+  /** Names only, for pickers; values never ride along with a summary. */
+  fieldNames: string[];
   tags: string[];
   favorite: boolean;
   expiresAt: string | null;
@@ -39,6 +69,7 @@ export interface EntryDetail {
   username: string | null;
   urls: string[];
   hasTotp: boolean;
+  fields: CustomField[];
   provider: string | null;
   envVar: string | null;
   scopes: string[];
@@ -67,12 +98,19 @@ export interface EntryInput {
   account: string | null;
   /** A login's 2FA secret or otpauth:// URI: null keeps it, "" removes it. */
   totp: string | null;
+  /** The complete list; anything left out is removed from the entry. */
+  fields: CustomFieldInput[];
 }
 
 export interface TotpCode {
   code: string;
   remaining: number;
   period: number;
+}
+
+export interface TemplateField {
+  name: string;
+  secret: boolean;
 }
 
 export interface KeyTemplate {
@@ -82,6 +120,8 @@ export interface KeyTemplate {
   envVar: string;
   kind: "api_key" | "token";
   manageUrl: string;
+  /** Companion values this provider issues, e.g. an OAuth client ID. */
+  extraFields: TemplateField[];
 }
 
 export interface ScannedTotp {
@@ -188,9 +228,13 @@ export interface Generated {
 export interface ProfileVar {
   envVar: string;
   entryId: string;
+  /** Null for the entry's main secret, else the custom field's name. */
+  field: string | null;
   /** Null when the entry was deleted. */
   entryTitle: string | null;
   entryKind: Kind | null;
+  /** True when `field` names a field the entry no longer has. */
+  missingField: boolean;
 }
 
 export interface Profile {
@@ -205,7 +249,7 @@ export interface ProfileInput {
   id: string | null;
   name: string;
   description: string;
-  vars: { envVar: string; entryId: string }[];
+  vars: { envVar: string; entryId: string; field: string | null }[];
 }
 
 export interface TrustedProject {

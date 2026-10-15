@@ -5,6 +5,9 @@
     <link rel="icon" href="%sveltekit.assets%/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>HideOS</title>
+    <!-- Applies the saved theme before first paint. Separate file, not inline:
+         the app's CSP is `script-src 'self'`. -->
+    <script src="%sveltekit.assets%/theme-init.js"></script>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">
