@@ -23,6 +23,7 @@
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import ProfilesPane from "./ProfilesPane.svelte";
+  import SecurityView from "./SecurityView.svelte";
   import Settings from "./Settings.svelte";
 
   let {
@@ -36,7 +37,8 @@
     | { type: "expiring" }
     | { type: "kind"; kind: Kind }
     | { type: "tag"; tag: string }
-    | { type: "profiles" };
+    | { type: "profiles" }
+    | { type: "security" };
 
   let entries = $state<EntrySummary[]>([]);
   let loaded = $state(false);
@@ -101,6 +103,7 @@
       case "tag":
         return e.tags.includes(f.tag);
       case "profiles":
+      case "security":
         return false;
     }
   }
@@ -136,7 +139,9 @@
             ? kindInfo(filter.kind).plural
             : filter.type === "tag"
               ? `#${filter.tag}`
-              : "Profiles",
+              : filter.type === "security"
+                ? "Security"
+                : "Profiles",
   );
 
   async function copy(field: SecretField, label: string) {
@@ -343,6 +348,7 @@
     <nav>
       {@render navItem({ type: "all" }, "layers", "All items")}
       {@render navItem({ type: "favorites" }, "star", "Favorites")}
+      {@render navItem({ type: "security" }, "shield", "Security")}
       {#if count({ type: "expiring" })}
         {@render navItem({ type: "expiring" }, "alert", "Expiring soon")}
       {/if}
@@ -378,6 +384,17 @@
 
   {#if filter.type === "profiles"}
     <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
+  {:else if filter.type === "security"}
+    <SecurityView
+      {entries}
+      onError={handle}
+      onEntriesChanged={load}
+      onOpen={(id) => {
+        filter = { type: "all" };
+        query = "";
+        select(id);
+      }}
+    />
   {:else}
   <section class="list-pane">
     <header class="list-head">
@@ -483,6 +500,7 @@
         onFavorite={toggleFavorite}
         {templates}
         onManage={manage}
+        onChanged={load}
       />
     {:else}
       <div class="placeholder">

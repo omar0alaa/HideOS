@@ -493,3 +493,73 @@ fn open_with_key_round_trips_and_survives_password_change() {
         Err(Error::WrongPassword)
     ));
 }
+
+#[test]
+fn health_report_flags_weak_reused_old_and_expiring() {
+    use chrono::Duration as D;
+    use hide_core::{HistoryItem, SecretString, health};
+
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    let now = Utc::now();
+    vault
+        .add(Entry::password("Forum", "me", "password1"))
+        .unwrap();
+    vault
+        .add(Entry::password("Shop", "me", "password1"))
+        .unwrap();
+    vault
+        .add(Entry::password("Bank", "me", "q8#Lv!2rTz@9mWp$4xYc"))
+        .unwrap();
+    let mut old_key = Entry::api_key("Old key", "openai", "sk-proj-abc", None);
+    old_key.created = now - D::days(200);
+    old_key.history.push(HistoryItem {
+        value: SecretString::new("sk-older"),
+        replaced_at: now - D::days(120),
+    });
+    vault.add(old_key).unwrap();
+    vault
+        .add(Entry::token("Fresh", "github", "ghp_x", None).with_expiry(now + D::days(3)))
+        .unwrap();
+    vault
+        .add(Entry::token("Dead", "github", "ghp_y", None).with_expiry(now - D::days(2)))
+        .unwrap();
+
+    let r = health::report(&vault, now);
+    let titles = |v: &[health::Aged]| v.iter().map(|a| a.entry.title.clone()).collect::<Vec<_>>();
+    assert_eq!(r.weak.len(), 2, "{:?}", r.weak);
+    assert!(r.weak.iter().all(|w| w.entry.title != "Bank"));
+    assert_eq!(r.reused.len(), 1);
+    assert_eq!(r.reused[0].len(), 2);
+    assert_eq!(titles(&r.keys_to_rotate), ["Old key"]);
+    assert_eq!(r.keys_to_rotate[0].age_days, 120);
+    assert_eq!(r.expiring[0].entry.title, "Fresh");
+    assert_eq!(r.expired[0].entry.title, "Dead");
+    assert!(r.score < 60, "score {}", r.score);
+    assert_eq!(r.issue_count(), 2 + 2 + 1 + 1 + 1);
+}
+
+#[test]
+fn scanner_finds_exact_vault_secrets() {
+    use hide_core::scan::{FindingKind, Scanner};
+
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault
+        .add(Entry::password("DB", "admin", "correct-horse-db"))
+        .unwrap();
+    vault.add(Entry::password("Short", "x", "abc")).unwrap();
+    vault
+        .add(Entry::note("Recovery", "correct-horse-db"))
+        .unwrap();
+
+    let text = "DATABASE_URL=postgres://admin:correct-horse-db@localhost/app\npw=abc\n";
+    let findings = Scanner::new().with_vault_secrets(&vault).scan(text);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        findings[0].kind,
+        FindingKind::VaultSecret { entry: "DB".into() }
+    );
+    assert_eq!(findings[0].column, 31);
+    assert!(!findings[0].preview.contains("horse"));
+}

@@ -8,6 +8,7 @@ A local-first encrypted vault for passwords, API keys (Claude, OpenAI, …), tok
 - **Quick search:** press **Ctrl+Shift+Space** anywhere to search and copy without opening the app (configurable)
 - **2FA codes:** stores TOTP secrets and shows live codes; import them by pasting a QR screenshot
 - **Windows Hello:** optionally unlock with PIN, fingerprint or face (master password again every 14 days)
+- **Security checks:** weak, reused and old passwords, keys due for rotation, expiry reminders, breach checks and "does this key still work?"
 
 See [PLAN.md](PLAN.md) for the roadmap.
 
@@ -18,6 +19,7 @@ See [PLAN.md](PLAN.md) for the roadmap.
 | `crates/hide-core` | Vault format, crypto, entries, generator |
 | `crates/hide-clipboard` | Clipboard copy and clear, shared by the CLI and the app |
 | `crates/hide-agent` | Named-pipe protocol between the app and the CLI |
+| `crates/hide-net` | The only networked code: breach lookups and key validation, run on request |
 | `crates/hide-cli` | The `hide` command |
 | `apps/desktop` | Tauri 2 + SvelteKit desktop app |
 
@@ -68,6 +70,20 @@ hide run -- pnpm dev                      # finds .hideos in this folder or a pa
 ```
 
 **With the desktop app unlocked**, `hide get`, `hide run` and `hide env` ask the app instead of prompting for your master password. Each request shows up in the app with the requesting program, the folder, the command and the exact variables, and waits for your approval: Deny, Allow once, or Allow until locked. `hide agent` shows whether the app is reachable, and `--no-agent` (or `HIDE_NO_AGENT=1`) skips it.
+
+### Security checks
+
+```bash
+hide check                   # weak, reused, old and expiring secrets (offline)
+hide check --breach          # + Have I Been Pwned; only 5-character hash prefixes are sent
+hide check --validate        # + ask each key's own provider whether it still works
+hide scan                    # leaked keys in this folder (respects .gitignore, includes .env)
+hide scan --git              # ...in every commit of the repository's history
+hide scan --staged           # ...in staged changes; exits 1 on a hit, so it works as a pre-commit hook
+hide scan --match-vault      # also find your exact vault secrets, not just known key formats
+```
+
+Mark a deliberate fixture with `hide:allow` on the same line to skip it. Key checks with GitHub and GitLab also save the token's real expiry date. The desktop app has the same report under **Security** and sends Windows notifications 14, 7 and 1 days before something expires.
 
 `hide env --profile p` prints variables as dotenv, PowerShell or JSON when a tool can't be wrapped in `hide run`.
 

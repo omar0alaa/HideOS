@@ -13,6 +13,8 @@ dunce = "1.0.5"
 hide-agent = { version = "0.1.0", path = "../hide-agent" }
 hide-clipboard = { version = "0.1.0", path = "../hide-clipboard" }
 hide-core = { version = "0.1.0", path = "../hide-core" }
+hide-net = { version = "0.1.0", path = "../hide-net" }
+ignore = "0.4.33"
 rpassword = "7.5.4"
 serde_json = "1.0.154"
 which = "8.0.6"

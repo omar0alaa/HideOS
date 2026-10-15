@@ -14,6 +14,7 @@ dunce = "1.0.5"
 eff-wordlist = "1.0.3"
 getrandom = "0.4.3"
 hmac = "0.13"
+regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11"
@@ -22,6 +23,7 @@ thiserror = "2.0.21"
 toml = "1.1.8"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 zeroize = { version = "1.9.1", features = ["std"] }
+zxcvbn = { version = "3.1.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

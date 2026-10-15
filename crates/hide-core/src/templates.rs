@@ -247,7 +247,7 @@ mod tests {
             detect("  github_pat_11AB ").unwrap().env_var,
             "GITHUB_TOKEN"
         );
-        assert_eq!(detect("AKIAIOSFODNN7EXAMPLE").unwrap().id, "aws");
+        assert_eq!(detect("AKIAIOSFODNN7EXAMPLE").unwrap().id, "aws"); // hide:allow (AWS's documented example key)
         assert!(detect("sk-").is_none(), "a bare prefix isn't a key");
         assert!(detect("hunter2").is_none());
     }

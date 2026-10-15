@@ -22,6 +22,7 @@ pub struct EntrySummary {
     pub kind: &'static str,
     pub subtitle: String,
     pub env_var: Option<String>,
+    pub provider: Option<String>,
     pub has_totp: bool,
     pub tags: Vec<String>,
     pub favorite: bool,
@@ -52,6 +53,14 @@ impl From<&Entry> for EntrySummary {
             kind: e.kind.type_name(),
             subtitle,
             env_var: e.env_var().map(str::to_owned),
+            provider: match &e.kind {
+                EntryKind::ApiKey { provider, .. } | EntryKind::Token { provider, .. }
+                    if !provider.is_empty() =>
+                {
+                    Some(provider.clone())
+                }
+                _ => None,
+            },
             has_totp: e.totp().is_some(),
             tags: e.tags.clone(),
             favorite: e.favorite,

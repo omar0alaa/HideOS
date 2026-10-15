@@ -16,6 +16,7 @@ export interface EntrySummary {
   kind: Kind;
   subtitle: string;
   envVar: string | null;
+  provider: string | null;
   hasTotp: boolean;
   tags: string[];
   favorite: boolean;
@@ -100,6 +101,35 @@ export interface HelloStatus {
   expiresAt: string | null;
   expired: boolean;
 }
+
+export interface EntryRef {
+  id: string;
+  title: string;
+  kind: Kind;
+}
+
+export interface HealthReport {
+  generated: string;
+  score: number;
+  weak: { entry: EntryRef; score: number; warning: string | null }[];
+  reused: EntryRef[][];
+  oldPasswords: { entry: EntryRef; ageDays: number }[];
+  keysToRotate: { entry: EntryRef; ageDays: number }[];
+  expired: { entry: EntryRef; expiresAt: string; daysLeft: number }[];
+  expiring: { entry: EntryRef; expiresAt: string; daysLeft: number }[];
+}
+
+export interface BreachResult {
+  checked: number;
+  breached: { entryId: string; title: string; count: number }[];
+}
+
+export type KeyStatus =
+  | { status: "valid"; detail: string | null; expiresAt: string | null; scopes: string[] | null }
+  | { status: "invalid"; httpStatus: number }
+  | { status: "unknown"; reason: string };
+
+export type KeyCheck = KeyStatus & { updated: boolean };
 
 // Field names match hide-core's serde structs.
 export interface PasswordOptions {
@@ -252,6 +282,11 @@ export const api = {
   helloEnable: () => call<void>("hello_enable"),
   helloDisable: () => call<void>("hello_disable"),
   helloUnlock: () => call<void>("hello_unlock"),
+
+  healthReport: () => call<HealthReport>("health_report"),
+  breachCheck: () => call<BreachResult>("breach_check"),
+  keyCheckSupported: (provider: string) => call<boolean>("key_check_supported", { provider }),
+  checkKey: (id: string) => call<KeyCheck>("check_key", { id }),
 
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),

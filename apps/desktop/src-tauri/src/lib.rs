@@ -3,6 +3,7 @@ mod dto;
 mod hello;
 mod palette;
 mod profiles;
+mod security;
 mod tools;
 
 use std::{
@@ -33,6 +34,7 @@ pub(crate) struct AppState {
     session: Mutex<Session>,
     pub(crate) agent: agent::AgentState,
     pub(crate) palette: palette::PaletteState,
+    pub(crate) reminders: security::Reminders,
 }
 
 pub(crate) struct Session {
@@ -172,9 +174,12 @@ async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
     blocking(move || {
         let state = app.state::<AppState>();
         let vault = Vault::open(&state.path, &password)?;
-        let mut session = state.session();
-        session.vault = Some(vault);
-        session.last_activity = Instant::now();
+        {
+            let mut session = state.session();
+            session.vault = Some(vault);
+            session.last_activity = Instant::now();
+        }
+        security::remind(&app);
         Ok(())
     })
     .await
@@ -522,7 +527,9 @@ pub fn run() {
             }),
             agent: agent::AgentState::default(),
             palette: palette::PaletteState::default(),
+            reminders: security::Reminders::default(),
         })
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -536,6 +543,7 @@ pub fn run() {
         .setup(|app| {
             spawn_auto_lock(app.handle().clone());
             agent::start(app.handle().clone());
+            security::spawn_reminders(app.handle().clone());
             palette::setup(app.handle())?;
             // The hidden palette window would otherwise keep the app running.
             if let Some(main) = app.get_webview_window("main") {
@@ -584,6 +592,10 @@ pub fn run() {
             hello::hello_enable,
             hello::hello_disable,
             hello::hello_unlock,
+            security::health_report,
+            security::breach_check,
+            security::key_check_supported,
+            security::check_key,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HideOS")

@@ -133,7 +133,7 @@ function summary(e: MockEntry) {
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
 }
 
 function detail(e: MockEntry): EntryDetail {
@@ -233,6 +233,40 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "scan_qr_from_clipboard":
       await sleep(300);
       return { uri: "otpauth://totp/Example:you?secret=JBSWY3DPEHPK3PXP&issuer=Example", issuer: "Example", account: "you" };
+    case "health_report": {
+      needUnlocked();
+      const ref = (t: string) => {
+        const e = entries.find((x) => x.title === t)!;
+        return { id: e.id, title: e.title, kind: e.kind };
+      };
+      return {
+        generated: new Date().toISOString(),
+        score: 64,
+        weak: [{ entry: ref("Bank"), score: 2, warning: "Short keyboard patterns are easy to guess." }],
+        reused: [],
+        oldPasswords: [{ entry: ref("Personal email"), ageDays: 412 }],
+        keysToRotate: [{ entry: ref("OpenAI"), ageDays: 131 }],
+        expired: [{ entry: ref("Old staging token"), expiresAt: iso(-10), daysLeft: -10 }],
+        expiring: [{ entry: ref("GitHub PAT"), expiresAt: iso(6), daysLeft: 6 }],
+      };
+    }
+    case "breach_check": {
+      needUnlocked();
+      await sleep(900);
+      const bank = entries.find((e) => e.title === "Bank")!;
+      return { checked: 2, breached: [{ entryId: bank.id, title: bank.title, count: 1204 }] };
+    }
+    case "key_check_supported":
+      return ["anthropic", "openai", "github"].includes(String(args.provider).toLowerCase());
+    case "check_key": {
+      needUnlocked();
+      await sleep(700);
+      const e = find(args.id);
+      if (e.title === "OpenAI") return { status: "invalid", httpStatus: 401, updated: false };
+      if (e.provider === "github")
+        return { status: "valid", detail: "@omar", expiresAt: iso(6), scopes: ["repo", "workflow"], updated: false };
+      return { status: "valid", detail: null, expiresAt: null, scopes: null, updated: false };
+    }
     case "palette_hide":
     case "show_main":
       return;

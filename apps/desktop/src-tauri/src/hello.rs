@@ -300,9 +300,12 @@ pub async fn hello_unlock(app: AppHandle) -> CmdResult<()> {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut session = state.session();
-        session.vault = Some(vault);
-        session.last_activity = std::time::Instant::now();
+        {
+            let mut session = state.session();
+            session.vault = Some(vault);
+            session.last_activity = std::time::Instant::now();
+        }
+        crate::security::remind(&app);
         Ok(())
     })
     .await

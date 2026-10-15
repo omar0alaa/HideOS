@@ -128,6 +128,40 @@ pub enum Command {
     /// List the API key formats HideOS recognises
     Providers,
 
+    /// Report weak, reused, old and expiring secrets (offline unless asked)
+    Check {
+        /// Check passwords against Have I Been Pwned (only 5-character hash prefixes are sent)
+        #[arg(long)]
+        breach: bool,
+        /// Ask each key's own provider whether it still works
+        #[arg(long)]
+        validate: bool,
+        /// Both online checks
+        #[arg(long)]
+        online: bool,
+    },
+
+    /// Look for leaked secrets in files, git history or staged changes
+    ///
+    /// Exits with status 1 when anything is found, so it works as a pre-commit hook:
+    /// hide scan --staged. Lines containing `hide:allow` are skipped.
+    Scan {
+        /// Folder or file to scan [default: current folder]
+        path: Option<PathBuf>,
+        /// Scan every commit in the repository's history
+        #[arg(long, conflicts_with = "staged")]
+        git: bool,
+        /// Scan only the changes staged for commit
+        #[arg(long)]
+        staged: bool,
+        /// Include files ignored by .gitignore
+        #[arg(long)]
+        all: bool,
+        /// Also find your actual vault secrets (asks for the master password)
+        #[arg(long)]
+        match_vault: bool,
+    },
+
     /// Internal: clears the clipboard after a delay if it still holds the secret on stdin
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard { after: u64 },

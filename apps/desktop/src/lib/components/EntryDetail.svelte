@@ -1,10 +1,13 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
+    api,
     daysUntil,
     EXPIRING_SOON_DAYS,
     kindInfo,
     templateFor,
     type EntryDetail,
+    type KeyCheck,
     type KeyTemplate,
     type SecretField,
   } from "$lib/api";
@@ -21,10 +24,13 @@
     onFavorite,
     templates,
     onManage,
+    onChanged,
   }: {
     detail: EntryDetail;
     templates: KeyTemplate[];
     onManage: (provider: string) => void;
+    /** The entry was updated (e.g. an expiry reported by its provider). */
+    onChanged: () => void;
     onCopy: (field: SecretField, label: string) => void;
     onCopyText: (value: string, label: string) => void;
     onReveal: (field: SecretField) => Promise<string | undefined>;
@@ -64,6 +70,49 @@
   );
   const days = $derived(daysUntil(detail.expiresAt));
   const template = $derived(templateFor(templates, detail.provider));
+
+  // Key validity check, offered for providers HideOS knows how to ask.
+  let keySupported = $state(false);
+  let keyResult = $state<KeyCheck | null>(null);
+  let keyBusy = $state(false);
+  $effect(() => {
+    void id;
+    // Only re-run for a different entry, not when this one reloads after a check.
+    const { kind, provider } = untrack(() => detail);
+    keyResult = null;
+    keySupported = false;
+    if ((kind === "api_key" || kind === "token") && provider) {
+      api.keyCheckSupported(provider).then((ok) => (keySupported = ok)).catch(() => {});
+    }
+  });
+
+  async function checkKey() {
+    keyBusy = true;
+    try {
+      keyResult = await api.checkKey(detail.id);
+      if (keyResult.updated) onChanged();
+    } catch (e) {
+      keyResult = { status: "unknown", reason: (e as Error).message, updated: false };
+    } finally {
+      keyBusy = false;
+    }
+  }
+
+  const keyText = $derived.by(() => {
+    const r = keyResult;
+    if (!r) return null;
+    if (r.status === "valid") {
+      const parts = ["Works"];
+      if (r.detail) parts.push(r.detail);
+      if (r.scopes?.length) parts.push(r.scopes.join(", "));
+      if (r.updated) parts.push("expiry updated");
+      return { text: parts.join(" · "), tone: "ok" };
+    }
+    if (r.status === "invalid") {
+      return { text: `Rejected by the provider (HTTP ${r.httpStatus}). It may be revoked or expired.`, tone: "danger" };
+    }
+    return { text: `Couldn't check: ${r.reason}`, tone: "muted" };
+  });
 
   const fmtDate = (iso: string) =>
     new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
@@ -171,6 +220,11 @@
           <div class="label">Provider</div>
           <div class="value">{template?.name ?? detail.provider}</div>
           <div class="actions">
+            {#if keySupported}
+              <button class="btn small ghost" onclick={checkKey} disabled={keyBusy} title="Ask the provider whether this key still works">
+                {keyBusy ? "Checking…" : "Check key"}
+              </button>
+            {/if}
             {#if template}
               <button class="btn small ghost" onclick={() => onManage(detail.provider!)} title={template.manageUrl}>
                 Manage keys <Icon name="external" size={12} />
@@ -178,6 +232,15 @@
             {/if}
           </div>
         </div>
+        {#if keyText}
+          <div class="row">
+            <div class="label">Status</div>
+            <div class="value wide key-{keyText.tone}">
+              <Icon name={keyText.tone === "ok" ? "check" : "alert"} size={13} />
+              {keyText.text}
+            </div>
+          </div>
+        {/if}
       {/if}
       {#if detail.envVar}
         {@render textRow("Env var", detail.envVar, () => onCopyText(detail.envVar!, "Env var name"), true)}
@@ -287,6 +350,23 @@
   }
   .value.wide {
     grid-column: 2 / 4;
+  }
+  .key-ok,
+  .key-danger,
+  .key-muted {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .key-ok {
+    color: var(--ok);
+  }
+  .key-danger {
+    color: var(--danger);
+  }
+  .key-muted {
+    color: var(--muted);
   }
   .value {
     min-width: 0;

@@ -1,8 +1,10 @@
 mod agent;
+mod check_cmd;
 mod cli;
 mod env_cmd;
 mod input;
 mod profile_cmd;
+mod scan_cmd;
 
 use std::{
     io::{self, Read, Write},
@@ -76,6 +78,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Agent => agent::status(&ctx),
         Command::Totp { name, copy } => get(&ctx, &name, Field::Totp, !copy, 30),
         Command::Providers => providers(),
+        Command::Check {
+            breach,
+            validate,
+            online,
+        } => check_cmd::run(&ctx, breach || online, validate || online),
+        Command::Scan {
+            path,
+            git,
+            staged,
+            all,
+            match_vault,
+        } => scan_cmd::run(&ctx, path, git, staged, all, match_vault),
         Command::Run { source, command } => env_cmd::run(&ctx, &source, &command),
         Command::Env { source, format } => env_cmd::print_env(&ctx, &source, format),
         Command::Profile(cmd) => profile_cmd::run(&ctx, cmd),
