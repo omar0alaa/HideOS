@@ -12,6 +12,7 @@ pub struct Status {
     pub exists: bool,
     pub unlocked: bool,
     pub auto_lock_secs: u64,
+    pub clipboard_clear_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -24,6 +25,8 @@ pub struct EntrySummary {
     pub env_var: Option<String>,
     pub provider: Option<String>,
     pub has_totp: bool,
+    /// A login's website host, e.g. `github.com`, for grouping by site.
+    pub site: Option<String>,
     /// Names only. A summary never carries a field's value.
     pub field_names: Vec<String>,
     pub tags: Vec<String>,
@@ -64,6 +67,10 @@ impl From<&Entry> for EntrySummary {
                 _ => None,
             },
             has_totp: e.totp().is_some(),
+            site: match &e.kind {
+                EntryKind::Password { urls, .. } => urls.iter().find_map(|u| site_of(u)),
+                _ => None,
+            },
             field_names: e.fields.iter().map(|f| f.name.clone()).collect(),
             tags: e.tags.clone(),
             favorite: e.favorite,
@@ -71,6 +78,23 @@ impl From<&Entry> for EntrySummary {
             updated: e.updated,
         }
     }
+}
+
+/// The host part of a URL, lower-cased and without a leading `www.`:
+/// `https://www.GitHub.com:443/login` -> `github.com`. Tolerates a missing scheme.
+fn site_of(url: &str) -> Option<String> {
+    let rest = url.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        // IPv6 literal: keep the brackets' contents whole.
+        Some(v6) => v6.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 #[derive(Serialize)]
@@ -275,3 +299,27 @@ impl From<hide_core::Error> for CommandError {
 }
 
 pub type CmdResult<T> = Result<T, CommandError>;
+
+#[cfg(test)]
+mod site_tests {
+    use super::site_of;
+
+    #[test]
+    fn hosts_from_urls() {
+        assert_eq!(
+            site_of("https://www.GitHub.com:443/login").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            site_of("mail.example.com/inbox").as_deref(),
+            Some("mail.example.com")
+        );
+        assert_eq!(
+            site_of("https://user:pw@bank.example.com?x=1").as_deref(),
+            Some("bank.example.com")
+        );
+        assert_eq!(site_of("http://[::1]:8080/").as_deref(), Some("::1"));
+        assert_eq!(site_of("   ").as_deref(), None);
+        assert_eq!(site_of("https://").as_deref(), None);
+    }
+}

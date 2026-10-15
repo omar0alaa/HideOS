@@ -3,7 +3,7 @@
 use anyhow::Result;
 use chrono::{Local, Utc};
 use hide_core::{EntryKind, Uuid, Vault, health};
-use hide_net::validate::{self, KeyStatus};
+use hide_net::validate::{self, Credential, KeyStatus};
 
 use crate::Ctx;
 
@@ -135,36 +135,30 @@ fn check_breaches(vault: &Vault) -> Result<()> {
 }
 
 fn check_keys(vault: &mut Vault) -> Result<()> {
-    let keys: Vec<(Uuid, String, String, String)> = vault
+    // Each credential carries the entry's custom fields too, for providers
+    // that need a companion value (Client ID, Account SID, AWS secret key).
+    let keys: Vec<(Uuid, String, String, Credential)> = vault
         .entries()
         .iter()
         .filter_map(|e| match &e.kind {
-            EntryKind::ApiKey {
-                provider,
-                key: secret,
-                ..
-            }
-            | EntryKind::Token {
-                provider,
-                token: secret,
-                ..
-            } => validate::supported(provider).map(|p| {
-                (
+            EntryKind::ApiKey { provider, .. } | EntryKind::Token { provider, .. } => {
+                let provider = validate::supported(provider)?;
+                Some((
                     e.id,
                     e.title.clone(),
-                    p.to_owned(),
-                    secret.expose().to_owned(),
-                )
-            }),
+                    provider.to_owned(),
+                    Credential::from_entry(e)?,
+                ))
+            }
             _ => None,
         })
         .collect();
     println!("\nKey checks ({} with a supported provider)", keys.len());
     let w = width(keys.iter().map(|k| k.1.as_str()));
     let mut changed = false;
-    for (id, title, provider, secret) in keys {
-        let status = validate::check(&provider, &secret);
-        drop(zeroize::Zeroizing::new(secret));
+    for (id, title, provider, credential) in keys {
+        let status = validate::check(&provider, &credential);
+        drop(credential);
         match status {
             KeyStatus::Valid {
                 detail,

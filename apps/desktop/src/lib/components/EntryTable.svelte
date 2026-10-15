@@ -65,6 +65,39 @@
   const rows = $derived(kind === "all" ? tagged : tagged.filter((e) => e.kind === kind));
   const shown = $derived(limit ? rows.slice(0, limit) : rows);
 
+  // Logins can be listed flat or grouped by website; remembered per device.
+  const GROUP_KEY = "hideos.logins.bySite";
+  let bySite = $state(readGroup());
+  function readGroup() {
+    try {
+      return localStorage.getItem(GROUP_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+  function setBySite(on: boolean) {
+    bySite = on;
+    try {
+      localStorage.setItem(GROUP_KEY, on ? "1" : "0");
+    } catch {
+      /* not remembered, still works */
+    }
+  }
+  const grouped = $derived(kind === "password" && bySite);
+  const NO_SITE = "No website";
+  const groups = $derived.by(() => {
+    const map = new Map<string, EntrySummary[]>();
+    for (const e of shown) {
+      const key = e.site ?? NO_SITE;
+      map.set(key, [...(map.get(key) ?? []), e]);
+    }
+    return [...map.entries()]
+      .map(([site, items]) => ({ site, items }))
+      .sort((a, b) =>
+        a.site === NO_SITE ? 1 : b.site === NO_SITE ? -1 : a.site.localeCompare(b.site, undefined, { sensitivity: "base" }),
+      );
+  });
+
   // A tag that vanished (last entry with it deleted) shouldn't leave the table empty.
   $effect(() => {
     if (tag && !tags.includes(tag)) tag = "";
@@ -98,54 +131,7 @@
 
 <svelte:window onclick={() => (menuFor = null)} onkeydown={(e) => e.key === "Escape" && (menuFor = null)} />
 
-<section class="glass table-card">
-  <header>
-    <div>
-      <h2 class="card-title">{title}</h2>
-      <p class="card-hint">{hint}</p>
-    </div>
-    {#if tags.length}
-      <label class="tag-select">
-        <Icon name="tag" size={13} />
-        <select bind:value={tag} aria-label="Filter by tag">
-          <option value="">All tags</option>
-          {#each tags as t (t)}<option value={t}>#{t}</option>{/each}
-        </select>
-        <Icon name="chevron-down" size={13} />
-      </label>
-    {/if}
-  </header>
-
-  <div class="pill-tabs" role="tablist" aria-label="Type">
-    <button class="pill-tab" class:active={kind === "all"} role="tab" aria-selected={kind === "all"} onclick={() => (kind = "all")}>
-      All <span class="n">({tagged.length})</span>
-    </button>
-    {#each KINDS as k (k.kind)}
-      {#if counts[k.kind] || kind === k.kind}
-        <button
-          class="pill-tab"
-          class:active={kind === k.kind}
-          role="tab"
-          aria-selected={kind === k.kind}
-          onclick={() => (kind = k.kind)}
-        >
-          {k.plural} <span class="n">({counts[k.kind]})</span>
-        </button>
-      {/if}
-    {/each}
-  </div>
-
-  <div class="table" role="table" aria-label={title}>
-    <div class="tr head" role="row">
-      <span role="columnheader">Item</span>
-      <span class="c-type" role="columnheader">Type</span>
-      <span class="c-tags" role="columnheader">Tags</span>
-      <span class="c-upd" role="columnheader">Modified</span>
-      <span role="columnheader">Status</span>
-      <span class="c-act" role="columnheader">Actions</span>
-    </div>
-
-    {#each shown as e (e.id)}
+{#snippet row(e: EntrySummary)}
       {@const st = expiryStatus(e.expiresAt)}
       {@const info = kindInfo(e.kind)}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -208,7 +194,68 @@
           {/if}
         </span>
       </div>
-    {:else}
+{/snippet}
+
+<section class="glass table-card">
+  <header>
+    <div>
+      <h2 class="card-title">{title}</h2>
+      <p class="card-hint">{hint}</p>
+    </div>
+    <div class="tools">
+    {#if kind === "password"}
+      <div class="seg" role="group" aria-label="Show logins">
+        <button class:on={!bySite} aria-pressed={!bySite} onclick={() => setBySite(false)}>
+          <Icon name="layers" size={13} /> List
+        </button>
+        <button class:on={bySite} aria-pressed={bySite} onclick={() => setBySite(true)}>
+          <Icon name="globe" size={13} /> By website
+        </button>
+      </div>
+    {/if}
+    {#if tags.length}
+      <label class="tag-select">
+        <Icon name="tag" size={13} />
+        <select bind:value={tag} aria-label="Filter by tag">
+          <option value="">All tags</option>
+          {#each tags as t (t)}<option value={t}>#{t}</option>{/each}
+        </select>
+        <Icon name="chevron-down" size={13} />
+      </label>
+    {/if}
+    </div>
+  </header>
+
+  <div class="pill-tabs" role="tablist" aria-label="Type">
+    <button class="pill-tab" class:active={kind === "all"} role="tab" aria-selected={kind === "all"} onclick={() => (kind = "all")}>
+      All <span class="n">({tagged.length})</span>
+    </button>
+    {#each KINDS as k (k.kind)}
+      {#if counts[k.kind] || kind === k.kind}
+        <button
+          class="pill-tab"
+          class:active={kind === k.kind}
+          role="tab"
+          aria-selected={kind === k.kind}
+          onclick={() => (kind = k.kind)}
+        >
+          {k.plural} <span class="n">({counts[k.kind]})</span>
+        </button>
+      {/if}
+    {/each}
+  </div>
+
+  <div class="table" role="table" aria-label={title}>
+    <div class="tr head" role="row">
+      <span role="columnheader">Item</span>
+      <span class="c-type" role="columnheader">Type</span>
+      <span class="c-tags" role="columnheader">Tags</span>
+      <span class="c-upd" role="columnheader">Modified</span>
+      <span role="columnheader">Status</span>
+      <span class="c-act" role="columnheader">Actions</span>
+    </div>
+
+    {#if !shown.length}
       {#if loaded && emptyVault}
         <div class="empty">
           <span class="tile raised round xl"><Icon name="shield" size={20} /></span>
@@ -225,7 +272,22 @@
       {:else if loaded}
         <div class="empty"><p>Nothing here{query ? ` matches “${query}”` : ""}.</p></div>
       {/if}
-    {/each}
+    {:else if grouped}
+      {#each groups as g (g.site)}
+        <div class="group-head" role="row">
+          <span class="site-badge" aria-hidden="true">{g.site === NO_SITE ? "?" : g.site[0].toUpperCase()}</span>
+          <span class="site-name" role="cell">{g.site}</span>
+          <span class="site-count">{g.items.length} login{g.items.length === 1 ? "" : "s"}</span>
+        </div>
+        {#each g.items as e (e.id)}
+          {@render row(e)}
+        {/each}
+      {/each}
+    {:else}
+      {#each shown as e (e.id)}
+        {@render row(e)}
+      {/each}
+    {/if}
   </div>
 
   {#if limit && onViewAll && rows.length > limit}
@@ -248,6 +310,68 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .seg {
+    display: inline-flex;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+  }
+  .seg button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .seg button.on {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: var(--shadow-sm);
+  }
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 10px 6px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  }
+  .site-badge {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 750;
+  }
+  .site-name {
+    font-weight: 650;
+    font-size: 13px;
+  }
+  .site-count {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .group-head + .tr {
+    border-top-color: transparent;
   }
   .tag-select {
     position: relative;

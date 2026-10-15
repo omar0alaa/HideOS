@@ -55,7 +55,8 @@
     // Pick up anything that arrived before this page loaded.
     api.agentRequests().then((pending) => (requests = pending)).catch(() => {});
     return [
-      api.onLocked(() => locked("idle")),
+      // The tray's Lock sends "manual"; auto-lock sends anything else.
+      api.onLocked((reason) => locked(reason === "manual" ? "manual" : "idle")),
       api.onAgentRequest((r) => {
         if (!requests.some((x) => x.id === r.id)) requests = [...requests, r];
       }),
@@ -77,7 +78,7 @@
     }}
   />
 {:else if status}
-  <VaultView {status} onLocked={locked} />
+  <VaultView {status} onLocked={locked} onStatusChanged={refreshStatus} />
 {/if}
 
 {#if status?.unlocked && requests.length}

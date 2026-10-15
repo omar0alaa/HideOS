@@ -36,6 +36,8 @@ export interface Status {
   exists: boolean;
   unlocked: boolean;
   autoLockSecs: number;
+  /** How long a copied secret stays on the clipboard. */
+  clipboardClearSecs: number;
 }
 
 export interface EntrySummary {
@@ -46,6 +48,8 @@ export interface EntrySummary {
   envVar: string | null;
   provider: string | null;
   hasTotp: boolean;
+  /** A login's website host (e.g. "github.com"), for grouping by site. */
+  site: string | null;
   /** Names only, for pickers; values never ride along with a summary. */
   fieldNames: string[];
   tags: string[];
@@ -322,6 +326,8 @@ export const api = {
   unlock: (password: string) => call<void>("unlock", { password }),
   lock: () => call<void>("lock"),
   touch: () => call<boolean>("touch"),
+  setTiming: (autoLockSecs: number, clipboardClearSecs: number) =>
+    call<void>("set_timing", { autoLockSecs, clipboardClearSecs }),
   changeMasterPassword: (current: string, next: string) =>
     call<void>("change_master_password", { current, new: next }),
   listEntries: () => call<EntrySummary[]>("list_entries"),
@@ -359,6 +365,16 @@ export const api = {
   helloDisable: () => call<void>("hello_disable"),
   helloUnlock: () => call<void>("hello_unlock"),
 
+  // --- PIN unlock and close-to-tray (types: PinStatus below) ---
+  pinStatus: () => call<PinStatus>("pin_status"),
+  /** Sets or replaces the PIN. Needs an unlocked vault; turns Windows Hello off. */
+  pinEnable: (pin: string) => call<void>("pin_enable", { pin }),
+  pinDisable: () => call<void>("pin_disable"),
+  pinUnlock: (pin: string) => call<void>("pin_unlock", { pin }),
+  getCloseToTray: () => call<boolean>("get_close_to_tray"),
+  setCloseToTray: (enabled: boolean) => call<boolean>("set_close_to_tray", { enabled }),
+  // --- end PIN unlock and close-to-tray ---
+
   healthReport: () => call<HealthReport>("health_report"),
   breachCheck: () => call<BreachResult>("breach_check"),
   keyCheckSupported: (provider: string) => call<boolean>("key_check_supported", { provider }),
@@ -380,6 +396,20 @@ export const api = {
     subscribe<number>("agent-request-done", handler),
   onPaletteShown: (handler: () => void) => subscribe<null>("palette-shown", handler),
 };
+
+// --- PIN unlock ---
+/** A 6-digit PIN unlock. The master password is needed every 3 days; 5 wrong PINs remove it. */
+export interface PinStatus {
+  enrolled: boolean;
+  /** When the PIN stops working until the master password is entered again. */
+  passwordDueAt: string | null;
+  passwordDue: boolean;
+  attemptsLeft: number;
+}
+
+/** Remembers that the "unlock faster with a PIN" offer was dismissed. */
+export const PIN_OFFER_DISMISSED_KEY = "hideos.pinOfferDismissed";
+// --- end PIN unlock ---
 
 /** Which window this page is running in. In a plain browser, `?palette` previews the palette. */
 export async function windowLabel(): Promise<string> {

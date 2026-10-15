@@ -236,7 +236,7 @@ pub const TEMPLATES: &[KeyTemplate] = &[
         &["lin_api_"],
         "LINEAR_API_KEY",
         ApiKey,
-        "https://linear.app/settings/api",
+        "https://linear.app/settings/account/security",
     ),
     t(
         "notion",
@@ -269,6 +269,151 @@ pub const TEMPLATES: &[KeyTemplate] = &[
         "CLOUDFLARE_API_TOKEN",
         Token,
         "https://dash.cloudflare.com/profile/api-tokens",
+    ),
+    // DeepSeek keys start with a bare `sk-`, which OpenAI already claims.
+    t(
+        "deepseek",
+        "DeepSeek",
+        &[],
+        "DEEPSEEK_API_KEY",
+        ApiKey,
+        "https://platform.deepseek.com/api_keys",
+    ),
+    t(
+        "together",
+        "Together AI",
+        &[],
+        "TOGETHER_API_KEY",
+        ApiKey,
+        "https://api.together.ai/settings/projects/~current/api-keys",
+    ),
+    t(
+        "fireworks",
+        "Fireworks AI",
+        &[],
+        "FIREWORKS_API_KEY",
+        ApiKey,
+        "https://app.fireworks.ai/settings/users/api-keys",
+    ),
+    t(
+        "replicate",
+        "Replicate",
+        &["r8_"],
+        "REPLICATE_API_TOKEN",
+        Token,
+        "https://replicate.com/account/api-tokens",
+    ),
+    t(
+        "elevenlabs",
+        "ElevenLabs",
+        &[],
+        "ELEVENLABS_API_KEY",
+        ApiKey,
+        "https://elevenlabs.io/app/settings/api-keys",
+    ),
+    t(
+        "cohere",
+        "Cohere",
+        &[],
+        "CO_API_KEY",
+        ApiKey,
+        "https://dashboard.cohere.com/api-keys",
+    ),
+    t(
+        "netlify",
+        "Netlify",
+        &["nfp_"],
+        "NETLIFY_AUTH_TOKEN",
+        Token,
+        "https://app.netlify.com/user/applications#personal-access-tokens",
+    ),
+    t(
+        "render",
+        "Render",
+        &["rnd_"],
+        "RENDER_API_KEY",
+        ApiKey,
+        "https://dashboard.render.com/u/settings",
+    ),
+    t(
+        "heroku",
+        "Heroku",
+        &["HRKU-"],
+        "HEROKU_API_KEY",
+        Token,
+        "https://dashboard.heroku.com/account/applications",
+    ),
+    t(
+        "sentry",
+        "Sentry",
+        &["sntryu_", "sntrys_"],
+        "SENTRY_AUTH_TOKEN",
+        Token,
+        "https://sentry.io/settings/account/api/auth-tokens/",
+    ),
+    t(
+        "circleci",
+        "CircleCI",
+        &["CCIPAT_"],
+        "CIRCLE_TOKEN",
+        Token,
+        "https://app.circleci.com/settings/user/tokens",
+    ),
+    t(
+        "supabase",
+        "Supabase",
+        &["sbp_"],
+        "SUPABASE_ACCESS_TOKEN",
+        Token,
+        "https://supabase.com/dashboard/account/tokens",
+    ),
+    t(
+        "discord",
+        "Discord bot",
+        &[],
+        "DISCORD_BOT_TOKEN",
+        Token,
+        "https://discord.com/developers/applications",
+    ),
+    t(
+        "telegram",
+        "Telegram bot",
+        &[],
+        "TELEGRAM_BOT_TOKEN",
+        Token,
+        "https://t.me/BotFather",
+    ),
+    t(
+        "dropbox",
+        "Dropbox",
+        &[],
+        "DROPBOX_ACCESS_TOKEN",
+        Token,
+        "https://www.dropbox.com/developers/apps",
+    ),
+    t(
+        "mailgun",
+        "Mailgun",
+        &[],
+        "MAILGUN_API_KEY",
+        ApiKey,
+        "https://app.mailgun.com/",
+    ),
+    t(
+        "resend",
+        "Resend",
+        &["re_"],
+        "RESEND_API_KEY",
+        ApiKey,
+        "https://resend.com/api-keys",
+    ),
+    t(
+        "postmark",
+        "Postmark",
+        &[],
+        "POSTMARK_SERVER_TOKEN",
+        Token,
+        "https://account.postmarkapp.com/servers",
     ),
 ];
 
@@ -311,11 +456,47 @@ mod tests {
     }
 
     #[test]
+    fn newer_prefixes_dont_steal_existing_keys() {
+        for (key, id) in [
+            ("r8_abc", "replicate"),
+            ("nfp_abc", "netlify"),
+            ("rnd_abc", "render"),
+            ("HRKU-abc", "heroku"),
+            ("sntryu_abc", "sentry"),
+            ("sntrys_abc", "sentry"),
+            ("CCIPAT_abc", "circleci"),
+            ("sbp_abc", "supabase"),
+            ("re_abc", "resend"),
+            // Older formats keep their owners.
+            ("sk-ant-api03-x", "anthropic"),
+            ("sk-abc", "openai"),
+            ("sk_live_abc", "stripe"),
+            ("rk_test_abc", "stripe"),
+            ("lin_api_abc", "linear"),
+            ("xoxb-1", "slack"),
+        ] {
+            assert_eq!(detect(key).map(|t| t.id), Some(id), "{key}");
+        }
+        let prefixes: Vec<&str> = TEMPLATES
+            .iter()
+            .flat_map(|t| t.prefixes.iter().copied())
+            .collect();
+        for (i, p) in prefixes.iter().enumerate() {
+            assert!(!prefixes[..i].contains(p), "{p} is claimed twice");
+        }
+    }
+
+    #[test]
     fn provider_lookup_and_catalog_sanity() {
         assert_eq!(for_provider("GitHub").unwrap().id, "github");
         assert_eq!(for_provider("hugging face").unwrap().id, "huggingface");
         assert_eq!(for_provider("google_oauth").unwrap().extra_fields.len(), 1);
-        for t in TEMPLATES {
+        for (i, t) in TEMPLATES.iter().enumerate() {
+            assert!(
+                !TEMPLATES[..i].iter().any(|o| o.id == t.id),
+                "{} is listed twice",
+                t.id
+            );
             assert!(crate::profile::is_valid_env_var(t.env_var), "{}", t.id);
             assert!(t.manage_url.starts_with("https://"), "{}", t.id);
             for (i, field) in t.extra_fields.iter().enumerate() {

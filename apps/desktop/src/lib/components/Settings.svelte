@@ -1,49 +1,133 @@
+<script lang="ts" module>
+  export type SettingsTab = "general" | "appearance" | "security" | "backup" | "developer" | "about";
+</script>
+
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, type Snippet } from "svelte";
   import {
     api,
     ApiError,
+    KINDS,
     type AgentStatus,
-    type HelloStatus,
+    type EntrySummary,
     type HotkeyStatus,
+    type IconName,
     type Status,
     type TrustedProject,
   } from "$lib/api";
+  import { prefs } from "$lib/prefs.svelte";
   import { toast } from "$lib/toast.svelte";
+  import pkg from "../../../package.json";
   import Icon from "./Icon.svelte";
-  import Modal from "./Modal.svelte";
   import ThemePicker from "./ThemePicker.svelte";
+  import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
+  import WindowSettings from "./settings/WindowSettings.svelte";
 
   let {
     status,
-    onClose,
+    entries,
+    tab = $bindable("general"),
     onCopyText,
     onError,
     onImport,
-    startBackup = false,
+    onStatusChanged,
   }: {
     status: Status;
-    onClose: () => void;
+    entries: EntrySummary[];
+    tab?: SettingsTab;
     onCopyText: (value: string, label: string) => void;
     onError: (e: unknown) => void;
     onImport: () => void;
-    /** Open with the backup form already showing. */
-    startBackup?: boolean;
+    /** Timeouts changed; the caller re-reads `status`. */
+    onStatusChanged: () => void;
   } = $props();
 
+  const TABS: { id: SettingsTab; label: string; icon: IconName; hint: string }[] = [
+    { id: "general", label: "General", icon: "settings", hint: "Window, quick search and your vault file." },
+    { id: "appearance", label: "Appearance", icon: "sparkles", hint: "Light or dark, and a colour preset for each." },
+    { id: "security", label: "Security", icon: "shield", hint: "How you unlock, when it locks, and your master password." },
+    { id: "backup", label: "Backup & import", icon: "archive", hint: "Encrypted backups and moving in from other apps." },
+    { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI and trusted project files." },
+    { id: "about", label: "About", icon: "help", hint: "Version, what's in your vault and how it's protected." },
+  ];
+  const active = $derived(TABS.find((t) => t.id === tab) ?? TABS[0]);
+
+  // ------------------------------------------------------------- data
+  let agent = $state<AgentStatus | null>(null);
+  let trusted = $state<TrustedProject[]>([]);
+  let hotkey = $state<HotkeyStatus | null>(null);
+
+  onMount(async () => {
+    try {
+      [agent, trusted, hotkey] = await Promise.all([api.agentStatus(), api.listTrustedProjects(), api.getHotkey()]);
+    } catch (e) {
+      onError(e);
+    }
+  });
+
+  // ------------------------------------------------------------- quick search
+  const HOTKEYS = ["ctrl+shift+space", "ctrl+alt+space", "ctrl+shift+k", "ctrl+alt+h", "alt+shift+space"];
+  const pretty = (h: string) =>
+    h
+      .split("+")
+      .map((k) => k[0].toUpperCase() + k.slice(1))
+      .join(" + ");
+
+  async function changeHotkey(e: Event) {
+    const value = (e.currentTarget as HTMLSelectElement).value;
+    try {
+      hotkey = await api.setHotkey(value);
+      toast(`Quick search: ${pretty(value)}`);
+    } catch (err) {
+      toast((err as Error).message, "error");
+      hotkey = await api.getHotkey();
+    }
+  }
+
+  // ------------------------------------------------------------- timeouts
+  const LOCK_CHOICES = [1, 2, 5, 10, 15, 30, 60].map((m) => ({ secs: m * 60, label: m === 60 ? "1 hour" : `${m} minute${m === 1 ? "" : "s"}` }));
+  const CLIP_CHOICES = [10, 20, 30, 45, 60, 90, 120].map((s) => ({ secs: s, label: s >= 60 && s % 60 === 0 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s} seconds` }));
+  const withCurrent = (list: { secs: number; label: string }[], secs: number, unit: (s: number) => string) =>
+    list.some((c) => c.secs === secs) ? list : [...list, { secs, label: unit(secs) }].sort((a, b) => a.secs - b.secs);
+
+  async function setTiming(autoLock: number, clipboard: number) {
+    try {
+      await api.setTiming(autoLock, clipboard);
+      onStatusChanged();
+      toast("Saved");
+    } catch (e) {
+      onError(e);
+    }
+  }
+
+  // ------------------------------------------------------------- master password
   let current = $state("");
   let next = $state("");
   let confirm = $state("");
   let busy = $state(false);
-  let error = $state<string | null>(null);
+  let pwError = $state<string | null>(null);
+  const canChange = $derived(!busy && current.length > 0 && next.length >= 8 && next === confirm);
 
-  let agent = $state<AgentStatus | null>(null);
-  let trusted = $state<TrustedProject[]>([]);
-  let hotkey = $state<HotkeyStatus | null>(null);
-  let hello = $state<HelloStatus | null>(null);
-  let helloBusy = $state(false);
-  // svelte-ignore state_referenced_locally
-  let backupOpen = $state(startBackup);
+  async function changePassword(e: SubmitEvent) {
+    e.preventDefault();
+    if (!canChange) return;
+    busy = true;
+    pwError = null;
+    try {
+      await api.changeMasterPassword(current, next);
+      current = next = confirm = "";
+      toast("Master password changed");
+    } catch (err) {
+      if (err instanceof ApiError && err.kind === "wrongPassword") pwError = "The current password is wrong.";
+      else if (err instanceof ApiError && err.kind !== "locked") pwError = err.message;
+      else onError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // ------------------------------------------------------------- backup
+  let backupOpen = $state(false);
   let backupPw = $state("");
   let backupPw2 = $state("");
   let backupBusy = $state(false);
@@ -66,52 +150,7 @@
     }
   }
 
-  const HOTKEYS = ["ctrl+shift+space", "ctrl+alt+space", "ctrl+shift+k", "ctrl+alt+h", "alt+shift+space"];
-  const pretty = (h: string) =>
-    h
-      .split("+")
-      .map((k) => k[0].toUpperCase() + k.slice(1))
-      .join(" + ");
-
-  onMount(async () => {
-    try {
-      [agent, trusted, hotkey] = await Promise.all([
-        api.agentStatus(),
-        api.listTrustedProjects(),
-        api.getHotkey(),
-      ]);
-      hello = await api.helloStatus();
-    } catch (e) {
-      onError(e);
-    }
-  });
-
-  async function changeHotkey(e: Event) {
-    const value = (e.currentTarget as HTMLSelectElement).value;
-    try {
-      hotkey = await api.setHotkey(value);
-      toast(`Quick search: ${pretty(value)}`);
-    } catch (err) {
-      toast((err as Error).message, "error");
-      hotkey = await api.getHotkey();
-    }
-  }
-
-  async function toggleHello(on: boolean) {
-    helloBusy = true;
-    try {
-      if (on) await api.helloEnable();
-      else await api.helloDisable();
-      hello = await api.helloStatus();
-      toast(on ? "Windows Hello unlock is on" : "Windows Hello unlock is off");
-    } catch (err) {
-      if (err instanceof ApiError && err.kind === "locked") onError(err);
-      else toast((err as Error).message, "error");
-    } finally {
-      helloBusy = false;
-    }
-  }
-
+  // ------------------------------------------------------------- developer
   async function untrust(path: string) {
     try {
       await api.untrustProject(path);
@@ -122,204 +161,335 @@
     }
   }
 
-  const canChange = $derived(!busy && current.length > 0 && next.length >= 8 && next === confirm);
-
-  async function changePassword(e: SubmitEvent) {
-    e.preventDefault();
-    if (!canChange) return;
-    busy = true;
-    error = null;
-    try {
-      await api.changeMasterPassword(current, next);
-      current = next = confirm = "";
-      toast("Master password changed");
-      onClose();
-    } catch (err) {
-      if (err instanceof ApiError && err.kind === "wrongPassword") error = "The current password is wrong.";
-      else if (err instanceof ApiError && err.kind !== "locked") error = err.message;
-      else onError(err);
-    } finally {
-      busy = false;
-    }
-  }
+  // ------------------------------------------------------------- about
+  const byKind = $derived(KINDS.map((k) => ({ ...k, n: entries.filter((e) => e.kind === k.kind).length })));
+  const extraFields = $derived(entries.reduce((n, e) => n + e.fieldNames.length, 0));
 </script>
 
-<Modal title="Settings" {onClose} width={500}>
-  <div class="settings">
-    <section>
-      <h3>Vault</h3>
-      <div class="kv">
-        <span>File</span>
-        <span class="mono path" title={status.path}>{status.path}</span>
-        <button class="icon-btn" onclick={() => onCopyText(status.path, "Path")} title="Copy path"><Icon name="copy" /></button>
-      </div>
-      <p class="hint">
-        The CLI uses the same file, so <code>hide list</code> sees everything here. Override it with the
-        <code>HIDE_VAULT</code> environment variable.
-      </p>
-    </section>
+{#snippet card(title: string, hint: string, body: Snippet)}
+  <section class="glass group">
+    {#if title}
+      <header>
+        <h3 class="card-title">{title}</h3>
+        {#if hint}<p class="card-hint">{hint}</p>{/if}
+      </header>
+    {/if}
+    <div class="group-body">{@render body()}</div>
+  </section>
+{/snippet}
 
-    <section>
-      <h3>Appearance</h3>
-      <ThemePicker />
-    </section>
-
-    <section>
-      <h3>Backup & import</h3>
-      <div class="setting">
-        <span class="setting-icon"><Icon name="shield" size={18} /></span>
-        <div class="setting-text">
-          <strong>Encrypted backup</strong>
-          <span>A copy of your entries and profiles, protected by a password you choose. Restore it with Import.</span>
-        </div>
-        {#if !backupOpen}
-          <button class="btn small" onclick={() => (backupOpen = true)}>Back up…</button>
-        {/if}
+<div class="page">
+  <section class="glass head">
+    <div class="head-top">
+      <span class="tile raised round xl"><Icon name={active.icon} size={18} /></span>
+      <div>
+        <h2>Settings</h2>
+        <p class="card-hint">{active.hint}</p>
       </div>
-      {#if backupOpen}
-        <form class="pw-form backup" onsubmit={backUp}>
-          <input class="input mono" type="password" bind:value={backupPw} placeholder="Backup password (8+ characters)" autocomplete="new-password" />
-          <input class="input mono" type="password" bind:value={backupPw2} placeholder="Confirm backup password" autocomplete="new-password" />
-          {#if backupPw2 && backupPw !== backupPw2}<p class="error-text">Passwords don't match.</p>{/if}
-          <div class="row-buttons">
-            <button class="btn" type="button" onclick={() => (backupOpen = false)}>Cancel</button>
-            <button class="btn primary" type="submit" disabled={backupBusy || backupPw.length < 8 || backupPw !== backupPw2}>
-              {backupBusy ? "Encrypting…" : "Choose where to save"}
-            </button>
-          </div>
-        </form>
-      {/if}
-      <div class="setting">
-        <span class="setting-icon"><Icon name="layers" size={18} /></span>
-        <div class="setting-text">
-          <strong>Import</strong>
-          <span>From Chrome, Edge, Firefox, Bitwarden, KeePass, a .env file or a HideOS backup.</span>
-        </div>
-        <button class="btn small" onclick={onImport}>Import…</button>
-      </div>
-    </section>
+    </div>
+    <div class="pill-tabs" role="tablist" aria-label="Settings sections">
+      {#each TABS as t (t.id)}
+        <button class="pill-tab" class:active={tab === t.id} role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)}>
+          <Icon name={t.icon} size={14} />
+          {t.label}
+        </button>
+      {/each}
+    </div>
+  </section>
 
-    <section>
-      <h3>Unlock</h3>
-      {#if hello}
-        <div class="setting">
-          <span class="setting-icon"><Icon name="fingerprint" size={18} /></span>
-          <div class="setting-text">
-            <strong>Windows Hello</strong>
-            <span>
-              {#if !hello.available}
-                Set up a Windows Hello PIN or fingerprint in Windows Settings to use this.
-              {:else if hello.enrolled && !hello.expired}
-                On until {new Date(hello.expiresAt!).toLocaleDateString()}. Then you'll enter your master password once to renew it.
-              {:else if hello.expired}
-                Expired. Turn it on again to keep using it.
-              {:else}
-                Unlock with your PIN, fingerprint or face. Your master password is still needed every 14 days.
-              {/if}
-            </span>
-          </div>
-          {#if hello.available}
-            {#if hello.enrolled && !hello.expired}
-              <button class="btn small" disabled={helloBusy} onclick={() => toggleHello(false)}>Turn off</button>
-            {:else}
-              <button class="btn small primary" disabled={helloBusy} onclick={() => toggleHello(true)}>
-                {helloBusy ? "Waiting for Windows Hello…" : "Turn on"}
-              </button>
-            {/if}
-          {/if}
-        </div>
-      {/if}
-      {#if hotkey}
-        <div class="setting">
-          <span class="setting-icon"><Icon name="keyboard" size={18} /></span>
-          <div class="setting-text">
-            <strong>Quick search</strong>
-            <span>
+  <div class="body" role="tabpanel" aria-label={active.label}>
+    {#if tab === "general"}
+      {#snippet windowBody()}
+        <WindowSettings {onError} />
+      {/snippet}
+      {@render card("Window", "What happens when you close HideOS.", windowBody)}
+
+      {#snippet searchBody()}
+        {#if hotkey}
+          <div class="setting">
+            <span class="tile raised round"><Icon name="keyboard" size={16} /></span>
+            <span class="setting-text">
+              <strong>Quick search shortcut</strong>
               {#if hotkey.error}
                 <span class="error-text">Couldn't register {pretty(hotkey.hotkey)}: {hotkey.error}</span>
               {:else}
-                Press it anywhere to search and copy without opening this window.
+                <span>Press it anywhere in Windows to search your vault and copy without opening this window.</span>
               {/if}
             </span>
+            <select class="input compact" value={hotkey.hotkey} onchange={changeHotkey} aria-label="Quick search shortcut">
+              {#each HOTKEYS.includes(hotkey.hotkey) ? HOTKEYS : [hotkey.hotkey, ...HOTKEYS] as h (h)}
+                <option value={h}>{pretty(h)}</option>
+              {/each}
+            </select>
           </div>
-          <select class="input hotkey" value={hotkey.hotkey} onchange={changeHotkey} aria-label="Quick search shortcut">
-            {#each HOTKEYS.includes(hotkey.hotkey) ? HOTKEYS : [hotkey.hotkey, ...HOTKEYS] as h (h)}
-              <option value={h}>{pretty(h)}</option>
+        {:else}
+          <p class="card-hint">Loading…</p>
+        {/if}
+      {/snippet}
+      {@render card("Quick search", "", searchBody)}
+
+      {#snippet fileBody()}
+        <div class="kv">
+          <span>File</span>
+          <span class="mono path" title={status.path}>{status.path}</span>
+          <button class="icon-btn" onclick={() => onCopyText(status.path, "Path")} title="Copy path"><Icon name="copy" /></button>
+        </div>
+        <p class="note">
+          Everything lives in this one encrypted file. Keep it with your backups; without your master password it's unreadable.
+        </p>
+      {/snippet}
+      {@render card("Vault file", "", fileBody)}
+    {:else if tab === "appearance"}
+      {#snippet themeBody()}
+        <ThemePicker />
+      {/snippet}
+      {@render card("Theme", "Pick light, dark, or follow Windows. Each mode remembers its own colour preset.", themeBody)}
+    {:else if tab === "security"}
+      {#snippet unlockBody()}
+        <QuickUnlockSettings {onError} />
+      {/snippet}
+      <!-- The component has its own heading. -->
+      {@render card("", "", unlockBody)}
+
+      {#snippet lockBody()}
+        <div class="setting">
+          <span class="tile raised round"><Icon name="clock" size={16} /></span>
+          <span class="setting-text">
+            <strong>Lock after inactivity</strong>
+            <span>HideOS locks itself when you haven't used it for this long. The CLI's requests don't count as activity.</span>
+          </span>
+          <select
+            class="input compact"
+            value={status.autoLockSecs}
+            onchange={(e) => setTiming(Number(e.currentTarget.value), status.clipboardClearSecs)}
+            aria-label="Lock after inactivity"
+          >
+            {#each withCurrent(LOCK_CHOICES, status.autoLockSecs, (s) => `${Math.round(s / 60)} minutes`) as c (c.secs)}
+              <option value={c.secs}>{c.label}</option>
             {/each}
           </select>
         </div>
-      {/if}
-    </section>
+        <div class="setting">
+          <span class="tile raised round"><Icon name="copy" size={16} /></span>
+          <span class="setting-text">
+            <strong>Clear copied secrets after</strong>
+            <span>Only cleared if the clipboard still holds the secret. Copies never go to clipboard history or cloud sync.</span>
+          </span>
+          <select
+            class="input compact"
+            value={status.clipboardClearSecs}
+            onchange={(e) => setTiming(status.autoLockSecs, Number(e.currentTarget.value))}
+            aria-label="Clear copied secrets after"
+          >
+            {#each withCurrent(CLIP_CHOICES, status.clipboardClearSecs, (s) => `${s} seconds`) as c (c.secs)}
+              <option value={c.secs}>{c.label}</option>
+            {/each}
+          </select>
+        </div>
+      {/snippet}
+      {@render card("Auto-lock & clipboard", "", lockBody)}
 
-    <section>
-      <h3>Command line</h3>
-      {#if agent}
-        <p class="agent" class:bad={!agent.running}>
-          <span class="dot"></span>
-          {#if agent.running}
-            The <code>hide</code> CLI asks this app for secrets while it's unlocked. You approve each request here.
-          {:else}
-            {agent.error ?? "The CLI agent isn't running."}
-          {/if}
-        </p>
-      {/if}
-      <div class="trusted">
-        <div class="trusted-head">Trusted project files</div>
-        {#each trusted as t (t.path)}
-          <div class="trusted-row">
-            <span class="mono path" title={t.path}>{t.path}</span>
-            <button class="btn small" onclick={() => untrust(t.path)}>Revoke</button>
+      {#snippet pwBody()}
+        <form class="pw-form" onsubmit={changePassword}>
+          <input class="input mono" type="password" bind:value={current} placeholder="Current password" autocomplete="current-password" />
+          <div class="two">
+            <input class="input mono" type="password" bind:value={next} placeholder="New password (8+ characters)" autocomplete="new-password" />
+            <input class="input mono" type="password" bind:value={confirm} placeholder="Confirm new password" autocomplete="new-password" />
           </div>
-        {:else}
-          <p class="hint none">None yet. <code>hide project trust</code> lets the CLI use a <code>.hideos</code> file without asking.</p>
-        {/each}
-      </div>
-    </section>
+          {#if confirm && next !== confirm}<p class="error-text">Passwords don't match.</p>{/if}
+          {#if pwError}<p class="error-text" role="alert">{pwError}</p>{/if}
+          <button class="btn primary pill" type="submit" disabled={!canChange}>{busy ? "Changing…" : "Change password"}</button>
+        </form>
+      {/snippet}
+      {@render card(
+        "Master password",
+        "It's the only key to your vault and can't be recovered, so keep it somewhere safe. Your PIN keeps working after a change.",
+        pwBody,
+      )}
+    {:else if tab === "backup"}
+      {#snippet backupBody()}
+        <div class="setting">
+          <span class="tile raised round"><Icon name="archive" size={16} /></span>
+          <span class="setting-text">
+            <strong>Encrypted backup</strong>
+            <span>All your entries and profiles in one file, protected by a separate password you choose. Restore it with Import.</span>
+          </span>
+          {#if !backupOpen}
+            <button class="btn small pill" onclick={() => (backupOpen = true)}>Back up…</button>
+          {/if}
+        </div>
+        {#if backupOpen}
+          <form class="pw-form indent" onsubmit={backUp}>
+            <div class="two">
+              <input class="input mono" type="password" bind:value={backupPw} placeholder="Backup password (8+ characters)" autocomplete="new-password" />
+              <input class="input mono" type="password" bind:value={backupPw2} placeholder="Confirm backup password" autocomplete="new-password" />
+            </div>
+            {#if backupPw2 && backupPw !== backupPw2}<p class="error-text">Passwords don't match.</p>{/if}
+            <div class="row-buttons">
+              <button class="btn small" type="button" onclick={() => (backupOpen = false)}>Cancel</button>
+              <button class="btn primary small" type="submit" disabled={backupBusy || backupPw.length < 8 || backupPw !== backupPw2}>
+                {backupBusy ? "Encrypting…" : "Choose where to save"}
+              </button>
+            </div>
+          </form>
+        {/if}
+        <div class="setting">
+          <span class="tile raised round"><Icon name="download" size={16} /></span>
+          <span class="setting-text">
+            <strong>Import</strong>
+            <span>From Chrome, Edge, Firefox, Bitwarden, KeePass, a .env file or a HideOS backup. You see a preview first.</span>
+          </span>
+          <button class="btn small pill" onclick={onImport}>Import…</button>
+        </div>
+      {/snippet}
+      {@render card("Backup & import", "HideOS also keeps encrypted copies of your last 10 saves in a folder next to the vault file.", backupBody)}
+    {:else if tab === "developer"}
+      {#snippet devBody()}
+        <label class="setting">
+          <span class="tile raised round"><Icon name="terminal" size={16} /></span>
+          <span class="setting-text">
+            <strong>Developer mode</strong>
+            <span>Shows Profiles, which inject API keys into commands with <code>hide run</code>, and the CLI settings below.</span>
+          </span>
+          <input class="switch" type="checkbox" checked={prefs.devMode} onchange={(e) => prefs.setDevMode(e.currentTarget.checked)} />
+        </label>
+      {/snippet}
+      {@render card("Developer tools", "", devBody)}
 
-    <section>
-      <h3>Security</h3>
-      <ul>
-        <li><Icon name="clock" size={14} /> Locks after {Math.round(status.autoLockSecs / 60)} minutes of inactivity.</li>
-        <li><Icon name="copy" size={14} /> Copied secrets clear after 30 s and stay out of Windows clipboard history.</li>
-        <li><Icon name="shield" size={14} /> Argon2id key derivation, XChaCha20-Poly1305 encryption.</li>
-      </ul>
-    </section>
+      {#if prefs.devMode}
+        {#snippet cliBody()}
+          {#if agent}
+            <p class="agent" class:bad={!agent.running}>
+              <span class="dot"></span>
+              {#if agent.running}
+                Running. The <code>hide</code> CLI asks this app for secrets while it's unlocked, and you approve each request.
+              {:else}
+                {agent.error ?? "The CLI agent isn't running."}
+              {/if}
+            </p>
+          {/if}
+          <ul class="facts">
+            <li><code>hide list</code>, <code>hide get NAME</code>: read the same vault from a terminal.</li>
+            <li><code>hide run --profile dev -- npm start</code>: run a command with a profile's keys as environment variables.</li>
+            <li><code>HIDE_VAULT</code> points the CLI at another vault file.</li>
+          </ul>
+        {/snippet}
+        {@render card("Command line", "", cliBody)}
 
-    <section>
-      <h3>Change master password</h3>
-      <form class="pw-form" onsubmit={changePassword}>
-        <input class="input mono" type="password" bind:value={current} placeholder="Current password" autocomplete="current-password" />
-        <input class="input mono" type="password" bind:value={next} placeholder="New password (8+ characters)" autocomplete="new-password" />
-        <input class="input mono" type="password" bind:value={confirm} placeholder="Confirm new password" autocomplete="new-password" />
-        {#if confirm && next !== confirm}<p class="error-text">Passwords don't match.</p>{/if}
-        {#if error}<p class="error-text" role="alert">{error}</p>{/if}
-        <button class="btn primary" type="submit" disabled={!canChange}>{busy ? "Changing…" : "Change password"}</button>
-      </form>
-    </section>
+        {#snippet trustBody()}
+          <div class="trusted">
+            {#each trusted as t (t.path)}
+              <div class="trusted-row">
+                <span class="mono path" title={t.path}>{t.path}</span>
+                <button class="btn small pill" onclick={() => untrust(t.path)}>Revoke</button>
+              </div>
+            {:else}
+              <p class="note none">None yet. <code>hide project trust</code> lets the CLI use a <code>.hideos</code> file without asking each time.</p>
+            {/each}
+          </div>
+        {/snippet}
+        {@render card("Trusted project files", "Projects whose .hideos file may load secrets without a prompt.", trustBody)}
+      {/if}
+    {:else}
+      {#snippet aboutBody()}
+        <div class="about">
+          <span class="mark"><Icon name="shield" size={22} /></span>
+          <div>
+            <p class="app">HideOS <span class="ver">{pkg.version}</span></p>
+            <p class="card-hint">A local vault for passwords, API keys, tokens and 2FA codes.</p>
+          </div>
+        </div>
+      {/snippet}
+      {@render card("HideOS", "", aboutBody)}
+
+      {#snippet statsBody()}
+        <div class="stats">
+          {#each byKind as k (k.kind)}
+            <div class="stat">
+              <span class="tile raised round" style:--c="var(--kind-{k.kind})"><Icon name={k.icon} size={15} /></span>
+              <span class="n">{k.n}</span>
+              <span class="lbl">{k.plural}</span>
+            </div>
+          {/each}
+        </div>
+        <p class="note">{entries.length} items in total, with {extraFields} extra field{extraFields === 1 ? "" : "s"}.</p>
+      {/snippet}
+      {@render card("Your vault", "", statsBody)}
+
+      {#snippet howBody()}
+        <ul class="facts">
+          <li><Icon name="key" size={14} /> Your master password goes through Argon2id, so guessing it is slow and expensive.</li>
+          <li><Icon name="lock" size={14} /> The vault is encrypted with XChaCha20-Poly1305. Any change to the file is detected.</li>
+          <li><Icon name="fingerprint" size={14} /> A PIN or Windows Hello only works on this PC and this Windows account.</li>
+          <li><Icon name="copy" size={14} /> Copies skip clipboard history and cloud sync and clear after {status.clipboardClearSecs} seconds.</li>
+          <li><Icon name="globe" size={14} /> Nothing leaves your PC unless you run a check, and then only what that check describes.</li>
+        </ul>
+      {/snippet}
+      {@render card("How your vault is protected", "", howBody)}
+    {/if}
   </div>
-</Modal>
+</div>
 
 <style>
-  .settings {
+  .page {
     display: grid;
-    gap: 22px;
+    gap: 18px;
+    max-width: 920px;
   }
-  h3 {
-    margin: 0 0 10px;
-    font-size: 12px;
-    font-weight: 650;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+  .head {
+    display: grid;
+    gap: 18px;
+    padding: 22px 24px 20px;
+  }
+  .head-top {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .pill-tab :global(svg) {
+    opacity: 0.85;
+  }
+
+  .body {
+    display: grid;
+    gap: 18px;
+  }
+  .group {
+    padding: 18px 22px 14px;
+  }
+  .group header {
+    margin-bottom: 6px;
+  }
+  .group-body {
+    display: grid;
+  }
+  /* The tray switch component brings its own row; fit it in. */
+  .group-body :global(.setting-icon) {
+    border-radius: var(--radius-pill);
+  }
+
+  .compact {
+    width: auto;
+    min-width: 150px;
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: 13px;
   }
   .kv {
     display: grid;
     grid-template-columns: auto 1fr auto;
     align-items: center;
     gap: 10px;
-    padding: 6px 6px 6px 12px;
+    margin-top: 6px;
+    padding: 6px 6px 6px 14px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     background: var(--surface-2);
   }
   .kv > span:first-child {
@@ -332,75 +502,51 @@
     white-space: nowrap;
     font-size: 12px;
   }
-  .hint {
-    margin: 8px 0 0;
+  .note {
+    margin: 10px 0 4px;
     color: var(--muted);
     font-size: 12.5px;
   }
   code {
     font-family: var(--mono);
     font-size: 12px;
-    padding: 1px 4px;
-    border-radius: 4px;
+    padding: 1px 5px;
+    border-radius: 5px;
     background: var(--surface-2);
+    border: 1px solid var(--border);
   }
-  ul {
+
+  .pw-form {
     display: grid;
     gap: 8px;
+    margin: 8px 0 6px;
+  }
+  .pw-form.indent {
+    margin: 0 0 12px 46px;
+  }
+  .pw-form > .btn {
+    justify-self: start;
+    margin-top: 4px;
+  }
+  .two {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .row-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .error-text {
     margin: 0;
-    padding: 0;
-    list-style: none;
-    color: var(--text-2);
-    font-size: 13px;
   }
-  li {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-  .setting {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 0;
-  }
-  .setting + .setting {
-    border-top: 1px solid var(--border);
-  }
-  .setting-icon {
-    flex: none;
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .setting-text {
-    flex: 1;
-    min-width: 0;
-    display: grid;
-    gap: 1px;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-  .setting-text strong {
-    color: var(--text);
-    font-size: 13.5px;
-    font-weight: 600;
-  }
-  .hotkey {
-    width: auto;
-    min-height: 32px;
-    padding: 4px 8px;
-    font-size: 13px;
-  }
+
   .agent {
     display: flex;
     align-items: baseline;
     gap: 9px;
-    margin: 0 0 10px;
+    margin: 8px 0 12px;
     color: var(--text-2);
     font-size: 13px;
   }
@@ -409,7 +555,8 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--ok);
+    background: var(--chart-ok);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--chart-ok) 25%, transparent);
     transform: translateY(-1px);
   }
   .agent.bad {
@@ -417,24 +564,39 @@
   }
   .agent.bad .dot {
     background: var(--danger);
+    box-shadow: none;
+  }
+  .facts {
+    display: grid;
+    gap: 10px;
+    margin: 8px 0 6px;
+    padding: 0;
+    list-style: none;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .facts li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .facts :global(svg) {
+    flex: none;
+    color: var(--accent);
   }
   .trusted {
+    margin-top: 6px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     overflow: hidden;
-  }
-  .trusted-head {
-    padding: 7px 12px;
-    background: var(--surface-2);
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
   }
   .trusted-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 6px 6px 6px 12px;
+    padding: 7px 7px 7px 14px;
+  }
+  .trusted-row + .trusted-row {
     border-top: 1px solid var(--border);
   }
   .trusted-row .path {
@@ -442,26 +604,74 @@
   }
   .none {
     margin: 0;
-    padding: 9px 12px;
-    border-top: 1px solid var(--border);
+    padding: 12px 14px;
   }
-  .backup {
-    margin: 2px 0 10px 46px;
-  }
-  .row-buttons {
+
+  .about {
     display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-  .pw-form {
-    display: grid;
-    gap: 8px;
-  }
-  .pw-form .btn {
-    justify-self: start;
+    align-items: center;
+    gap: 14px;
     margin-top: 4px;
   }
-  .error-text {
+  .mark {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+    color: var(--accent-text);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 75%, #fff), var(--accent));
+    box-shadow: var(--glow);
+  }
+  .app {
     margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+  }
+  .ver {
+    margin-left: 6px;
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 650;
+    vertical-align: 2px;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 10px;
+    margin-top: 8px;
+  }
+  .stat {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    grid-template-rows: auto auto;
+    column-gap: 10px;
+    align-items: center;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+  .stat .tile {
+    grid-row: span 2;
+  }
+  .stat .n {
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .stat .lbl {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  @media (max-width: 900px) {
+    .two {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

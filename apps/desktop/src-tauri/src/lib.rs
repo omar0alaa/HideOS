@@ -3,13 +3,19 @@ mod dto;
 mod hello;
 mod io;
 mod palette;
+mod pin;
 mod profiles;
 mod security;
 mod tools;
+mod tray;
 
 use std::{
+    ops::RangeInclusive,
     path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,8 +33,11 @@ use crate::dto::{
     CmdResult, CommandError, EntryDetail, EntryInput, EntrySummary, Generated, SecretField, Status,
 };
 
-const AUTO_LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
-const CLIPBOARD_CLEAR_AFTER: Duration = hide_clipboard::DEFAULT_CLEAR_AFTER;
+pub(crate) const DEFAULT_AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
+pub(crate) const DEFAULT_CLIPBOARD_CLEAR: Duration = hide_clipboard::DEFAULT_CLEAR_AFTER;
+/// Choices offered in Settings; anything else is refused.
+const AUTO_LOCK_RANGE: RangeInclusive<u64> = 60..=60 * 60;
+const CLIPBOARD_CLEAR_RANGE: RangeInclusive<u64> = 10..=5 * 60;
 const MIN_MASTER_PASSWORD_LEN: usize = 8;
 
 pub(crate) struct AppState {
@@ -38,6 +47,57 @@ pub(crate) struct AppState {
     pub(crate) palette: palette::PaletteState,
     pub(crate) reminders: security::Reminders,
     pub(crate) import: io::ImportState,
+    pub(crate) pin: pin::PinState,
+    pub(crate) tray: tray::TrayState,
+    pub(crate) timing: Timing,
+}
+
+/// The user's auto-lock and clipboard timeouts, read on every tick and copy.
+pub(crate) struct Timing {
+    auto_lock_secs: AtomicU64,
+    clipboard_clear_secs: AtomicU64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            auto_lock_secs: AtomicU64::new(DEFAULT_AUTO_LOCK.as_secs()),
+            clipboard_clear_secs: AtomicU64::new(DEFAULT_CLIPBOARD_CLEAR.as_secs()),
+        }
+    }
+}
+
+impl Timing {
+    fn auto_lock(&self) -> Duration {
+        Duration::from_secs(self.auto_lock_secs.load(Ordering::Relaxed))
+    }
+
+    fn clipboard_clear(&self) -> Duration {
+        Duration::from_secs(self.clipboard_clear_secs.load(Ordering::Relaxed))
+    }
+
+    /// Takes saved values, falling back to the defaults for anything out of range.
+    fn load(&self, settings: &palette::Settings) {
+        let pick = |v: u64, range: &RangeInclusive<u64>, default: Duration| {
+            if range.contains(&v) {
+                v
+            } else {
+                default.as_secs()
+            }
+        };
+        self.auto_lock_secs.store(
+            pick(settings.auto_lock_secs, &AUTO_LOCK_RANGE, DEFAULT_AUTO_LOCK),
+            Ordering::Relaxed,
+        );
+        self.clipboard_clear_secs.store(
+            pick(
+                settings.clipboard_clear_secs,
+                &CLIPBOARD_CLEAR_RANGE,
+                DEFAULT_CLIPBOARD_CLEAR,
+            ),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 pub(crate) struct Session {
@@ -153,8 +213,38 @@ fn status(state: State<'_, AppState>) -> Status {
         path: state.path.display().to_string(),
         exists: state.path.exists(),
         unlocked: state.session().vault.is_some(),
-        auto_lock_secs: AUTO_LOCK_AFTER.as_secs(),
+        auto_lock_secs: state.timing.auto_lock().as_secs(),
+        clipboard_clear_secs: state.timing.clipboard_clear().as_secs(),
     }
+}
+
+/// Changes the auto-lock and clipboard timeouts and saves them.
+#[tauri::command]
+fn set_timing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auto_lock_secs: u64,
+    clipboard_clear_secs: u64,
+) -> CmdResult<()> {
+    if !AUTO_LOCK_RANGE.contains(&auto_lock_secs) {
+        return Err(CommandError::Invalid(
+            "Auto-lock must be between 1 minute and 1 hour.".into(),
+        ));
+    }
+    if !CLIPBOARD_CLEAR_RANGE.contains(&clipboard_clear_secs) {
+        return Err(CommandError::Invalid(
+            "Clipboard clearing must be between 10 seconds and 5 minutes.".into(),
+        ));
+    }
+    let mut settings = palette::load_settings(&app);
+    settings.auto_lock_secs = auto_lock_secs;
+    settings.clipboard_clear_secs = clipboard_clear_secs;
+    palette::save_settings(&app, &settings)
+        .map_err(|e| CommandError::Failed(format!("Couldn't save settings: {e}")))?;
+    state.timing.load(&settings);
+    // Counts as activity, so shortening the timeout doesn't lock straight away.
+    state.touch();
+    Ok(())
 }
 
 #[tauri::command]
@@ -164,6 +254,8 @@ async fn create_vault(app: AppHandle, password: String) -> CmdResult<()> {
     blocking(move || {
         let state = app.state::<AppState>();
         let vault = Vault::create(&state.path, &password, KdfParams::default())?;
+        // A new vault has a new key, so an old PIN wrap at this path is dropped.
+        pin::password_verified(&app, &vault.vault_key_bytes());
         let mut session = state.session();
         session.vault = Some(vault);
         session.last_activity = Instant::now();
@@ -178,6 +270,8 @@ async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
     blocking(move || {
         let state = app.state::<AppState>();
         let vault = Vault::open(&state.path, &password)?;
+        // Restarts the PIN's 3-day window.
+        pin::password_verified(&app, &vault.vault_key_bytes());
         {
             let mut session = state.session();
             session.vault = Some(vault);
@@ -207,8 +301,13 @@ async fn change_master_password(app: AppHandle, current: String, new: String) ->
     let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
     check_new_password(&new)?;
     blocking(move || {
-        app.state::<AppState>()
-            .with_vault(|v| Ok(v.change_password(&current, &new, None)?))
+        // The vault key stays the same, so a PIN wrap stays valid.
+        let vault_key = app.state::<AppState>().with_vault(|v| {
+            v.change_password(&current, &new, None)?;
+            Ok(v.vault_key_bytes())
+        })?;
+        pin::password_verified(&app, &vault_key);
+        Ok(())
     })
     .await
 }
@@ -252,8 +351,9 @@ fn copy_and_schedule_clear(state: &AppState, value: Zeroizing<String>) -> CmdRes
     hide_clipboard::copy_secret(&value)
         .map_err(|e| CommandError::Failed(format!("Couldn't copy: {e}")))?;
     let to_clear = value.clone();
+    let after = state.timing.clipboard_clear();
     thread::spawn(move || {
-        thread::sleep(CLIPBOARD_CLEAR_AFTER);
+        thread::sleep(after);
         let _ = hide_clipboard::clear_if_unchanged(&to_clear);
     });
     state.session().copied = Some(value);
@@ -531,7 +631,7 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
     Ok(id)
 }
 
-/// Locks the vault after `AUTO_LOCK_AFTER` without activity and tells the UI.
+/// Locks the vault after the auto-lock timeout without activity and tells the UI.
 fn spawn_auto_lock(app: AppHandle) {
     thread::spawn(move || {
         loop {
@@ -539,7 +639,8 @@ fn spawn_auto_lock(app: AppHandle) {
             let state = app.state::<AppState>();
             let idle = {
                 let session = state.session();
-                session.vault.is_some() && session.last_activity.elapsed() >= AUTO_LOCK_AFTER
+                session.vault.is_some()
+                    && session.last_activity.elapsed() >= state.timing.auto_lock()
             };
             if idle {
                 state.lock_all();
@@ -564,6 +665,9 @@ pub fn run() {
             palette: palette::PaletteState::default(),
             reminders: security::Reminders::default(),
             import: io::ImportState::default(),
+            pin: pin::PinState::default(),
+            tray: tray::TrayState::default(),
+            timing: Timing::default(),
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -578,16 +682,25 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            app.state::<AppState>()
+                .timing
+                .load(&palette::load_settings(app.handle()));
             spawn_auto_lock(app.handle().clone());
             agent::start(app.handle().clone());
             security::spawn_reminders(app.handle().clone());
             palette::setup(app.handle())?;
-            // The hidden palette window would otherwise keep the app running.
+            tray::setup(app.handle())?;
             if let Some(main) = app.get_webview_window("main") {
                 let handle = app.handle().clone();
                 main.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { .. } = event {
-                        handle.exit(0);
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        if handle.state::<AppState>().tray.close_to_tray() {
+                            api.prevent_close();
+                            tray::hide_main(&handle);
+                        } else {
+                            // The hidden palette window would otherwise keep the app running.
+                            handle.exit(0);
+                        }
                     }
                 });
             }
@@ -595,6 +708,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            set_timing,
             create_vault,
             unlock,
             lock,
@@ -629,6 +743,12 @@ pub fn run() {
             hello::hello_enable,
             hello::hello_disable,
             hello::hello_unlock,
+            pin::pin_status,
+            pin::pin_enable,
+            pin::pin_disable,
+            pin::pin_unlock,
+            tray::get_close_to_tray,
+            tray::set_close_to_tray,
             security::health_report,
             security::breach_check,
             security::key_check_supported,

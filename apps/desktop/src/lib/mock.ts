@@ -54,14 +54,23 @@ function make(partial: Partial<MockEntry> & { title: string; kind: Kind; secret:
   };
 }
 
+let autoLockSecs = 300;
+let clipboardClearSecs = 30;
+
 const entries: MockEntry[] = [
   make({ title: "Claude API", kind: "api_key", secret: "sk-ant-api03-mock-key", provider: "anthropic", envVar: "ANTHROPIC_API_KEY", tags: ["dev", "ai"], favorite: true, lastUsed: iso(-1) }),
   make({ title: "GitHub PAT", kind: "token", secret: "ghp_mockmockmockmock", provider: "github", envVar: "GITHUB_TOKEN", scopes: ["repo", "workflow"], tags: ["dev"], expiresAt: iso(6), historyCount: 2 }),
   make({ title: "OpenAI", kind: "api_key", secret: "sk-proj-mock", provider: "openai", envVar: "OPENAI_API_KEY", tags: ["ai"] }),
   make({ title: "Personal email", kind: "password", secret: "correct-horse-battery", username: "omar@example.com", urls: ["https://mail.example.com"], favorite: true, hasNotes: true, notes: "Recovery phone ends in 42", hasTotp: true }),
+  make({ title: "Work email", kind: "password", secret: "Tr0ub4dor&3-work", username: "omar@work.example.com", urls: ["https://mail.example.com"], tags: ["work"] }),
+  make({ title: "GitHub login", kind: "password", secret: "gh-login-mock-pw", username: "omar0alaa", urls: ["https://github.com/login"], hasTotp: true, tags: ["dev"] }),
+  make({ title: "GitHub (work)", kind: "password", secret: "gh-work-mock-pw", username: "omar-work", urls: ["https://www.github.com"] }),
   make({ title: "Bank", kind: "password", secret: "Xk#9vQ!2mLp@7", username: "omar", urls: ["https://bank.example.com"], tags: ["finance"] }),
   make({ title: "Old staging token", kind: "token", secret: "stg_expired", provider: "vercel", expiresAt: iso(-10) }),
   make({ title: "AWS root 2FA", kind: "totp", secret: "JBSWY3DPEHPK3PXP", issuer: "AWS", account: "root", digits: 6, period: 30 }),
+  make({ title: "GitHub", kind: "totp", secret: "JBSWY3DPEHPK3PXQ", issuer: "GitHub", account: "omar0alaa", digits: 6, period: 30 }),
+  make({ title: "Google account", kind: "totp", secret: "JBSWY3DPEHPK3PXR", issuer: "Google", account: "omar@example.com", digits: 6, period: 30, favorite: true }),
+  make({ title: "Discord", kind: "totp", secret: "JBSWY3DPEHPK3PXS", issuer: "Discord", account: "omar", digits: 6, period: 30 }),
   make({
     title: "Google Drive API",
     kind: "api_key",
@@ -146,13 +155,22 @@ let nextRequest = 1;
   },
 };
 
+function siteOf(e: MockEntry): string | null {
+  if (e.kind !== "password") return null;
+  for (const u of e.urls ?? []) {
+    const host = u.replace(/^[a-z]+:\/\//i, "").split(/[/?#]/)[0].split("@").pop()!.split(":")[0].toLowerCase();
+    if (host) return host.replace(/^www\./, "");
+  }
+  return null;
+}
+
 function summary(e: MockEntry) {
   const subtitle =
     e.kind === "password" ? (e.username ?? "")
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, fieldNames: e.fields.map((f) => f.name), hasTotp: e.hasTotp || e.kind === "totp", tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, fieldNames: e.fields.map((f) => f.name), hasTotp: e.hasTotp || e.kind === "totp", site: siteOf(e), tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
 }
 
 function detail(e: MockEntry): EntryDetail {
@@ -220,18 +238,24 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
   };
   switch (cmd) {
     case "status":
-      return { path: "C:\\Users\\you\\AppData\\Roaming\\HideOS\\vault.hide", exists, unlocked, autoLockSecs: 300 };
+      return { path: "C:\\Users\\you\\AppData\\Roaming\\HideOS\\vault.hide", exists, unlocked, autoLockSecs, clipboardClearSecs };
+    case "set_timing":
+      autoLockSecs = Number(args.autoLockSecs);
+      clipboardClearSecs = Number(args.clipboardClearSecs);
+      return;
     case "create_vault":
       await sleep(400);
       if (String(args.password).length < 8) return fail("invalid", "Use at least 8 characters.");
       exists = true;
       unlocked = true;
       master = String(args.password);
+      mockPinPasswordVerified();
       return;
     case "unlock":
       await sleep(400);
       if (args.password !== master) return fail("wrongPassword", "wrong master password");
       unlocked = true;
+      mockPinPasswordVerified();
       return;
     case "lock":
       unlocked = false;
@@ -244,6 +268,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       if (args.current !== master) return fail("wrongPassword", "wrong master password");
       if (String(args.new).length < 8) return fail("invalid", "Use at least 8 characters.");
       master = String(args.new);
+      mockPinPasswordVerified();
       return;
     case "list_entries":
       needUnlocked();
@@ -265,10 +290,10 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       return;
     case "totp_code": {
       needUnlocked();
-      find(args.id);
+      const seed = [...find(args.id).id].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) % 1_000_003, 7);
       const period = 30;
       const now = Math.floor(Date.now() / 1000);
-      const code = String((Math.floor(now / period) * 7919) % 1_000_000).padStart(6, "0");
+      const code = String((Math.floor(now / period) * 7919 + seed) % 1_000_000).padStart(6, "0");
       return { code, remaining: period - (now % period), period };
     }
     case "key_templates":
@@ -355,10 +380,11 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       hotkey = String(args.hotkey);
       return { hotkey, error: null };
     case "hello_status":
-      return { available: true, enrolled: helloEnrolled, expiresAt: helloEnrolled ? iso(14) : null, expired: false };
+      return { available: helloAvailable, enrolled: helloEnrolled, expiresAt: helloEnrolled ? iso(14) : null, expired: false };
     case "hello_enable":
       await sleep(600);
       helloEnrolled = true;
+      pinEnrolled = false; // only one quick-unlock method at a time
       return;
     case "hello_disable":
       helloEnrolled = false;
@@ -458,7 +484,93 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       if (o.include_number) words[randomInt(words.length)] += randomInt(10);
       return { value: words.join(o.separator), entropyBits: o.words * Math.log2(7776) };
     }
+    // --- PIN unlock and close-to-tray ---
+    case "pin_status":
+    case "pin_enable":
+    case "pin_disable":
+    case "pin_unlock":
+    case "get_close_to_tray":
+    case "set_close_to_tray":
+      return mockPinTray(cmd, args, needUnlocked);
     default:
       throw new Error(`mock: unknown command ${cmd}`);
   }
 }
+
+// --- PIN unlock and close-to-tray ---
+// The mock PIN is 246810. `?pin` starts with the PIN as the quick-unlock
+// method, `?pindue` with the 3 days already passed, `?nohello` without Hello.
+const mockParams = new URLSearchParams(globalThis.location?.search ?? "");
+const helloAvailable = !mockParams.has("nohello");
+let pinEnrolled = mockParams.has("pin") || mockParams.has("pindue");
+if (pinEnrolled || !helloAvailable) helloEnrolled = false;
+let pinCode = "246810";
+let pinFailures = 0;
+let pinPasswordAt = mockParams.has("pindue") ? Date.now() - 4 * day : Date.now();
+let closeToTray = true;
+const PIN_MAX = 5;
+
+function mockPinPasswordVerified() {
+  pinPasswordAt = Date.now();
+  pinFailures = 0;
+}
+
+function mockPinTrivial(pin: string) {
+  const d = [...pin].map(Number);
+  const steps = d.slice(1).map((x, i) => x - d[i]);
+  return [0, 1, -1].some((s) => steps.every((x) => x === s));
+}
+
+async function mockPinTray(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  const dueAt = pinPasswordAt + 3 * day;
+  switch (cmd) {
+    case "pin_status":
+      return {
+        enrolled: pinEnrolled,
+        passwordDueAt: pinEnrolled ? new Date(dueAt).toISOString() : null,
+        passwordDue: pinEnrolled && Date.now() >= dueAt,
+        attemptsLeft: pinEnrolled ? PIN_MAX - pinFailures : 0,
+      };
+    case "pin_enable": {
+      const pin = String(args.pin);
+      if (!/^[0-9]{6}$/.test(pin)) return fail("invalid", "The PIN must be exactly 6 digits.");
+      if (mockPinTrivial(pin))
+        return fail("invalid", "That PIN is too easy to guess. Avoid repeated digits and runs like 123456.");
+      needUnlocked();
+      await sleep(300);
+      pinCode = pin;
+      pinFailures = 0;
+      pinEnrolled = true;
+      helloEnrolled = false; // only one quick-unlock method at a time
+      return;
+    }
+    case "pin_disable":
+      pinEnrolled = false;
+      return;
+    case "pin_unlock": {
+      if (!/^[0-9]{6}$/.test(String(args.pin))) return fail("invalid", "Enter your 6-digit PIN.");
+      if (!pinEnrolled) return fail("invalid", "PIN unlock isn't set up.");
+      if (Date.now() >= dueAt)
+        return fail("invalid", "It's been 3 days. Enter your master password to keep using your PIN.");
+      await sleep(250);
+      if (args.pin === pinCode) {
+        pinFailures = 0;
+        unlocked = true;
+        return;
+      }
+      pinFailures++;
+      const left = PIN_MAX - pinFailures;
+      if (left <= 0) {
+        pinEnrolled = false;
+        return fail("invalid", `${PIN_MAX} wrong PINs in a row, so PIN unlock was turned off. Use your master password, then set a new PIN in Settings.`);
+      }
+      return fail("invalid", left === 1 ? "Wrong PIN. 1 try left before your master password is required." : `Wrong PIN. ${left} tries left.`);
+    }
+    case "get_close_to_tray":
+      return closeToTray;
+    case "set_close_to_tray":
+      closeToTray = Boolean(args.enabled);
+      return closeToTray;
+  }
+}
+// --- end PIN unlock and close-to-tray ---

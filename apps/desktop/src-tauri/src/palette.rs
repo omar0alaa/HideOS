@@ -17,12 +17,21 @@ pub const DEFAULT_HOTKEY: &str = "ctrl+shift+space";
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub hotkey: String,
+    /// Closing the main window hides it to the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// Lock after this many seconds without activity.
+    pub auto_lock_secs: u64,
+    /// Clear a copied secret from the clipboard after this many seconds.
+    pub clipboard_clear_secs: u64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: DEFAULT_HOTKEY.into(),
+            close_to_tray: true,
+            auto_lock_secs: crate::DEFAULT_AUTO_LOCK.as_secs(),
+            clipboard_clear_secs: crate::DEFAULT_CLIPBOARD_CLEAR.as_secs(),
         }
     }
 }
@@ -41,7 +50,7 @@ pub fn load_settings(app: &AppHandle) -> Settings {
         .unwrap_or_default()
 }
 
-fn save_settings(app: &AppHandle, settings: &Settings) -> io::Result<()> {
+pub(crate) fn save_settings(app: &AppHandle, settings: &Settings) -> io::Result<()> {
     let path = settings_path(app).ok_or_else(|| io::Error::other("no config directory"))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;

@@ -57,6 +57,19 @@ struct Known {
     field: Option<String>,
 }
 
+/// Prefixes that also start ordinary names in code (`re_` for regexes, `rnd_`
+/// for random values).
+const WORDY_PREFIXES: &[&str] = &["re_", "rnd_"];
+
+/// A `re_parse_the_config_file` style name rather than a key: real keys with
+/// these prefixes are random and contain digits.
+fn looks_like_identifier(m: &str) -> bool {
+    WORDY_PREFIXES
+        .iter()
+        .find_map(|p| m.strip_prefix(p))
+        .is_some_and(|tail| !tail.bytes().any(|b| b.is_ascii_digit()))
+}
+
 impl Default for Scanner {
     fn default() -> Self {
         Self::new()
@@ -146,7 +159,9 @@ impl Scanner {
                 if seen.iter().any(|&(s, e)| m.start() < e && s < m.end()) {
                     continue;
                 }
-                if let Some(template) = templates::detect(m.as_str()) {
+                if let Some(template) = templates::detect(m.as_str())
+                    && !looks_like_identifier(m.as_str())
+                {
                     findings.push(Finding {
                         line: index + 1,
                         column: line[..m.start()].chars().count() + 1,
@@ -200,6 +215,19 @@ mod tests {
         let text =
             "task-runner-configuration-value-here\nsk-short\nmask-0123456789012345678901234\n";
         assert!(Scanner::new().scan(text).is_empty());
+    }
+
+    #[test]
+    fn wordy_prefixes_skip_identifiers_but_not_keys() {
+        let text = "let re_parse_the_config_file_now = 1;\nrnd_generator_for_the_test_suite\n";
+        assert!(Scanner::new().scan(text).is_empty());
+        let key = ["re_", "c1tpEyD8_NKFusih9vKVQknRAQfmFcWCv"].concat();
+        let findings = Scanner::new().scan(&format!("RESEND_API_KEY={key}\n"));
+        assert_eq!(findings.len(), 1);
+        assert!(matches!(
+            findings[0].kind,
+            FindingKind::KnownFormat { provider: "resend" }
+        ));
     }
 
     #[test]

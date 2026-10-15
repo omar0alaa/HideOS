@@ -6,9 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 hide-core = { path = "../hide-core" }
+hmac = "0.13"
+roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11"
+sha2 = "0.11.1"
 ureq = "3.4.2"

@@ -4,7 +4,7 @@ use std::{collections::HashSet, sync::Mutex, thread, time::Duration};
 
 use chrono::{DateTime, Utc};
 use hide_core::{EntryKind, Uuid, health};
-use hide_net::validate::{self, KeyStatus};
+use hide_net::validate::{self, Credential, KeyStatus};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
@@ -92,22 +92,22 @@ pub fn key_check_supported(provider: String) -> bool {
 pub async fn check_key(app: AppHandle, id: Uuid) -> CmdResult<KeyCheck> {
     blocking(move || {
         let state = app.state::<AppState>();
-        let (provider, secret) = state.with_vault(|v| {
+        // The credential carries the entry's custom fields too, for providers
+        // that need a companion value (Client ID, Account SID, AWS secret key).
+        let (provider, credential) = state.with_vault(|v| {
             let e = crate::find(v, id)?;
-            match &e.kind {
-                EntryKind::ApiKey {
-                    provider, key: s, ..
-                }
-                | EntryKind::Token {
-                    provider, token: s, ..
-                } => Ok((provider.clone(), Zeroizing::new(s.expose().to_owned()))),
+            match (&e.kind, Credential::from_entry(e)) {
+                (
+                    EntryKind::ApiKey { provider, .. } | EntryKind::Token { provider, .. },
+                    Some(credential),
+                ) => Ok((provider.clone(), credential)),
                 _ => Err(CommandError::Invalid(
                     "Only API keys and tokens can be checked.".into(),
                 )),
             }
         })?;
-        let status = validate::check(&provider, &secret);
-        drop(secret);
+        let status = validate::check(&provider, &credential);
+        drop(credential);
 
         let mut updated = false;
         if let KeyStatus::Valid {

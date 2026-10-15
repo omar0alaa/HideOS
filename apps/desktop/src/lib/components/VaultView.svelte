@@ -11,6 +11,7 @@
     primaryCopy,
     type EntryDetail as Detail,
     type EntryInput,
+    type BreachResult,
     type EntrySummary,
     type HealthReport,
     type IconName,
@@ -19,26 +20,34 @@
     type SecretField,
     type Status,
   } from "$lib/api";
+  import { prefs } from "$lib/prefs.svelte";
   import { toast } from "$lib/toast.svelte";
   import Dashboard from "./Dashboard.svelte";
   import Drawer from "./Drawer.svelte";
   import EntryDetail from "./EntryDetail.svelte";
   import EntryForm from "./EntryForm.svelte";
   import EntryTable from "./EntryTable.svelte";
+  import AuthenticatorView from "./AuthenticatorView.svelte";
   import Generator from "./Generator.svelte";
   import ImportDialog from "./ImportDialog.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import ProfilesPane from "./ProfilesPane.svelte";
   import SecurityView from "./SecurityView.svelte";
-  import Settings from "./Settings.svelte";
+  import Settings, { type SettingsTab } from "./Settings.svelte";
 
   let {
     status,
     onLocked,
-  }: { status: Status; onLocked: (reason: "idle" | "manual" | "expired") => void } = $props();
+    onStatusChanged,
+  }: {
+    status: Status;
+    onLocked: (reason: "idle" | "manual" | "expired") => void;
+    /** Settings changed something `status` reports, e.g. the timeouts. */
+    onStatusChanged: () => void;
+  } = $props();
 
-  type View = "home" | "items" | "profiles" | "security";
+  type View = "home" | "items" | "codes" | "profiles" | "security" | "settings";
   type Scope = "all" | "favorites" | "expiring";
 
   let entries = $state<EntrySummary[]>([]);
@@ -54,7 +63,7 @@
   let drawerOpen = $state(false);
   let form = $state<{ kind: Kind; entry: Detail | null } | null>(null);
   let showGenerator = $state(false);
-  let settings = $state<{ backup: boolean } | null>(null);
+  let settingsTab = $state<SettingsTab>("general");
   let showImport = $state(false);
   let showHelp = $state(false);
   let confirmDelete = $state<Detail | null>(null);
@@ -62,9 +71,37 @@
   let bellOpen = $state(false);
   let searchEl = $state<HTMLInputElement>();
   let templates = $state<KeyTemplate[]>([]);
+  let breach = $state<{ result: BreachResult | null; at: number | null; busy: boolean; error: string | null }>({
+    result: null,
+    at: null,
+    busy: false,
+    error: null,
+  });
+
+  /** Sidebar "All items" submenu; remembered per device. */
+  const TYPES_KEY = "hideos.nav.types";
+  let typesOpen = $state(readFlag(TYPES_KEY, true));
+  function readFlag(key: string, fallback: boolean) {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : v === "1";
+    } catch {
+      return fallback;
+    }
+  }
+  function toggleTypes() {
+    typesOpen = !typesOpen;
+    try {
+      localStorage.setItem(TYPES_KEY, typesOpen ? "1" : "0");
+    } catch {
+      /* private mode: just don't remember it */
+    }
+  }
+  /** Types listed under "All items"; 2FA has its own tab. */
+  const NAV_KINDS = KINDS.filter((k) => k.kind !== "totp");
 
   const modalOpen = $derived(
-    !!form || showGenerator || !!settings || showImport || showHelp || !!confirmDelete,
+    !!form || showGenerator || showImport || showHelp || !!confirmDelete,
   );
 
   function handle(e: unknown) {
@@ -141,13 +178,17 @@
     expiring: `Keys and passwords that expire within ${EXPIRING_SOON_DAYS} days, or already have.`,
   };
 
-  function go(v: View, s: Scope = "all") {
+  function go(v: View, s: Scope = "all", kind: Kind | "all" = "all") {
     view = v;
     scope = s;
-    if (v !== "items") query = "";
+    kindTab = kind;
+    if (v !== "items" && v !== "codes") query = "";
     bellOpen = newMenuOpen = false;
   }
-  const isNav = (v: View, s: Scope = "all") => view === v && (v !== "items" || scope === s);
+  const isNav = (v: View, s: Scope = "all", kind: Kind | "all" = "all") =>
+    view === v && (v !== "items" || (scope === s && kindTab === kind));
+  const kindCount = (k: Kind) => entries.filter((e) => e.kind === k).length;
+  const codeCount = $derived(entries.filter((e) => e.kind === "totp" || e.hasTotp).length);
 
   // ---------------------------------------------------------------- actions
 
@@ -155,7 +196,7 @@
     if (!detail) return;
     try {
       await api.copySecret(detail.id, field);
-      toast(`${label} copied · clears in 30 s`);
+      toast(`${label} copied · clears in ${status.clipboardClearSecs} s`);
     } catch (e) {
       handle(e);
     }
@@ -165,16 +206,39 @@
     const { field, label } = primaryCopy(e.kind);
     try {
       await api.copySecret(e.id, field);
-      toast(`${label} copied · clears in 30 s`);
+      toast(`${label} copied · clears in ${status.clipboardClearSecs} s`);
     } catch (err) {
       handle(err);
+    }
+  }
+
+  async function copyCode(id: string, label: string) {
+    try {
+      await api.copySecret(id, "code");
+      toast(`${label} copied · clears in ${status.clipboardClearSecs} s`);
+    } catch (e) {
+      handle(e);
+    }
+  }
+
+  async function runBreachCheck() {
+    breach.busy = true;
+    breach.error = null;
+    try {
+      breach.result = await api.breachCheck();
+      breach.at = Date.now();
+    } catch (e) {
+      if (e instanceof ApiError && e.kind === "locked") onLocked("expired");
+      else breach.error = (e as Error).message;
+    } finally {
+      breach.busy = false;
     }
   }
 
   async function copyText(value: string, label: string) {
     try {
       await api.copyText(value);
-      toast(`${label} copied · clears in 30 s`);
+      toast(`${label} copied · clears in ${status.clipboardClearSecs} s`);
     } catch (e) {
       handle(e);
     }
@@ -299,7 +363,7 @@
   }
 
   function onSearchInput() {
-    if (query.trim() && view !== "items") {
+    if (query.trim() && view !== "items" && view !== "codes") {
       view = "items";
       scope = "all";
     }
@@ -376,24 +440,33 @@
     };
   });
 
+  // Profiles are a developer tool; leaving developer mode leaves the page too.
+  $effect(() => {
+    if (!prefs.devMode && view === "profiles") go("home");
+  });
+
   const lockMinutes = $derived(Math.max(1, Math.round(status.autoLockSecs / 60)));
 </script>
 
 <svelte:window onkeydown={onGlobalKey} />
 
-{#snippet navItem(icon: IconName, label: string, active: boolean, onclick: () => void, badge = 0, title = "")}
+{#snippet navItem(icon: IconName, label: string, active: boolean, onclick: () => void, badge = 0, title = "", alert = false)}
   <button class="nav" class:active {onclick} {title} aria-current={active ? "page" : undefined}>
     <Icon name={icon} size={17} />
     <span class="label">{label}</span>
-    {#if badge}<span class="badge">{badge}</span>{/if}
+    {#if badge}<span class={alert ? "badge" : "count"}>{badge}</span>{/if}
   </button>
 {/snippet}
 
 {#snippet table(home: boolean)}
   <EntryTable
     entries={home ? recent : listed}
-    title={home ? "Your vault" : scopeTitle[scope]}
-    hint={home ? "Recently changed items. Click one to view, copy or edit it." : scopeHint[scope]}
+    title={home ? "Your vault" : scope === "all" && kindTab !== "all" ? kindInfo(kindTab).plural : scopeTitle[scope]}
+    hint={home
+      ? "Recently changed items. Click one to view, copy or edit it."
+      : scope === "all" && kindTab === "password"
+        ? "Your website logins. Group them by site or see them all in one list."
+        : scopeHint[scope]}
     bind:kind={kindTab}
     bind:tag={tagTab}
     limit={home ? 6 : null}
@@ -425,24 +498,46 @@
 
     <nav>
       {@render navItem("grid", "Home", isNav("home"), () => go("home"))}
-      {@render navItem("layers", "All items", isNav("items", "all"), () => go("items", "all"))}
+      <div class="nav-group">
+        {@render navItem("layers", "All items", isNav("items", "all"), () => go("items", "all"), entries.length)}
+        <button
+          class="expander"
+          class:open={typesOpen}
+          onclick={toggleTypes}
+          aria-expanded={typesOpen}
+          aria-label={typesOpen ? "Hide types" : "Show types"}
+        >
+          <Icon name="chevron-down" size={14} />
+        </button>
+      </div>
+      {#if typesOpen}
+        <div class="subnav">
+          {#each NAV_KINDS as k (k.kind)}
+            <button
+              class="nav sub"
+              class:active={isNav("items", "all", k.kind)}
+              onclick={() => go("items", "all", k.kind)}
+              aria-current={isNav("items", "all", k.kind) ? "page" : undefined}
+              title={k.plural}
+            >
+              <Icon name={k.icon} size={15} />
+              <span class="label">{k.plural}</span>
+              <span class="count">{kindCount(k.kind) || ""}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+      {@render navItem("smartphone", "2FA codes", isNav("codes"), () => go("codes"))}
       {@render navItem("star", "Favorites", isNav("items", "favorites"), () => go("items", "favorites"))}
-      {@render navItem("clock", "Expiring soon", isNav("items", "expiring"), () => go("items", "expiring"), count("expiring"))}
-      {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
+      {@render navItem("clock", "Expiring soon", isNav("items", "expiring"), () => go("items", "expiring"), count("expiring"), "", true)}
+      {#if prefs.devMode}
+        {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
+      {/if}
       {@render navItem("shield", "Security", isNav("security"), () => go("security"))}
       <div class="sep"></div>
       {@render navItem("dice", "Generator", false, () => (showGenerator = true), 0, "Ctrl+G")}
-      {@render navItem("settings", "Settings", false, () => (settings = { backup: false }))}
+      {@render navItem("settings", "Settings", isNav("settings"), () => go("settings"))}
     </nav>
-
-    <div class="promo">
-      <span class="tile raised round" style:--c="var(--warn)"><Icon name="crown" size={15} /></span>
-      <p class="promo-title">Back up your vault</p>
-      <p class="promo-text">Keep an encrypted copy somewhere safe, like a USB stick.</p>
-      <button class="btn soft pill small" onclick={() => (settings = { backup: true })}>
-        Back up <Icon name="arrow-right" size={13} />
-      </button>
-    </div>
 
     <div class="me">
       <span class="me-avatar"><Icon name="user" size={16} /></span>
@@ -546,6 +641,8 @@
         <Dashboard
           {entries}
           {report}
+          {breach}
+          onBreachCheck={runBreachCheck}
           table={homeTable}
           onOpen={open}
           onNew={startNew}
@@ -554,9 +651,30 @@
           onShowItems={(s) => go("items", s)}
           onShowSecurity={() => go("security")}
           onShowProfiles={() => go("profiles")}
+          devMode={prefs.devMode}
         />
       {:else if view === "items"}
         {@render table(false)}
+      {:else if view === "codes"}
+        <AuthenticatorView
+          {entries}
+          {query}
+          onCopy={copyCode}
+          onOpen={open}
+          onNew={() => startNew("totp")}
+          onError={handle}
+          clearSecs={status.clipboardClearSecs}
+        />
+      {:else if view === "settings"}
+        <Settings
+          {status}
+          {entries}
+          bind:tab={settingsTab}
+          onCopyText={copyText}
+          onError={handle}
+          onImport={() => (showImport = true)}
+          {onStatusChanged}
+        />
       {:else if view === "profiles"}
         <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
       {:else}
@@ -600,20 +718,6 @@
   <Modal title="Password generator" onClose={() => (showGenerator = false)} width={460}>
     <Generator onCopy={(v) => copyText(v, "Password")} />
   </Modal>
-{/if}
-
-{#if settings}
-  <Settings
-    {status}
-    startBackup={settings.backup}
-    onClose={() => (settings = null)}
-    onCopyText={copyText}
-    onError={handle}
-    onImport={() => {
-      settings = null;
-      showImport = true;
-    }}
-  />
 {/if}
 
 {#if showImport}
@@ -742,28 +846,62 @@
     white-space: nowrap;
   }
 
-  .promo {
-    display: grid;
-    justify-items: start;
-    gap: 4px;
-    margin: 12px 0 12px;
-    padding: 16px;
-    border: 1px solid var(--glass-edge);
-    border-radius: var(--radius-lg);
-    background:
-      radial-gradient(120px 90px at 100% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%),
-      color-mix(in srgb, var(--surface) 90%, transparent);
-    box-shadow: var(--card-shadow);
-  }
-  .promo-title {
-    margin: 8px 0 0;
-    font-weight: 650;
-    font-size: 13.5px;
-  }
-  .promo-text {
-    margin: 0 0 8px;
+  .nav .count {
     color: var(--muted);
     font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+  .nav.active .count {
+    color: var(--accent);
+  }
+  .nav-group {
+    position: relative;
+  }
+  .nav-group .nav {
+    padding-right: 40px;
+  }
+  .expander {
+    position: absolute;
+    top: 50%;
+    right: 6px;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted);
+    transform: translateY(-50%) rotate(-90deg);
+    cursor: pointer;
+    transition:
+      transform var(--speed) var(--ease),
+      background var(--speed) var(--ease);
+  }
+  .expander.open {
+    transform: translateY(-50%);
+  }
+  .expander:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .subnav {
+    position: relative;
+    display: grid;
+    gap: 2px;
+    margin: 0 0 4px 22px;
+    padding-left: 12px;
+    border-left: 1px solid var(--border);
+  }
+  .nav.sub {
+    height: 34px;
+    padding: 0 10px;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .me {
+    margin-top: 12px;
   }
   .me {
     display: flex;
@@ -976,13 +1114,13 @@
     color: var(--text-2);
   }
 
-  /* Short windows: the nav needs the room more than the backup nudge. */
+  /* Short windows: tighter nav rows. */
   @media (max-height: 800px) {
-    .promo {
-      display: none;
-    }
     .nav {
       height: 38px;
+    }
+    .nav.sub {
+      height: 32px;
     }
   }
 
@@ -1002,10 +1140,19 @@
     }
     .brand-text,
     .nav .label,
-    .promo,
+    .nav .count,
+    .expander,
     .me-text,
     .me-avatar {
       display: none;
+    }
+    .subnav {
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+    .nav-group .nav {
+      padding-right: 0;
     }
     .nav {
       position: relative;

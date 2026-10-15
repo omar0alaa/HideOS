@@ -255,17 +255,25 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
             fs::create_dir_all(dir).map_err(|e| CommandError::Failed(e.to_string()))?;
         }
         fs::write(&file, serde_json::to_vec_pretty(&blob).unwrap_or_default())
-            .map_err(|e| CommandError::Failed(format!("Couldn't save: {e}")))
+            .map_err(|e| CommandError::Failed(format!("Couldn't save: {e}")))?;
+        // Only one quick-unlock method at a time.
+        crate::pin::turn_off(&app);
+        Ok(())
     })
     .await
+}
+
+/// Removes the Hello wrap and its key. Blocks briefly; call off the main thread.
+pub(crate) fn turn_off(app: &AppHandle) {
+    remove_blob(app);
+    let _ =
+        KeyCredentialManager::DeleteAsync(&HSTRING::from(CREDENTIAL_NAME)).and_then(|op| op.join());
 }
 
 #[tauri::command]
 pub async fn hello_disable(app: AppHandle) -> CmdResult<()> {
     blocking(move || {
-        remove_blob(&app);
-        let _ = KeyCredentialManager::DeleteAsync(&HSTRING::from(CREDENTIAL_NAME))
-            .and_then(|op| op.join());
+        turn_off(&app);
         Ok(())
     })
     .await

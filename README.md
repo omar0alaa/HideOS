@@ -4,13 +4,16 @@ A local-first encrypted vault for passwords, API keys (Claude, OpenAI, …), tok
 
 - **Encryption:** Argon2id → XChaCha20-Poly1305, with a random vault key wrapped by your master password
 - **No server:** the vault is a single file at `%APPDATA%\HideOS\vault.hide` (override with `HIDE_VAULT`)
-- **Clipboard:** copied secrets clear after 30 s and stay out of Windows clipboard history
+- **Clipboard:** copied secrets clear after 30 s (adjustable) and stay out of Windows clipboard history
 - **Quick search:** press **Ctrl+Shift+Space** anywhere to search and copy without opening the app (configurable)
-- **2FA codes:** stores TOTP secrets and shows live codes; import them by pasting a QR screenshot
-- **Windows Hello:** optionally unlock with PIN, fingerprint or face (master password again every 14 days)
+- **2FA codes:** stores TOTP secrets and shows live codes on their own tab, like an authenticator app; import them by pasting a QR screenshot
+- **Quick unlock:** optionally unlock with a 6-digit PIN (master password again every 3 days) or Windows Hello (every 14 days)
+- **System tray:** closing the window keeps HideOS running in the tray, so the CLI and quick search keep working
 - **Security checks:** weak, reused and old passwords, keys due for rotation, expiry reminders, breach checks and "does this key still work?"
 - **More than one value per entry:** credentials that come in pairs, like an OAuth client ID and client secret, live in one entry
+- **Logins by website:** list logins flat or grouped by site
 - **Themes:** light, dark or follow Windows, with five colour presets each
+- **Developer mode:** profiles and the CLI settings stay hidden until you turn it on
 
 See [PLAN.md](PLAN.md) for the roadmap.
 
@@ -125,7 +128,16 @@ hide scan --staged           # ...in staged changes; exits 1 on a hit, so it wor
 hide scan --match-vault      # also find your exact vault secrets, not just known key formats
 ```
 
-Mark a deliberate fixture with `hide:allow` on the same line to skip it. Key checks with GitHub and GitLab also save the token's real expiry date. The desktop app has the same report under **Security** and sends Windows notifications 14, 7 and 1 days before something expires.
+Mark a deliberate fixture with `hide:allow` on the same line to skip it.
+
+Key checks ask each provider a cheap, read-only question at a fixed HTTPS address, so a key is only ever sent to the company that issued it. Supported providers:
+
+- **AI:** Anthropic, OpenAI, OpenRouter, Groq, Mistral, xAI, Google API keys (Gemini), DeepSeek, Together AI, Fireworks AI, Replicate, ElevenLabs, Cohere, Hugging Face
+- **Code and hosting:** GitHub, GitLab, npm, Vercel, Netlify, Render, Heroku, DigitalOcean, Cloudflare, Supabase, Sentry, CircleCI, AWS access keys
+- **Messaging and email:** Slack, Discord bots, Telegram bots, Twilio, SendGrid, Mailgun, Resend, Postmark
+- **Other:** Stripe, Notion, Linear, Dropbox, Google OAuth clients
+
+Credentials that come in parts are checked with the entry's companion field when it's there: *Client ID* for a Google OAuth client secret, *Account SID* for a Twilio auth token, and *Secret access key* (plus *Session token* for temporary `ASIA…` keys) for an AWS access key ID. Without it the check says which field to add and sends nothing. Key checks with GitHub and GitLab also save the token's real expiry date. The desktop app has the same report under **Security** and sends Windows notifications 14, 7 and 1 days before something expires.
 
 `hide env --profile p` prints variables as dotenv, PowerShell or JSON when a tool can't be wrapped in `hide run`.
 
@@ -144,6 +156,42 @@ pnpm --dir apps/desktop tauri build
 ```
 
 Running `pnpm --dir apps/desktop dev` in a regular browser loads a mock backend with sample data, which is handy for UI work. The mock is stripped from release builds.
+
+### Quick unlock: PIN or Windows Hello
+
+**Settings → Security → Quick unlock** picks one way to skip typing the master password: Off, a
+6-digit PIN, or Windows Hello. Turning one on turns the other off. The PIN works for 3 days after
+you last entered your master password; after that the app asks for the password once, and the PIN
+works again. Five wrong PINs in a row remove the PIN, so the master password is needed. PINs like
+`111111` or `123456` are turned down.
+
+A 6-digit PIN is only a million guesses, so it never protects the vault key on its own. The vault
+key is sealed under Argon2id(device secret ‖ PIN), where the device secret is 32 random bytes
+encrypted with Windows DPAPI for your Windows account. `%LOCALAPPDATA%\com.hideos.desktop\pin.json`
+copied to another PC or account is useless. The wrong-PIN count and the password date sit in a
+second sealed part (keyed from the device secret alone), so editing the file breaks it. Malware
+already running as you can ask DPAPI for the device secret and then try PINs offline, so a PIN is
+weaker than the master password against that; turn quick unlock off if that worries you.
+
+### System tray
+
+Closing the main window hides it to the tray (the first time, a notification says so). Click the
+tray icon to show or hide the window; its menu has **Open HideOS**, **Quick search**, **Lock** and
+**Quit HideOS**. A CLI approval request brings the window back. To quit on close instead, turn off
+**Settings → General → Keep running in the system tray when closed**.
+
+### Settings
+
+Settings is a page with tabs: **General** (tray, quick search shortcut, vault file), **Appearance**,
+**Security** (quick unlock, auto-lock after 1 minute to 1 hour, clipboard clearing after 10 seconds
+to 2 minutes, master password), **Backup & import**, **Developer** and **About**. Timeouts are saved
+in `settings.json` in the app's config folder, next to the quick search shortcut.
+
+### Developer mode
+
+Profiles, the `hide` CLI status and trusted project files are for developers, so they're hidden
+until **Settings → Developer → Developer mode** is on. Everything keeps working while it's off:
+the CLI and `hide run` don't depend on it.
 
 ### Themes
 

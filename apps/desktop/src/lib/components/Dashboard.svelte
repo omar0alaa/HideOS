@@ -6,6 +6,7 @@
     KINDS,
     kindInfo,
     relativeTime,
+    type BreachResult,
     type EntrySummary,
     type HealthReport,
     type IconName,
@@ -16,6 +17,8 @@
   let {
     entries,
     report,
+    breach,
+    onBreachCheck,
     table,
     onOpen,
     onNew,
@@ -24,9 +27,13 @@
     onShowItems,
     onShowSecurity,
     onShowProfiles,
+    devMode,
   }: {
     entries: EntrySummary[];
     report: HealthReport | null;
+    /** The last Have I Been Pwned check this session, run from here or the card. */
+    breach: { result: BreachResult | null; at: number | null; busy: boolean; error: string | null };
+    onBreachCheck: () => void;
     /** The entries table, rendered in the main column. */
     table: Snippet;
     onOpen: (id: string) => void;
@@ -36,6 +43,8 @@
     onShowItems: (scope: "all" | "expiring") => void;
     onShowSecurity: () => void;
     onShowProfiles: () => void;
+    /** Shows the CLI-facing bits (profiles, the terminal tip). */
+    devMode: boolean;
   } = $props();
 
   const hour = new Date().getHours();
@@ -45,6 +54,7 @@
   const changedThisWeek = $derived(entries.filter((e) => Date.now() - new Date(e.updated).getTime() < WEEK).length);
   const keys = $derived(entries.filter((e) => e.kind === "api_key" || e.kind === "token"));
   const keysWithEnv = $derived(keys.filter((e) => e.envVar).length);
+  const providers = $derived(new Set(keys.map((e) => e.provider).filter(Boolean)).size);
   const due = $derived(
     entries.filter((e) => {
       const d = daysUntil(e.expiresAt);
@@ -115,6 +125,16 @@
       .filter((k) => k.n > 0)
       .sort((a, b) => b.n - a.n),
   );
+
+  const logins = $derived(entries.filter((e) => e.kind === "password").length);
+
+  // Re-render the "checked 2 minutes ago" line now and then.
+  let tick = $state(0);
+  $effect(() => {
+    const t = setInterval(() => tick++, 30_000);
+    return () => clearInterval(t);
+  });
+  const checkedAgo = $derived((void tick, breach.at ? relativeTime(new Date(breach.at).toISOString()) : ""));
 
   const recent = $derived([...entries].sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, 4));
 
@@ -200,9 +220,13 @@
         "key",
         "API keys & tokens",
         String(keys.length),
-        keys.length ? `${keysWithEnv} ready for hide run` : "None yet",
-        keysWithEnv ? "ok" : "muted",
-        onShowProfiles,
+        !keys.length
+          ? "None yet"
+          : devMode
+            ? `${keysWithEnv} ready for hide run`
+            : `From ${providers} provider${providers === 1 ? "" : "s"}`,
+        keys.length && (!devMode || keysWithEnv) ? "ok" : "muted",
+        devMode ? onShowProfiles : () => onShowItems("all"),
       )}
       {@render stat("shield", "Health score", score === null ? "–" : `${score}`, scoreWord, scoreTone, onShowSecurity)}
       {@render stat(
@@ -342,17 +366,78 @@
       </section>
     {/if}
 
-    <section class="glass widget promo">
-      <span class="tile raised round promo-icon" style:--c="var(--warn)"><Icon name="crown" size={15} /></span>
-      <span class="promo-trend"><Icon name="trending" size={30} /></span>
-      <h2 class="card-title">Check for breaches</h2>
-      <p>See whether any of your passwords show up in known data breaches. Only a 5-character hash prefix leaves your PC.</p>
-      <button class="btn primary pill small" onclick={onShowSecurity}>Run a check <Icon name="arrow-right" size={13} /></button>
-      <span class="orb" aria-hidden="true"><Icon name="sparkles" size={22} /></span>
+    <section class="glass widget breach">
+      <header>
+        <h2 class="card-title">Password breaches</h2>
+        <button class="link" onclick={onShowSecurity}>Security <Icon name="arrow-right" size={13} /></button>
+      </header>
+
+      {#if breach.busy}
+        <div class="b-state">
+          <span class="tile raised round xl spin-wrap"><span class="spinner" aria-hidden="true"></span></span>
+          <div>
+            <p class="b-title">Checking {logins} password{logins === 1 ? "" : "s"}…</p>
+            <p class="b-sub">Asking Have I Been Pwned, one hash prefix at a time.</p>
+          </div>
+        </div>
+      {:else if breach.error}
+        <div class="b-state">
+          <span class="tile raised round xl" style:--c="var(--danger)"><Icon name="alert" size={18} /></span>
+          <div>
+            <p class="b-title">Couldn't check</p>
+            <p class="b-sub">{breach.error}</p>
+          </div>
+        </div>
+      {:else if breach.result && breach.result.breached.length === 0}
+        <div class="b-state">
+          <span class="tile raised round xl" style:--c="var(--ok)"><Icon name="check" size={18} /></span>
+          <div>
+            <p class="b-title">No known breaches</p>
+            <p class="b-sub">
+              {breach.result.checked} password{breach.result.checked === 1 ? "" : "s"} checked {checkedAgo}.
+            </p>
+          </div>
+        </div>
+      {:else if breach.result}
+        <div class="b-state">
+          <span class="tile raised round xl" style:--c="var(--danger)"><Icon name="alert" size={18} /></span>
+          <div>
+            <p class="b-title danger">
+              {breach.result.breached.length} password{breach.result.breached.length === 1 ? "" : "s"} found in breaches
+            </p>
+            <p class="b-sub">Change {breach.result.breached.length === 1 ? "it" : "them"} now. Checked {checkedAgo}.</p>
+          </div>
+        </div>
+        <ul class="b-list">
+          {#each breach.result.breached as b (b.entryId)}
+            <li>
+              <button onclick={() => onOpen(b.entryId)}>
+                <span class="b-name">{b.title}</span>
+                <span class="b-count">seen {b.count.toLocaleString()}×</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="b-intro">
+          {#if logins}
+            See whether any of your {logins} login password{logins === 1 ? "" : "s"} appear in known data breaches. Only
+            the first 5 characters of each password's hash leave your PC.
+          {:else}
+            Add a login and HideOS can check its password against known data breaches.
+          {/if}
+        </p>
+      {/if}
+
+      <button class="btn small pill b-btn" class:primary={!breach.result} onclick={onBreachCheck} disabled={breach.busy || logins === 0}>
+        <Icon name="refresh" size={13} />
+        {breach.busy ? "Checking…" : breach.result || breach.error ? "Check again" : "Check now"}
+      </button>
     </section>
   </aside>
 
   <!-- Footer banner -->
+  {#if devMode}
   <section class="glass banner">
     <span class="tile raised round banner-logo"><Icon name="terminal" size={22} /></span>
     <div class="banner-text">
@@ -364,6 +449,7 @@
     </div>
     <button class="btn soft pill" onclick={onShowProfiles}>Set up a profile <Icon name="arrow-right" size={13} /></button>
   </section>
+  {/if}
 </div>
 </div>
 
@@ -735,45 +821,81 @@
     height: 6px;
   }
 
-  /* Promo */
-  .promo {
-    position: relative;
-    overflow: hidden;
+  /* Breach check */
+  .breach {
     display: grid;
-    justify-items: start;
-    gap: 6px;
-    background:
-      radial-gradient(160px 140px at 92% 92%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%),
-      linear-gradient(160deg, var(--glass), color-mix(in srgb, var(--accent-soft) 85%, transparent));
+    gap: 12px;
   }
-  .promo-icon {
-    margin-bottom: 6px;
+  .b-state {
+    display: flex;
+    align-items: center;
+    gap: 12px;
   }
-  .promo-trend {
-    position: absolute;
-    top: 16px;
-    right: 18px;
-    color: var(--accent);
+  .b-title {
+    margin: 0;
+    font-weight: 650;
+    font-size: 13.5px;
   }
-  .promo p {
-    margin: 0 0 10px;
-    color: var(--text-2);
+  .b-title.danger {
+    color: var(--danger);
+  }
+  .b-sub,
+  .b-intro {
+    margin: 2px 0 0;
+    color: var(--muted);
     font-size: 12.5px;
-    max-width: 92%;
   }
-  .orb {
-    position: absolute;
-    right: 16px;
-    bottom: 14px;
+  .b-intro {
+    margin: 0;
+    color: var(--text-2);
+  }
+  .b-list {
     display: grid;
-    place-items: center;
-    width: 50px;
-    height: 50px;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .b-list button {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--danger-soft);
+    color: var(--text);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .b-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .b-count {
+    flex: none;
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .b-btn {
+    justify-self: start;
+  }
+  .spinner {
+    width: 18px;
+    height: 18px;
+    border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+    border-top-color: var(--accent);
     border-radius: 50%;
-    color: color-mix(in srgb, var(--accent) 70%, var(--surface));
-    background: radial-gradient(circle at 35% 30%, var(--surface), color-mix(in srgb, var(--accent) 22%, var(--surface)));
-    box-shadow: var(--glow);
-    opacity: 0.9;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   /* Donut */
