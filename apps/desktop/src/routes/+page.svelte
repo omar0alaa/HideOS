@@ -1,9 +1,21 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, windowLabel, type ApprovalRequest, type Decision, type Status } from "$lib/api";
+  import {
+    api,
+    windowLabel,
+    type ApprovalRequest,
+    type Decision,
+    type DevicePairRequest,
+    type PairRequest,
+    type Status,
+  } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
+  import { loadPlatform, platform } from "$lib/platform.svelte";
   import Approval from "$lib/components/Approval.svelte";
+  import PairBrowser from "$lib/components/PairBrowser.svelte";
+  import PairDevice from "$lib/components/PairDevice.svelte";
   import Palette from "$lib/components/Palette.svelte";
+  import ScanOverlay from "$lib/components/ScanOverlay.svelte";
   import Unlock from "$lib/components/Unlock.svelte";
   import VaultView from "$lib/components/VaultView.svelte";
   import Toasts from "$lib/components/Toasts.svelte";
@@ -13,6 +25,10 @@
   let status = $state<Status | null>(null);
   let notice = $state<string | null>(null);
   let requests = $state<ApprovalRequest[]>([]);
+  /** A browser extension asking to pair; works locked or unlocked. */
+  let pairing = $state<PairRequest | null>(null);
+  /** A phone that scanned the pairing QR code; works locked or unlocked. */
+  let devicePairing = $state<DevicePairRequest | null>(null);
 
   async function refreshStatus() {
     status = await api.status();
@@ -41,19 +57,63 @@
     }
   }
 
+  async function decidePair(approve: boolean) {
+    const current = pairing;
+    if (!current) return;
+    pairing = null;
+    try {
+      await api.browserPairDecision(current.requestId, approve);
+      if (approve) toast(`Paired ${current.browser}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
+  async function decideDevicePair(approve: boolean) {
+    const current = devicePairing;
+    if (!current) return;
+    devicePairing = null;
+    try {
+      await api.syncPairDecision(current.requestId, approve);
+      if (approve) toast(`Paired ${current.name}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
   onMount(() => {
     let offs: (() => void)[] = [];
-    windowLabel().then((l) => {
+    let gone = false;
+    // Knowing the platform first keeps the phone from calling desktop-only commands.
+    Promise.all([windowLabel(), loadPlatform()]).then(([l]) => {
+      if (gone) return;
       label = l;
       if (l === "main") offs = startMain();
     });
-    return () => offs.forEach((off) => off());
+    return () => {
+      gone = true;
+      offs.forEach((off) => off());
+    };
   });
 
   function startMain() {
     refreshStatus();
+    // The phone has no CLI agent, browser extension or phones of its own to pair.
+    if (platform.mobile)
+      return [
+        api.onLocked((reason) => locked(reason === "manual" ? "manual" : "idle")),
+        // Unlocked in Android's autofill screen while this sat on the unlock screen.
+        api.onUnlocked(() => {
+          if (status && !status.unlocked) {
+            notice = null;
+            refreshStatus();
+          }
+        }),
+      ];
     // Pick up anything that arrived before this page loaded.
     api.agentRequests().then((pending) => (requests = pending)).catch(() => {});
+    api.browserPairPending().then((p) => (pairing = p)).catch(() => {});
+    api.syncPairPending().then((p) => (devicePairing = p)).catch(() => {});
     return [
       // The tray's Lock sends "manual"; auto-lock sends anything else.
       api.onLocked((reason) => locked(reason === "manual" ? "manual" : "idle")),
@@ -62,6 +122,14 @@
       }),
       // Timed out, or answered elsewhere.
       api.onAgentRequestDone((id) => (requests = requests.filter((r) => r.id !== id))),
+      api.onBrowserPairRequest((r) => (pairing = r)),
+      api.onBrowserPairDone((id) => {
+        if (pairing?.requestId === id) pairing = null;
+      }),
+      api.onDevicePairRequest((r) => (devicePairing = r)),
+      api.onDevicePairDone((id) => {
+        if (devicePairing?.requestId === id) devicePairing = null;
+      }),
     ];
   }
 </script>
@@ -85,6 +153,15 @@
   {#key requests[0].id}
     <Approval request={requests[0]} queued={requests.length - 1} onDecide={decide} />
   {/key}
+{:else if label === "main" && status && pairing}
+  {#key pairing.requestId}
+    <PairBrowser request={pairing} onDecide={decidePair} />
+  {/key}
+{:else if label === "main" && status && devicePairing}
+  {#key devicePairing.requestId}
+    <PairDevice request={devicePairing} onDecide={decideDevicePair} />
+  {/key}
 {/if}
 
 <Toasts />
+<ScanOverlay />

@@ -1062,6 +1062,119 @@ textarea.input {
 }
 
 /* -----------------------------------------------------------------------------
+   Phones (and windows narrower than 720px)
+
+   The same breakpoint is used everywhere: `@media (max-width: 719.98px)` in CSS
+   and `viewport.narrow` from $lib/platform.svelte.ts in script. Everything
+   here only applies below it, so the desktop layout is untouched. The Android
+   app draws edge to edge: headers pad by the top inset, bottom bars and
+   sheets by the bottom inset. Touch targets are at least 44px.
+   -------------------------------------------------------------------------- */
+:root {
+  /* Height of the bottom navigation, without the bottom inset. */
+  --tabbar-h: 68px;
+}
+@media (max-width: 719.98px) {
+  html,
+  body {
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .glass {
+    border-radius: var(--radius-lg);
+  }
+  .btn,
+  .btn.small {
+    height: 44px;
+  }
+  .btn.small {
+    padding: 0 14px;
+  }
+  .btn.big {
+    height: 48px;
+  }
+  .icon-btn,
+  .round-btn.sm {
+    width: 44px;
+    height: 44px;
+  }
+  .round-btn.sm {
+    background: transparent;
+    border-color: transparent;
+  }
+  .link {
+    min-height: 32px;
+  }
+  /* 16px keeps the webview from zooming in on focus. */
+  .input,
+  textarea.input,
+  select.input {
+    min-height: 46px;
+    font-size: 16px;
+  }
+  .mono.input {
+    font-size: 15px;
+  }
+  .check {
+    min-height: 44px;
+  }
+  .check input {
+    width: 20px;
+    height: 20px;
+  }
+  .setting {
+    flex-wrap: wrap;
+    padding: 14px 0;
+  }
+  /* A row's buttons or picker go under its text, at full width. */
+  .setting > :is(.btn, .buttons, select) {
+    flex: 1 1 100%;
+  }
+  .setting:has(> .tile) > :is(.btn, .buttons, select) {
+    margin-left: 48px;
+  }
+  .setting > .buttons > .btn {
+    flex: 1;
+  }
+  .switch {
+    width: 50px;
+    height: 30px;
+  }
+  .switch::after {
+    width: 24px;
+    height: 24px;
+  }
+  .switch:checked::after {
+    transform: translateX(20px);
+  }
+  .pill-tab {
+    height: 40px;
+  }
+}
+/* Scanning a QR code on the phone: the camera runs behind the webview, so
+   every background goes transparent and only ScanOverlay.svelte is drawn
+   (modal backdrops and sheets included). Set by $lib/scan.svelte.ts. */
+html.scanning,
+html.scanning body {
+  background: transparent !important;
+}
+html.scanning body * {
+  visibility: hidden;
+}
+html.scanning .scan-overlay,
+html.scanning .scan-overlay * {
+  visibility: visible;
+}
+
+/* Touch screens have no hover: don't leave things lifted after a tap. */
+@media (hover: none) {
+  .round-btn:hover,
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* -----------------------------------------------------------------------------
    Reduced motion
    -------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {

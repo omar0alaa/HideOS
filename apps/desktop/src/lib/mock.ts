@@ -20,7 +20,8 @@ interface MockEntry extends Omit<EntryDetail, "fields"> {
 const day = 86_400_000;
 const iso = (offsetDays: number) => new Date(Date.now() + offsetDays * day).toISOString();
 
-let exists = true;
+// `?novault` starts with no vault (the create screen).
+let exists = !new URLSearchParams(globalThis.location?.search ?? "").has("novault");
 let hotkey = "ctrl+shift+space";
 let helloEnrolled = true;
 // `?unlocked` starts unlocked, handy for previewing the palette (`?palette&unlocked`).
@@ -60,6 +61,7 @@ let clipboardClearSecs = 30;
 const entries: MockEntry[] = [
   make({ title: "Claude API", kind: "api_key", secret: "sk-ant-api03-mock-key", provider: "anthropic", envVar: "ANTHROPIC_API_KEY", tags: ["dev", "ai"], favorite: true, lastUsed: iso(-1) }),
   make({ title: "GitHub PAT", kind: "token", secret: "ghp_mockmockmockmock", provider: "github", envVar: "GITHUB_TOKEN", scopes: ["repo", "workflow"], tags: ["dev"], expiresAt: iso(6), historyCount: 2 }),
+  make({ title: "Claude (work laptop)", kind: "api_key", secret: "sk-ant-api03-mock-key", provider: "anthropic", envVar: "ANTHROPIC_API_KEY", tags: ["ai"] }),
   make({ title: "OpenAI", kind: "api_key", secret: "sk-proj-mock", provider: "openai", envVar: "OPENAI_API_KEY", tags: ["ai"] }),
   make({ title: "Personal email", kind: "password", secret: "correct-horse-battery", username: "omar@example.com", urls: ["https://mail.example.com"], favorite: true, hasNotes: true, notes: "Recovery phone ends in 42", hasTotp: true }),
   make({ title: "Work email", kind: "password", secret: "Tr0ub4dor&3-work", username: "omar@work.example.com", urls: ["https://mail.example.com"], tags: ["work"] }),
@@ -154,6 +156,17 @@ let nextRequest = 1;
     emit("agent-request", r);
   },
 };
+
+/** API keys and tokens grouped by their (trimmed) secret. */
+function keyGroups() {
+  const groups = new Map<string, { id: string; title: string; kind: Kind }[]>();
+  for (const e of entries) {
+    if (e.kind !== "api_key" && e.kind !== "token") continue;
+    const k = e.secret.trim();
+    groups.set(k, [...(groups.get(k) ?? []), { id: e.id, title: e.title, kind: e.kind }]);
+  }
+  return [...groups.values()];
+}
 
 function siteOf(e: MockEntry): string | null {
   if (e.kind !== "password") return null;
@@ -310,6 +323,14 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "scan_qr_from_clipboard":
       await sleep(300);
       return { uri: "otpauth://totp/Example:you?secret=JBSWY3DPEHPK3PXP&issuer=Example", issuer: "Example", account: "you" };
+    case "find_duplicate_key": {
+      needUnlocked();
+      const s = String(args.secret ?? "").trim();
+      if (!s) return [];
+      return entries
+        .filter((e) => (e.kind === "api_key" || e.kind === "token") && e.id !== args.exclude && e.secret.trim() === s)
+        .map((e) => ({ id: e.id, title: e.title, kind: e.kind }));
+    }
     case "health_report": {
       needUnlocked();
       const ref = (t: string) => {
@@ -321,6 +342,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
         score: 64,
         weak: [{ entry: ref("Bank"), score: 2, warning: "Short keyboard patterns are easy to guess." }],
         reused: [],
+        duplicateKeys: keyGroups().filter((g) => g.length > 1),
         oldPasswords: [{ entry: ref("Personal email"), ageDays: 412 }],
         keysToRotate: [{ entry: ref("OpenAI"), ageDays: 131 }],
         expired: [{ entry: ref("Old staging token"), expiresAt: iso(-10), daysLeft: -10 }],
@@ -492,6 +514,50 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "get_close_to_tray":
     case "set_close_to_tray":
       return mockPinTray(cmd, args, needUnlocked);
+    // --- Apple & Google passwords ---
+    case "export_password_csv":
+    case "shred_password_csv":
+      return mockPasswordCsv(cmd, args, needUnlocked);
+    // --- Browser extension ---
+    case "browser_status":
+    case "browser_repair":
+    case "browser_paired":
+    case "browser_revoke":
+    case "browser_set_enabled":
+    case "browser_pair_pending":
+    case "browser_pair_decision":
+      return mockBrowser(cmd, args);
+    // --- Sync with phones ---
+    case "sync_status":
+    case "sync_set_enabled":
+    case "sync_set_port":
+    case "sync_pair_start":
+    case "sync_pair_cancel":
+    case "sync_pair_pending":
+    case "sync_pair_decision":
+    case "sync_devices":
+    case "sync_device_rename":
+    case "sync_device_revoke":
+      return mockSync(cmd, args, needUnlocked);
+    // --- Android ---
+    case "platform_info":
+    case "fingerprint_status":
+    case "fingerprint_enable":
+    case "fingerprint_disable":
+    case "fingerprint_unlock":
+    case "autofill_status":
+    case "autofill_enable":
+    case "autofill_disable":
+    case "parse_totp_qr":
+    case "phone_sync_status":
+    case "phone_pair_preview":
+    case "phone_pair":
+    case "phone_pair_finish":
+    case "phone_pair_abandon":
+    case "phone_sync_now":
+    case "phone_unpair":
+    case "phone_set_address":
+      return mockAndroid(cmd, args, needUnlocked);
     default:
       throw new Error(`mock: unknown command ${cmd}`);
   }
@@ -542,6 +608,7 @@ async function mockPinTray(cmd: string, args: Record<string, unknown>, needUnloc
       pinFailures = 0;
       pinEnrolled = true;
       helloEnrolled = false; // only one quick-unlock method at a time
+      fpEnrolled = false;
       return;
     }
     case "pin_disable":
@@ -574,3 +641,434 @@ async function mockPinTray(cmd: string, args: Record<string, unknown>, needUnloc
   }
 }
 // --- end PIN unlock and close-to-tray ---
+
+// --- Apple & Google passwords ---
+let mockExportedCsv: string | null = null;
+
+async function mockPasswordCsv(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  switch (cmd) {
+    case "export_password_csv": {
+      needUnlocked();
+      if (args.password !== master) return fail("wrongPassword", "Wrong master password.");
+      await sleep(500);
+      const name = args.format === "apple" ? "hideos-for-apple.csv" : "hideos-for-google.csv";
+      mockExportedCsv = name;
+      const logins = entries.filter((e) => e.kind === "password");
+      return {
+        path: `C:\\Users\\you\\Downloads\\${name}`,
+        name,
+        stats: {
+          logins: logins.length,
+          rows: logins.length + 1,
+          withoutUrl: 1,
+          totpLeftOut: args.format === "google" ? 1 : 0,
+          fieldsLeftOut: 0,
+          notLogins: entries.length - logins.length,
+        },
+      };
+    }
+    case "shred_password_csv":
+      if (!mockExportedCsv) return fail("invalid", "Nothing to delete.");
+      mockExportedCsv = null;
+      return;
+  }
+}
+// --- end Apple & Google passwords ---
+
+// --- Browser extension ---
+// `?pair` shows a pairing request a moment after load; `__hideosMock.pair()`
+// shows another. `?unregistered` starts with the browsers not registered and
+// no native host, `?noext` without a bundled extension folder.
+let browserEnabled = true;
+let browserRegistered = !mockParams.has("unregistered");
+let pendingPair: { requestId: number; browser: string; code: string; origin: string } | null = null;
+let nextPair = 1;
+const pairedBrowsers = [
+  { id: crypto.randomUUID(), name: "Chrome", origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/", pairedAt: iso(-12), lastUsedAt: iso(-0.02) },
+  { id: crypto.randomUUID(), name: "Firefox", origin: "firefox:hideos@omar0alaa.github.io", pairedAt: iso(-3), lastUsedAt: null as string | null },
+];
+
+function mockPairRequest(browser = "Chrome") {
+  pendingPair = {
+    requestId: nextPair++,
+    browser,
+    code: String(randomInt(1_000_000)).padStart(6, "0"),
+    origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/",
+  };
+  emit("browser-pair-request", pendingPair);
+}
+((globalThis as unknown as Record<string, Record<string, unknown>>).__hideosMock).pair = mockPairRequest;
+if (mockParams.has("pair")) setTimeout(() => mockPairRequest(), 600);
+
+function mockBrowserStatus() {
+  const dir = "C:\\Users\\you\\AppData\\Local\\HideOS\\native-messaging";
+  const browsers = [
+    { id: "chrome", name: "Chrome and Opera", key: "Google\\Chrome", file: "com.hideos.native.json" },
+    { id: "edge", name: "Microsoft Edge", key: "Microsoft\\Edge", file: "com.hideos.native.json" },
+    { id: "chromium", name: "Chromium", key: "Chromium", file: "com.hideos.native.json" },
+    { id: "firefox", name: "Firefox", key: "Mozilla", file: "com.hideos.native.firefox.json" },
+  ].map((b) => ({
+    id: b.id,
+    name: b.name,
+    registryKey: `HKEY_CURRENT_USER\\Software\\${b.key}\\NativeMessagingHosts\\com.hideos.native`,
+    manifestPath: `${dir}\\${b.file}`,
+    registered: browserRegistered,
+  }));
+  return {
+    enabled: browserEnabled,
+    hostPath: "C:\\Users\\you\\AppData\\Local\\HideOS\\hideos-native-host.exe",
+    hostFound: browserRegistered,
+    manifestDir: dir,
+    browsers,
+    extensionDir: mockParams.has("noext") ? null : "C:\\Users\\you\\AppData\\Local\\HideOS\\extension",
+    error: null,
+  };
+}
+
+async function mockBrowser(cmd: string, args: Record<string, unknown>): Promise<unknown> {
+  switch (cmd) {
+    case "browser_status":
+      return mockBrowserStatus();
+    case "browser_repair":
+      await sleep(400);
+      browserRegistered = true;
+      return mockBrowserStatus();
+    case "browser_paired":
+      return [...pairedBrowsers];
+    case "browser_revoke": {
+      const i = pairedBrowsers.findIndex((b) => b.id === args.id);
+      if (i >= 0) pairedBrowsers.splice(i, 1);
+      return;
+    }
+    case "browser_set_enabled":
+      browserEnabled = Boolean(args.enabled);
+      if (!browserEnabled && pendingPair) {
+        emit("browser-pair-done", pendingPair.requestId);
+        pendingPair = null;
+      }
+      return browserEnabled;
+    case "browser_pair_pending":
+      return pendingPair;
+    case "browser_pair_decision": {
+      if (!pendingPair || pendingPair.requestId !== args.requestId) return;
+      if (args.approve)
+        pairedBrowsers.push({ id: crypto.randomUUID(), name: pendingPair.browser, origin: pendingPair.origin, pairedAt: new Date().toISOString(), lastUsedAt: null });
+      emit("browser-pair-done", pendingPair.requestId);
+      pendingPair = null;
+      return;
+    }
+  }
+}
+// --- end Browser extension ---
+
+// --- Sync with phones ---
+// `?devicepair` shows a phone asking to pair a moment after load;
+// `__hideosMock.devicePair()` shows another and `__hideosMock.phoneSynced()`
+// fires a sync event. `?syncon` starts with sync on.
+let syncEnabled = mockParams.has("syncon") || mockParams.has("devicepair");
+let syncPort = 48217;
+let pendingDevicePair: {
+  requestId: number;
+  name: string;
+  fingerprint: string[];
+  desktopFingerprint: string[];
+  address: string;
+} | null = null;
+let nextDevicePair = 1;
+const desktopWords = ["glade", "spout", "ivory", "mango"];
+const pairedDevices = [
+  { id: crypto.randomUUID(), name: "Pixel 9", fingerprint: "acorn frisk tulip zoom", pairedAt: iso(-20), lastSyncAt: iso(-0.01) as string | null, lastAddress: "192.168.1.41:51022" as string | null },
+];
+
+function mockSyncStatus() {
+  return {
+    enabled: syncEnabled,
+    port: syncPort,
+    defaultPort: 48217,
+    listening: syncEnabled,
+    error: null,
+    address: syncEnabled ? `192.168.1.23:${syncPort}` : null,
+    fingerprint: desktopWords.join(" "),
+  };
+}
+
+/** A QR-looking pattern; the mock has no QR encoder. */
+function mockQrSvg() {
+  const n = 29;
+  let path = "";
+  for (let y = 0; y < n; y++)
+    for (let x = 0; x < n; x++) {
+      const finder = (x < 7 || x >= n - 7) && y < 7 || x < 7 && y >= n - 7;
+      const ring = finder && (x % (n - 7) === 0 || x % (n - 7) === 6 || y % (n - 7) === 0 || y % (n - 7) === 6 || (x % (n - 7) >= 2 && x % (n - 7) <= 4 && y % (n - 7) >= 2 && y % (n - 7) <= 4));
+      if (finder ? ring : (x * 7 + y * 13 + x * y) % 3 === 0) path += `M${x + 4} ${y + 4}h1v1h-1z`;
+    }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n + 8} ${n + 8}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path fill="#000" d="${path}"/></svg>`;
+}
+
+function mockDevicePair(name = "Pixel 9") {
+  syncEnabled = true;
+  pendingDevicePair = {
+    requestId: nextDevicePair++,
+    name,
+    fingerprint: ["tulip", "brook", "ample", "visor"],
+    desktopFingerprint: desktopWords,
+    address: "192.168.1.41",
+  };
+  emit("device-pair-code-used", null);
+  emit("device-pair-request", pendingDevicePair);
+}
+const mockGlobal = (globalThis as unknown as Record<string, Record<string, unknown>>).__hideosMock;
+mockGlobal.devicePair = mockDevicePair;
+mockGlobal.phoneSynced = () => emit("vault-synced", { device: "Pixel 9", changed: true, received: 1, deleted: 0 });
+if (mockParams.has("devicepair")) setTimeout(() => mockDevicePair(), 700);
+
+async function mockSync(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  switch (cmd) {
+    case "sync_status":
+      return mockSyncStatus();
+    case "sync_set_enabled":
+      syncEnabled = Boolean(args.enabled);
+      if (!syncEnabled && pendingDevicePair) {
+        emit("device-pair-done", pendingDevicePair.requestId);
+        pendingDevicePair = null;
+      }
+      return mockSyncStatus();
+    case "sync_set_port": {
+      const port = Number(args.port);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return fail("invalid", "Pick a port from 1024 to 65535.");
+      syncPort = port;
+      return mockSyncStatus();
+    }
+    case "sync_pair_start":
+      needUnlocked();
+      syncEnabled = true;
+      await sleep(250);
+      return {
+        svg: mockQrSvg(),
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        secondsLeft: 300,
+        address: `192.168.1.23:${syncPort}`,
+        desktopName: "OMAR-PC",
+        fingerprint: desktopWords.join(" "),
+      };
+    case "sync_pair_cancel":
+      return;
+    case "sync_pair_pending":
+      return pendingDevicePair;
+    case "sync_pair_decision": {
+      if (!pendingDevicePair || pendingDevicePair.requestId !== args.requestId) return;
+      if (args.approve)
+        pairedDevices.push({
+          id: crypto.randomUUID(),
+          name: pendingDevicePair.name,
+          fingerprint: pendingDevicePair.fingerprint.join(" "),
+          pairedAt: new Date().toISOString(),
+          lastSyncAt: new Date().toISOString(),
+          lastAddress: `${pendingDevicePair.address}:50311`,
+        });
+      emit("device-pair-done", pendingDevicePair.requestId);
+      pendingDevicePair = null;
+      return;
+    }
+    case "sync_devices":
+      return pairedDevices.map((d) => ({ ...d }));
+    case "sync_device_rename": {
+      const d = pairedDevices.find((x) => x.id === args.id);
+      if (!d) return fail("invalid", "That phone is no longer paired.");
+      d.name = String(args.name).trim();
+      return;
+    }
+    case "sync_device_revoke": {
+      const i = pairedDevices.findIndex((x) => x.id === args.id);
+      if (i >= 0) pairedDevices.splice(i, 1);
+      return;
+    }
+  }
+}
+// --- end Sync with phones ---
+
+// --- Android ---
+// `?android` pretends to be the phone build. Fingerprint: `?nofp` (no
+// fingerprint enrolled), `?fpinvalid` (a fingerprint was added since it was set
+// up). Sync with the PC: `?paired` starts paired with OMAR-PC, `?syncremoved`
+// paired but removed on the PC, `?syncerror` with a failed last sync,
+// `?pairdeny` makes the PC answer Deny. `?novault` (above) has no vault yet, so
+// pairing asks for a master password. `__hideosMock.phoneSync()` fires an
+// automatic sync.
+const mobile = mockParams.has("android");
+const fpAvailable = !mockParams.has("nofp");
+let fpInvalidated = mockParams.has("fpinvalid");
+let fpEnrolled = mobile && fpAvailable && !fpInvalidated && !pinEnrolled;
+let fpSince = Date.now();
+const PC_WORDS = ["acorn", "bison", "cider", "delta"];
+const PHONE_WORDS = ["ember", "fjord", "glade", "harbor"];
+const phone = {
+  paired: mockParams.has("paired") || mockParams.has("syncremoved") || mockParams.has("syncerror"),
+  address: "192.168.1.23:48217" as string | null,
+  lastSyncAt: iso(-2 / 1440) as string | null,
+  lastError: mockParams.has("syncerror")
+    ? "Couldn't reach OMAR-PC. Make sure it's on the same Wi-Fi and HideOS is running."
+    : (null as string | null),
+  removed: mockParams.has("syncremoved"),
+  syncing: false,
+};
+/** A vault received from the PC, waiting for `phone_pair_finish`. */
+let received: number | null = null;
+
+function phoneStatus() {
+  return {
+    paired: phone.paired,
+    desktopName: phone.paired ? "OMAR-PC" : null,
+    desktopFingerprint: phone.paired ? PC_WORDS.join(" ") : null,
+    phoneName: "Pixel 9",
+    phoneFingerprint: PHONE_WORDS.join(" "),
+    address: phone.paired ? phone.address : null,
+    lastSyncAt: phone.paired ? phone.lastSyncAt : null,
+    lastError: phone.paired ? phone.lastError : null,
+    removed: phone.paired && phone.removed,
+    syncing: phone.syncing,
+  };
+}
+
+async function phoneSync() {
+  phone.syncing = true;
+  emit("phone-sync-status", phoneStatus());
+  await sleep(1400);
+  phone.syncing = false;
+  if (!phone.removed) {
+    phone.lastSyncAt = new Date().toISOString();
+    phone.lastError = null;
+  }
+  emit("phone-sync-status", phoneStatus());
+  if (!phone.removed) emit("vault-synced", { device: "OMAR-PC", changed: false, received: 0, deleted: 0 });
+}
+mockGlobal.phoneSync = phoneSync;
+
+/** What the camera "sees" in the dev server. */
+export async function mockScan(purpose: "pair" | "totp"): Promise<string | null> {
+  await sleep(1500);
+  return purpose === "pair"
+    ? "hideos-pair:1?h=192.168.1.23&p=48217&k=bW9jay1kZXNrdG9wLWtleQ&s=bW9jay1zZWNyZXQ&n=OMAR-PC"
+    : "otpauth://totp/Dropbox:omar%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Dropbox";
+}
+
+function parsePair(uri: string) {
+  const m = /^hideos-pair:1\?(.*)$/.exec(uri.trim());
+  if (!m) return null;
+  const q = new URLSearchParams(m[1]);
+  const h = q.get("h");
+  const p = q.get("p");
+  const n = q.get("n");
+  if (!h || !p || !q.get("k") || !q.get("s") || !n) return null;
+  return { desktopName: n, address: `${h}:${p}` };
+}
+
+let autofillOn = false;
+
+async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  const notPairCode =
+    "That isn't a HideOS pairing code. On your PC, open Settings › Devices › Pair a phone and scan the code it shows.";
+  switch (cmd) {
+    case "platform_info":
+      return mobile ? { os: "android", mobile: true } : { os: "windows", mobile: false };
+    case "autofill_status":
+      return { supported: true, enabled: autofillOn };
+    case "autofill_enable":
+      autofillOn = true;
+      return null;
+    case "autofill_disable":
+      autofillOn = false;
+      return null;
+    case "fingerprint_status":
+      return {
+        available: fpAvailable,
+        enrolled: fpEnrolled,
+        expiresAt: fpEnrolled ? new Date(fpSince + 14 * day).toISOString() : null,
+        expired: false,
+        invalidated: fpInvalidated,
+        reason: fpAvailable ? null : "noneEnrolled",
+      };
+    case "fingerprint_enable":
+      needUnlocked();
+      if (!fpAvailable) return fail("invalid", "Add a fingerprint in Android Settings › Security first.");
+      await sleep(700);
+      fpEnrolled = true;
+      fpInvalidated = false;
+      fpSince = Date.now();
+      pinEnrolled = false; // only one quick-unlock method at a time
+      return;
+    case "fingerprint_disable":
+      fpEnrolled = false;
+      return;
+    case "fingerprint_unlock":
+      await sleep(700);
+      if (!fpEnrolled) return fail("invalid", "Fingerprint unlock isn't set up.");
+      unlocked = true;
+      return;
+    case "parse_totp_qr": {
+      const content = String(args.content ?? "").trim();
+      const m = /^otpauth:\/\/totp\/([^?]*)\?(.*)$/i.exec(content);
+      if (!m) return fail("invalid", "That QR code isn't a 2FA setup code.");
+      const label = decodeURIComponent(m[1]);
+      const q = new URLSearchParams(m[2]);
+      if (!q.get("secret")) return fail("invalid", "That QR code has no 2FA secret in it.");
+      const [issuerPart, account] = label.includes(":") ? label.split(":", 2) : ["", label];
+      return { uri: content, issuer: q.get("issuer") ?? issuerPart, account: account.trim() };
+    }
+    case "phone_sync_status":
+      return phoneStatus();
+    case "phone_pair_preview": {
+      await sleep(200);
+      const p = parsePair(String(args.uri ?? ""));
+      if (!p) return fail("invalid", notPairCode);
+      return { ...p, desktopFingerprint: PC_WORDS, phoneFingerprint: PHONE_WORDS, phoneName: "Pixel 9" };
+    }
+    case "phone_pair": {
+      const p = parsePair(String(args.uri ?? ""));
+      if (!p) return fail("invalid", notPairCode);
+      await sleep(2200);
+      if (mockParams.has("pairdeny"))
+        return fail("failed", `${p.desktopName} didn't allow this phone. Pair again and choose Pair on the PC.`);
+      if (!exists) {
+        received = entries.length;
+        return { desktopName: p.desktopName, received, needsPassword: true, syncError: null };
+      }
+      needUnlocked();
+      Object.assign(phone, { paired: true, address: p.address, lastSyncAt: new Date().toISOString(), lastError: null, removed: false });
+      emit("phone-sync-status", phoneStatus());
+      return { desktopName: p.desktopName, received: entries.length, needsPassword: false, syncError: null };
+    }
+    case "phone_pair_finish":
+      if (received === null) return fail("invalid", "Nothing to set up. Pair with your PC again.");
+      if (String(args.password).length < 8) return fail("invalid", "Use at least 8 characters.");
+      await sleep(500);
+      exists = true;
+      unlocked = true;
+      master = String(args.password);
+      mockPinPasswordVerified();
+      received = null;
+      Object.assign(phone, { paired: true, lastSyncAt: new Date().toISOString(), lastError: null, removed: false });
+      emit("phone-sync-status", phoneStatus());
+      return;
+    case "phone_pair_abandon":
+      received = null;
+      return;
+    case "phone_sync_now":
+      if (!phone.paired) return fail("invalid", "This phone isn't paired with a PC.");
+      await phoneSync();
+      if (phone.removed) return fail("failed", "This phone was removed from HideOS on your PC. Pair again.");
+      return phoneStatus();
+    case "phone_unpair":
+      phone.paired = false;
+      phone.removed = false;
+      emit("phone-sync-status", phoneStatus());
+      return;
+    case "phone_set_address": {
+      const a = String(args.address ?? "").trim();
+      if (a && !/^[0-9a-z.-]+:\d{2,5}$/i.test(a)) return fail("invalid", "Enter the address as 192.168.1.23:48217.");
+      phone.address = a || null;
+      return phoneStatus();
+    }
+  }
+}
+// --- end Android ---

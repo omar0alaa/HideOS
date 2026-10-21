@@ -8,7 +8,6 @@
     disabled = false,
     shake = 0,
     label = "PIN",
-    leftKey = null,
     onComplete,
   }: {
     value?: string;
@@ -16,8 +15,6 @@
     /** Bump to shake the dots, e.g. after a wrong PIN. */
     shake?: number;
     label?: string;
-    /** Optional bottom-left key, e.g. "Use password". Empty when null. */
-    leftKey?: { label: string; onClick: () => void } | null;
     onComplete: (pin: string) => void;
   } = $props();
 
@@ -68,11 +65,7 @@
     {#each ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as d (d)}
       <button type="button" class="key" onclick={() => press(d)} {disabled}>{d}</button>
     {/each}
-    {#if leftKey}
-      <button type="button" class="key text" onclick={leftKey.onClick}>{leftKey.label}</button>
-    {:else}
-      <span></span>
-    {/if}
+    <span></span>
     <button type="button" class="key" onclick={() => press("0")} {disabled}>0</button>
     <button type="button" class="key text" onclick={back} disabled={disabled || !value} aria-label="Delete last digit">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -180,5 +173,38 @@
   .key.text:hover:not(:disabled) {
     background: var(--surface-hover);
     color: var(--text);
+  }
+
+  /* Phones: big round keys for thumbs. */
+  @media (max-width: 719.98px) {
+    .pinpad {
+      gap: 30px;
+    }
+    .dots {
+      gap: 16px;
+    }
+    .dot {
+      width: 15px;
+      height: 15px;
+    }
+    .keys {
+      grid-template-columns: repeat(3, 72px);
+      gap: 16px 28px;
+    }
+    .key {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      font-size: 26px;
+      font-weight: 500;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .key:hover:not(:disabled) {
+      background: var(--surface);
+    }
+    .key:active:not(:disabled) {
+      transform: scale(0.94);
+      background: var(--accent-soft);
+    }
   }
 </style>

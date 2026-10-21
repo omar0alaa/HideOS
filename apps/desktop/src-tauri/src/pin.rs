@@ -2,10 +2,12 @@
 //!
 //! A PIN alone is only 10^6 guesses, so it never protects the vault key by
 //! itself. Enrolling makes a random 32-byte device secret and stores it
-//! encrypted with Windows DPAPI (this user, this PC). The vault key is sealed
-//! under `Argon2id(device secret || PIN)`, so guessing PINs offline needs the
-//! device secret first, which only this Windows account can unprotect. A copy
-//! of `pin.json` on another PC or account is useless.
+//! encrypted by the OS ([`SecretProtector`]): Windows DPAPI (this user, this
+//! PC), or on Android an AES key in the Keystore that never leaves the
+//! phone's secure hardware. The vault key is sealed under
+//! `Argon2id(device secret || PIN)`, so guessing PINs offline needs the
+//! device secret first, which only this Windows account (or this phone) can
+//! unprotect. A copy of `pin.json` elsewhere is useless.
 //!
 //! A second part of the file, sealed with a key derived from the device secret
 //! alone, holds the wrong-PIN counter and when the master password was last
@@ -22,6 +24,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use hide_core::{KdfParams, Vault, crypto};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{HLOCAL, LocalFree},
@@ -29,13 +32,14 @@ use windows::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 use zeroize::Zeroizing;
 
 use crate::{
     AppState, blocking,
     dto::{CmdResult, CommandError},
+    shared::Shared,
 };
 
 const VERSION: u32 = 1;
@@ -47,8 +51,9 @@ const CLOCK_SLACK: TimeDelta = TimeDelta::minutes(5);
 const STATE_CONTEXT: &[u8] = b"hideos-pin-state-v1";
 const CHECK_CONTEXT: &[u8] = b"hideos-pin-vault-check-v1";
 const CHECK_PLAINTEXT: &[u8] = b"hideos-pin-vault-check";
-/// Extra DPAPI entropy, so a generic DPAPI decrypt of the blob doesn't work.
-const DPAPI_ENTROPY: &[u8] = b"hideos-pin-device-secret-v1";
+/// Extra DPAPI entropy (on Android: the AES-GCM associated data), so the
+/// blob can't be unprotected by a generic call, or as another feature's.
+pub(crate) const DEVICE_SECRET_CONTEXT: &[u8] = b"hideos-pin-device-secret-v1";
 
 /// 64 MiB, 3 passes: a few hundred ms per guess, on top of the device secret.
 fn pin_kdf() -> KdfParams {
@@ -68,7 +73,8 @@ struct Blob {
     version: u32,
     vault_path: String,
     created: DateTime<Utc>,
-    /// The device secret, encrypted by DPAPI for the current Windows user.
+    /// The device secret, as encrypted by the [`SecretProtector`] (DPAPI for
+    /// the current Windows user, or the Android Keystore).
     device_secret: String,
     salt: String,
     wrap_nonce: String,
@@ -116,7 +122,7 @@ impl Blob {
     }
 }
 
-fn damaged() -> CommandError {
+pub(crate) fn damaged() -> CommandError {
     CommandError::Invalid(
         "The PIN unlock data is damaged, so PIN unlock was turned off. Use your master password."
             .into(),
@@ -127,7 +133,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex_vec(s: &str) -> CmdResult<Vec<u8>> {
+pub(crate) fn unhex_vec(s: &str) -> CmdResult<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(damaged());
     }
@@ -225,7 +231,7 @@ fn write_tracked(
     Ok(())
 }
 
-/// Builds a new wrap. `device_secret` (the DPAPI-protected copy) is left for
+/// Builds a new wrap. `device_secret` (the OS-protected copy) is left for
 /// the caller to fill in.
 fn new_blob(
     device: &[u8; crypto::KEY_LEN],
@@ -337,16 +343,123 @@ fn attempt(
     }
 }
 
-// --- Windows DPAPI -------------------------------------------------------
+// --- Keeping the device secret at rest -------------------------------------
 
-fn dpapi(data: &[u8], protect: bool) -> CmdResult<Zeroizing<Vec<u8>>> {
+/// How the OS protects the device secret: the only platform-specific part of
+/// PIN unlock. `protect` returns what goes into `pin.json`.
+pub(crate) trait SecretProtector {
+    fn protect(&self, secret: &[u8; crypto::KEY_LEN]) -> CmdResult<String>;
+    /// Fails on another PC, Windows account or phone.
+    fn unprotect(&self, stored: &str) -> CmdResult<Zeroizing<Vec<u8>>>;
+}
+
+fn protect_device_secret(
+    protector: &impl SecretProtector,
+    device: &[u8; crypto::KEY_LEN],
+) -> CmdResult<String> {
+    protector.protect(device)
+}
+
+fn unprotect_device_secret(
+    protector: &impl SecretProtector,
+    blob: &Blob,
+) -> CmdResult<DeviceSecret> {
+    let plain = protector
+        .unprotect(&blob.device_secret)
+        .map_err(|_| damaged())?;
+    let mut out = Zeroizing::new([0u8; crypto::KEY_LEN]);
+    if plain.len() != out.len() {
+        return Err(damaged());
+    }
+    out.copy_from_slice(&plain);
+    Ok(out)
+}
+
+/// Windows DPAPI, this user on this PC. Stored as hex.
+#[cfg(windows)]
+pub(crate) struct Dpapi;
+
+#[cfg(windows)]
+impl SecretProtector for Dpapi {
+    fn protect(&self, secret: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
+        let protected = dpapi_with(secret, true, DEVICE_SECRET_CONTEXT, w!("HideOS PIN unlock"))?;
+        Ok(hex(&protected))
+    }
+
+    fn unprotect(&self, stored: &str) -> CmdResult<Zeroizing<Vec<u8>>> {
+        dpapi_with(
+            &unhex_vec(stored)?,
+            false,
+            DEVICE_SECRET_CONTEXT,
+            w!("HideOS PIN unlock"),
+        )
+    }
+}
+
+/// An AES-256-GCM key in the Android Keystore, without user authentication
+/// (the PIN is the user's part). Stored as `hex(iv).hex(ciphertext)`.
+#[cfg(target_os = "android")]
+pub(crate) struct AndroidKeystore<'a>(
+    pub(crate) &'a tauri_plugin_hideos_keystore::Keystore<tauri::Wry>,
+);
+
+#[cfg(target_os = "android")]
+impl SecretProtector for AndroidKeystore<'_> {
+    fn protect(&self, secret: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
+        let sealed = self
+            .0
+            .wrap(
+                tauri_plugin_hideos_keystore::Purpose::Pin,
+                DEVICE_SECRET_CONTEXT,
+                secret,
+            )
+            .map_err(|e| CommandError::Failed(format!("Android Keystore: {e}")))?;
+        Ok(format!("{}.{}", hex(&sealed.iv), hex(&sealed.ciphertext)))
+    }
+
+    fn unprotect(&self, stored: &str) -> CmdResult<Zeroizing<Vec<u8>>> {
+        let (iv, ciphertext) = stored.split_once('.').ok_or_else(damaged)?;
+        let sealed = tauri_plugin_hideos_keystore::Sealed {
+            iv: unhex_vec(iv)?,
+            ciphertext: unhex_vec(ciphertext)?,
+        };
+        self.0
+            .unwrap(
+                tauri_plugin_hideos_keystore::Purpose::Pin,
+                DEVICE_SECRET_CONTEXT,
+                &sealed,
+            )
+            .map_err(|_| damaged())
+    }
+}
+
+#[cfg(windows)]
+fn protector(_app: &AppHandle) -> Dpapi {
+    Dpapi
+}
+
+#[cfg(target_os = "android")]
+fn protector(app: &AppHandle) -> AndroidKeystore<'_> {
+    use tauri_plugin_hideos_keystore::KeystoreExt;
+    AndroidKeystore(app.keystore())
+}
+
+/// Windows DPAPI for this user on this PC. `entropy` ties a blob to its use,
+/// so one feature's blob can't be unprotected as another's.
+#[cfg(windows)]
+pub(crate) fn dpapi_with(
+    data: &[u8],
+    protect: bool,
+    entropy: &[u8],
+    description: PCWSTR,
+) -> CmdResult<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(data.len()).map_err(|_| damaged())?,
         pbData: data.as_ptr().cast_mut(),
     };
     let entropy = CRYPT_INTEGER_BLOB {
-        cbData: DPAPI_ENTROPY.len() as u32,
-        pbData: DPAPI_ENTROPY.as_ptr().cast_mut(),
+        cbData: u32::try_from(entropy.len()).map_err(|_| damaged())?,
+        pbData: entropy.as_ptr().cast_mut(),
     };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: the input blobs point at live slices that DPAPI only reads; on
@@ -355,7 +468,7 @@ fn dpapi(data: &[u8], protect: bool) -> CmdResult<Zeroizing<Vec<u8>>> {
         if protect {
             CryptProtectData(
                 &input,
-                w!("HideOS PIN unlock"),
+                description,
                 Some(&entropy),
                 None,
                 None,
@@ -390,22 +503,6 @@ fn dpapi(data: &[u8], protect: bool) -> CmdResult<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-fn protect_device_secret(device: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
-    Ok(hex(&dpapi(device, true)?))
-}
-
-fn unprotect_device_secret(blob: &Blob) -> CmdResult<DeviceSecret> {
-    let protected = unhex_vec(&blob.device_secret)?;
-    // Fails on another PC or Windows account.
-    let plain = dpapi(&protected, false).map_err(|_| damaged())?;
-    let mut out = Zeroizing::new([0u8; crypto::KEY_LEN]);
-    if plain.len() != out.len() {
-        return Err(damaged());
-    }
-    out.copy_from_slice(&plain);
-    Ok(out)
-}
-
 // --- Storage -------------------------------------------------------------
 
 /// Serializes PIN work, so two tries can't race on the counter. Also keeps the
@@ -426,11 +523,8 @@ impl PinState {
     }
 }
 
-fn blob_path(app: &AppHandle) -> CmdResult<PathBuf> {
-    app.path()
-        .app_local_data_dir()
-        .map(|d| d.join("pin.json"))
-        .map_err(|e| CommandError::Failed(e.to_string()))
+fn blob_file(shared: &Shared) -> PathBuf {
+    shared.data_dir.join("pin.json")
 }
 
 fn read_blob_at(file: &Path, vault_path: &str) -> Option<Blob> {
@@ -455,26 +549,32 @@ fn remove_blob_at(file: &Path) {
     let _ = fs::remove_file(file);
 }
 
-fn vault_path(app: &AppHandle) -> String {
-    app.state::<AppState>().path.display().to_string()
+fn vault_path(shared: &Shared) -> String {
+    shared.path.display().to_string()
 }
 
 /// Call after every successful master-password unlock (and create / change).
 /// Restarts the 3-day window and clears the wrong-PIN count, without the PIN.
 /// A wrap made for a different vault key is removed.
 pub fn password_verified(app: &AppHandle, vault_key: &[u8; crypto::KEY_LEN]) {
-    let state = app.state::<AppState>();
+    password_verified_with(&app.state::<AppState>(), &protector(app), vault_key);
+}
+
+/// [`password_verified`] for callers without a Tauri handle (Android autofill).
+pub(crate) fn password_verified_with(
+    shared: &Shared,
+    protector: &impl SecretProtector,
+    vault_key: &[u8; crypto::KEY_LEN],
+) {
     let now = Utc::now();
-    *state.pin.password_at() = Some(now);
-    let _busy = state.pin.busy();
-    let Ok(file) = blob_path(app) else {
-        return;
-    };
-    let Some(mut blob) = read_blob_at(&file, &vault_path(app)) else {
+    *shared.pin.password_at() = Some(now);
+    let _busy = shared.pin.busy();
+    let file = blob_file(shared);
+    let Some(mut blob) = read_blob_at(&file, &vault_path(shared)) else {
         return;
     };
     let refreshed = (|| -> CmdResult<()> {
-        let device = unprotect_device_secret(&blob)?;
+        let device = unprotect_device_secret(protector, &blob)?;
         let mut tracked = read_tracked(&blob, &device)?;
         if !matches_vault(&tracked, vault_key) {
             return Err(damaged());
@@ -492,42 +592,43 @@ pub fn password_verified(app: &AppHandle, vault_key: &[u8; crypto::KEY_LEN]) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinStatus {
-    enrolled: bool,
+    pub(crate) enrolled: bool,
     password_due_at: Option<DateTime<Utc>>,
-    password_due: bool,
-    attempts_left: u32,
+    pub(crate) password_due: bool,
+    pub(crate) attempts_left: u32,
 }
 
 #[tauri::command]
 pub async fn pin_status(app: AppHandle) -> CmdResult<PinStatus> {
-    blocking(move || {
-        let state = app.state::<AppState>();
-        let _busy = state.pin.busy();
-        let file = blob_path(&app)?;
-        let none = PinStatus {
-            enrolled: false,
-            password_due_at: None,
-            password_due: false,
-            attempts_left: 0,
-        };
-        let Some(blob) = read_blob_at(&file, &vault_path(&app)) else {
-            return Ok(none);
-        };
-        let tracked = unprotect_device_secret(&blob).and_then(|d| read_tracked(&blob, &d));
-        match tracked {
-            Ok(t) if t.failures < MAX_ATTEMPTS => Ok(PinStatus {
-                enrolled: true,
-                password_due_at: Some(due_at(&t)),
-                password_due: password_due(&t, Utc::now()),
-                attempts_left: MAX_ATTEMPTS - t.failures,
-            }),
-            _ => {
-                remove_blob_at(&file);
-                Ok(none)
-            }
+    blocking(move || Ok(status_with(&app.state::<AppState>(), &protector(&app)))).await
+}
+
+/// Whether PIN unlock is set up, and how many tries are left.
+pub(crate) fn status_with(shared: &Shared, protector: &impl SecretProtector) -> PinStatus {
+    let _busy = shared.pin.busy();
+    let file = blob_file(shared);
+    let none = PinStatus {
+        enrolled: false,
+        password_due_at: None,
+        password_due: false,
+        attempts_left: 0,
+    };
+    let Some(blob) = read_blob_at(&file, &vault_path(shared)) else {
+        return none;
+    };
+    let tracked = unprotect_device_secret(protector, &blob).and_then(|d| read_tracked(&blob, &d));
+    match tracked {
+        Ok(t) if t.failures < MAX_ATTEMPTS => PinStatus {
+            enrolled: true,
+            password_due_at: Some(due_at(&t)),
+            password_due: password_due(&t, Utc::now()),
+            attempts_left: MAX_ATTEMPTS - t.failures,
+        },
+        _ => {
+            remove_blob_at(&file);
+            none
         }
-    })
-    .await
+    }
 }
 
 /// Sets or replaces the PIN for the open vault.
@@ -539,15 +640,15 @@ pub async fn pin_enable(app: AppHandle, state: State<'_, AppState>, pin: String)
     blocking(move || {
         let state = app.state::<AppState>();
         let _busy = state.pin.busy();
-        let file = blob_path(&app)?;
-        let path = vault_path(&app);
+        let file = blob_file(&state);
+        let path = vault_path(&state);
         // Changing the PIN keeps the password date; it mustn't extend it.
         let previous = read_blob_at(&file, &path).and_then(|blob| {
-            let device = unprotect_device_secret(&blob).ok()?;
+            let device = unprotect_device_secret(&protector(&app), &blob).ok()?;
             let tracked = read_tracked(&blob, &device).ok()?;
             matches_vault(&tracked, &vault_key).then_some(tracked.password_verified_at)
         });
-        // Unlocked some other way (e.g. Windows Hello) with no earlier date:
+        // Unlocked some other way (Windows Hello, fingerprint) with no earlier date:
         // the PIN starts working after the next password unlock.
         let verified_at = previous
             .max(*state.pin.password_at())
@@ -562,22 +663,23 @@ pub async fn pin_enable(app: AppHandle, state: State<'_, AppState>, pin: String)
             Utc::now(),
             &pin_kdf(),
         )?;
-        blob.device_secret = protect_device_secret(&device)?;
+        blob.device_secret = protect_device_secret(&protector(&app), &device)?;
         write_blob_at(&file, &blob)?;
         // Only one quick-unlock method at a time.
+        #[cfg(desktop)]
         crate::hello::turn_off(&app);
+        #[cfg(mobile)]
+        crate::fingerprint::turn_off(&app);
         Ok(())
     })
     .await
 }
 
-/// Removes the PIN wrap, e.g. when Windows Hello is turned on instead.
+/// Removes the PIN wrap, e.g. when Windows Hello or the fingerprint is turned on.
 pub(crate) fn turn_off(app: &AppHandle) {
     let state = app.state::<AppState>();
     let _busy = state.pin.busy();
-    if let Ok(file) = blob_path(app) {
-        remove_blob_at(&file);
-    }
+    remove_blob_at(&blob_file(&state));
 }
 
 #[tauri::command]
@@ -592,63 +694,67 @@ pub async fn pin_disable(app: AppHandle) -> CmdResult<()> {
 #[tauri::command]
 pub async fn pin_unlock(app: AppHandle, pin: String) -> CmdResult<()> {
     let pin = Zeroizing::new(pin);
-    check_pin_format(&pin).map_err(|_| CommandError::Invalid("Enter your 6-digit PIN.".into()))?;
     blocking(move || {
-        let state = app.state::<AppState>();
-        let _busy = state.pin.busy();
-        let file = blob_path(&app)?;
-        let mut blob = read_blob_at(&file, &vault_path(&app))
-            .ok_or_else(|| CommandError::Invalid("PIN unlock isn't set up.".into()))?;
-        let outcome = unprotect_device_secret(&blob).and_then(|device| {
-            attempt(&mut blob, &device, &pin, Utc::now(), &pin_kdf(), |b| {
-                write_blob_at(&file, b)
-            })
-        });
-        let key = match outcome {
-            Ok(Attempt::Unlocked(key)) => key,
-            Ok(Attempt::Wrong { left }) => {
-                return Err(CommandError::Invalid(if left == 1 {
-                    "Wrong PIN. 1 try left before your master password is required.".into()
-                } else {
-                    format!("Wrong PIN. {left} tries left.")
-                }));
-            }
-            Ok(Attempt::LockedOut) => {
-                remove_blob_at(&file);
-                return Err(CommandError::Invalid(format!(
-                    "{MAX_ATTEMPTS} wrong PINs in a row, so PIN unlock was turned off. Use your master password, then set a new PIN in Settings."
-                )));
-            }
-            Ok(Attempt::PasswordDue) => {
-                return Err(CommandError::Invalid(
-                    "It's been 3 days. Enter your master password to keep using your PIN.".into(),
-                ));
-            }
-            Err(e) => {
-                remove_blob_at(&file);
-                return Err(e);
-            }
-        };
-        let vault = match Vault::open_with_key(&state.path, &key) {
-            Ok(v) => v,
-            Err(hide_core::Error::WrongPassword) => {
-                // The vault file was replaced; this wrap can never work again.
-                remove_blob_at(&file);
-                return Err(CommandError::Invalid(
-                    "This vault no longer matches your PIN. Use your master password.".into(),
-                ));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        {
-            let mut session = state.session();
-            session.vault = Some(vault);
-            session.last_activity = std::time::Instant::now();
-        }
-        crate::security::remind(&app);
+        let vault = unlock_with(&app.state::<AppState>(), &protector(&app), &pin)?;
+        crate::set_unlocked(&app, vault);
         Ok(())
     })
     .await
+}
+
+/// Opens the vault with the PIN, counting wrong tries. The caller makes it
+/// the open vault.
+pub(crate) fn unlock_with(
+    shared: &Shared,
+    protector: &impl SecretProtector,
+    pin: &str,
+) -> CmdResult<Vault> {
+    check_pin_format(pin).map_err(|_| CommandError::Invalid("Enter your 6-digit PIN.".into()))?;
+    let _busy = shared.pin.busy();
+    let file = blob_file(shared);
+    let mut blob = read_blob_at(&file, &vault_path(shared))
+        .ok_or_else(|| CommandError::Invalid("PIN unlock isn't set up.".into()))?;
+    let outcome = unprotect_device_secret(protector, &blob).and_then(|device| {
+        attempt(&mut blob, &device, pin, Utc::now(), &pin_kdf(), |b| {
+            write_blob_at(&file, b)
+        })
+    });
+    let key = match outcome {
+        Ok(Attempt::Unlocked(key)) => key,
+        Ok(Attempt::Wrong { left }) => {
+            return Err(CommandError::Invalid(if left == 1 {
+                "Wrong PIN. 1 try left before your master password is required.".into()
+            } else {
+                format!("Wrong PIN. {left} tries left.")
+            }));
+        }
+        Ok(Attempt::LockedOut) => {
+            remove_blob_at(&file);
+            return Err(CommandError::Invalid(format!(
+                "{MAX_ATTEMPTS} wrong PINs in a row, so PIN unlock was turned off. Use your master password, then set a new PIN in Settings."
+            )));
+        }
+        Ok(Attempt::PasswordDue) => {
+            return Err(CommandError::Invalid(
+                "It's been 3 days. Enter your master password to keep using your PIN.".into(),
+            ));
+        }
+        Err(e) => {
+            remove_blob_at(&file);
+            return Err(e);
+        }
+    };
+    match Vault::open_with_key(&shared.path, &key) {
+        Ok(v) => Ok(v),
+        Err(hide_core::Error::WrongPassword) => {
+            // The vault file was replaced; this wrap can never work again.
+            remove_blob_at(&file);
+            Err(CommandError::Invalid(
+                "This vault no longer matches your PIN. Use your master password.".into(),
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -824,15 +930,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dpapi_round_trip() {
-        let protected = protect_device_secret(&DEVICE).unwrap();
+    /// Stands in for DPAPI or the Keystore: a sealed box under a per-device key.
+    struct FakeProtector([u8; 32]);
+
+    impl SecretProtector for FakeProtector {
+        fn protect(&self, secret: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
+            let key = crypto::key_from_material(b"fake-protector", &self.0);
+            let nonce = crypto::random_array::<{ crypto::NONCE_LEN }>()?;
+            let sealed = crypto::seal(&key, &nonce, DEVICE_SECRET_CONTEXT, secret)?;
+            Ok(format!("{}.{}", hex(&nonce), hex(&sealed)))
+        }
+
+        fn unprotect(&self, stored: &str) -> CmdResult<Zeroizing<Vec<u8>>> {
+            let (nonce, sealed) = stored.split_once('.').ok_or_else(damaged)?;
+            let key = crypto::key_from_material(b"fake-protector", &self.0);
+            let nonce: [u8; crypto::NONCE_LEN] = unhex(nonce)?;
+            crypto::open(&key, &nonce, DEVICE_SECRET_CONTEXT, &unhex_vec(sealed)?)
+                .map(|p| Zeroizing::new(p.to_vec()))
+                .ok_or_else(damaged)
+        }
+    }
+
+    /// Something that can't unprotect anything, e.g. another device.
+    struct Elsewhere;
+
+    impl SecretProtector for Elsewhere {
+        fn protect(&self, _: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
+            Err(damaged())
+        }
+        fn unprotect(&self, _: &str) -> CmdResult<Zeroizing<Vec<u8>>> {
+            Err(damaged())
+        }
+    }
+
+    fn check_protector(p: &impl SecretProtector, other: &impl SecretProtector) {
+        let protected = protect_device_secret(p, &DEVICE).unwrap();
         assert!(!protected.contains(&hex(&DEVICE)));
         let mut b = blob(Utc::now());
         b.device_secret = protected;
-        assert_eq!(*unprotect_device_secret(&b).unwrap(), DEVICE);
+        assert_eq!(*unprotect_device_secret(p, &reparse(&b)).unwrap(), DEVICE);
+        assert!(unprotect_device_secret(other, &b).is_err());
         b.device_secret = hex(&[1, 2, 3, 4]);
-        assert!(unprotect_device_secret(&b).is_err());
+        assert!(unprotect_device_secret(p, &b).is_err());
+    }
+
+    #[test]
+    fn protector_round_trip() {
+        check_protector(&FakeProtector([1; 32]), &FakeProtector([2; 32]));
+        check_protector(&FakeProtector([1; 32]), &Elsewhere);
+    }
+
+    /// Enrol on one "phone", unlock there; a copy of the file elsewhere is useless.
+    #[test]
+    fn pin_unlock_through_a_protector() {
+        let phone = FakeProtector([3; 32]);
+        let now = Utc::now();
+        let mut b = blob(now);
+        b.device_secret = protect_device_secret(&phone, &DEVICE).unwrap();
+        let mut b = reparse(&b);
+        let device = unprotect_device_secret(&phone, &b).unwrap();
+        let r = attempt(&mut b, &device, "246810", now, &cheap(), |_| Ok(())).unwrap();
+        assert!(matches!(r, Attempt::Unlocked(k) if *k == KEY));
+        assert!(unprotect_device_secret(&FakeProtector([4; 32]), &b).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_round_trip() {
+        check_protector(&Dpapi, &Elsewhere);
     }
 
     #[test]

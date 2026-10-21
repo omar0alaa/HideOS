@@ -1,0 +1,15 @@
+<header>
+  <form role="search" action="/search"><input type="search" name="q" placeholder="Search or jump to..." /></form>
+</header>
+<main>
+  <h1>Sign in to GitHub</h1>
+  <form action="/session" method="post" id="login">
+    <input type="hidden" name="authenticity_token" value="abc123" />
+    <label for="login_field">Username or email address</label>
+    <input type="text" name="login" id="login_field" autocomplete="username" autocapitalize="off" />
+    <label for="password">Password</label>
+    <input type="password" name="password" id="password" autocomplete="current-password" />
+    <a href="/password_reset">Forgot password?</a>
+    <input type="submit" name="commit" value="Sign in" />
+  </form>
+</main>

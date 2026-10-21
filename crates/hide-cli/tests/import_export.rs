@@ -219,3 +219,94 @@ fn plaintext_export_needs_explicit_flag() {
     );
     assert!(fs::read_to_string(&csv).unwrap().starts_with("title,type,"));
 }
+
+#[test]
+fn apple_and_google_csv_round_trip() {
+    let (dir, vault) = setup();
+    let apple = dir.path().join("Passwords.csv");
+    fs::write(
+        &apple,
+        "\u{feff}Title,URL,Username,Password,Notes,OTPAuth\r\n\
+         GitHub,https://github.com/,omar,\"gh,pass\",\"two\r\nlines\",otpauth://totp/GitHub:omar?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30\r\n\
+         GitHub,https://gist.github.com/,omar,\"gh,pass\",\"two\r\nlines\",otpauth://totp/GitHub:omar?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30\r\n\
+         Router,,admin,=1+2,,\r\n",
+    )
+    .unwrap();
+    let out = ok(&vault, &["import", apple.to_str().unwrap(), "--yes"], &pw());
+    assert!(
+        out.contains("Apple Passwords (CSV)") && out.contains("Imported 2 entries"),
+        "{out}"
+    );
+    let code = ok(&vault, &["totp", "GitHub"], &pw());
+    assert!(code.trim().lines().next().unwrap().len() == 6, "{code}");
+    assert_eq!(
+        ok(&vault, &["get", "Router", "--print"], &pw())
+            .lines()
+            .next(),
+        Some("=1+2")
+    );
+
+    let google = dir.path().join("hideos-for-google.csv");
+    let refused = run(
+        &vault,
+        &["export", google.to_str().unwrap(), "--format", "google-csv"],
+        &pw(),
+    );
+    assert!(!refused.status.success() && !google.exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--plaintext"));
+
+    let mut files = Vec::new();
+    for (format, name) in [
+        ("google-csv", "hideos-for-google.csv"),
+        ("apple-csv", "hideos-for-apple.csv"),
+    ] {
+        let file = dir.path().join(name);
+        let said = ok(
+            &vault,
+            &[
+                "export",
+                file.to_str().unwrap(),
+                "--format",
+                format,
+                "--plaintext",
+            ],
+            &pw(),
+        );
+        assert!(
+            said.contains("Wrote 2 logins") && said.contains("No website on 1 login"),
+            "{said}"
+        );
+        files.push(file);
+    }
+    let google_text = fs::read_to_string(&files[0]).unwrap();
+    assert!(google_text.starts_with("name,url,username,password,note\n"));
+    assert!(!google_text.contains("otpauth"));
+    let apple_text = fs::read_to_string(&files[1]).unwrap();
+    assert!(apple_text.starts_with("Title,URL,Username,Password,Notes,OTPAuth\n"));
+
+    // Each file imports into a fresh vault, and exporting that again gives the same file.
+    for (i, (file, format, text)) in [
+        (&files[0], "google-csv", &google_text),
+        (&files[1], "apple-csv", &apple_text),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fresh = dir.path().join(format!("fresh{i}.hide"));
+        ok(&fresh, &["init"], &pw());
+        ok(&fresh, &["import", file.to_str().unwrap(), "--yes"], &pw());
+        let again = dir.path().join(format!("again{i}.csv"));
+        ok(
+            &fresh,
+            &[
+                "export",
+                again.to_str().unwrap(),
+                "--format",
+                format,
+                "--plaintext",
+            ],
+            &pw(),
+        );
+        assert_eq!(&fs::read_to_string(&again).unwrap(), text, "{format}");
+    }
+}

@@ -1,25 +1,30 @@
 <script lang="ts" module>
-  export type SettingsTab = "general" | "appearance" | "security" | "backup" | "developer" | "about";
+  export type SettingsTab = "general" | "appearance" | "security" | "browser" | "backup" | "developer" | "about" | "sync";
 </script>
 
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, tick, type Snippet } from "svelte";
   import {
     api,
     ApiError,
     KINDS,
     type AgentStatus,
+    type AutofillStatus,
     type EntrySummary,
     type HotkeyStatus,
     type IconName,
     type Status,
     type TrustedProject,
   } from "$lib/api";
+  import { platform, viewport } from "$lib/platform.svelte";
   import { prefs } from "$lib/prefs.svelte";
   import { toast } from "$lib/toast.svelte";
   import pkg from "../../../package.json";
   import Icon from "./Icon.svelte";
   import ThemePicker from "./ThemePicker.svelte";
+  import BrowserSettings from "./settings/BrowserSettings.svelte";
+  import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
+  import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
   import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
   import WindowSettings from "./settings/WindowSettings.svelte";
 
@@ -42,22 +47,70 @@
     onStatusChanged: () => void;
   } = $props();
 
-  const TABS: { id: SettingsTab; label: string; icon: IconName; hint: string }[] = [
+  const ALL_TABS: { id: SettingsTab; label: string; icon: IconName; hint: string }[] = [
     { id: "general", label: "General", icon: "settings", hint: "Window, quick search and your vault file." },
     { id: "appearance", label: "Appearance", icon: "sparkles", hint: "Light or dark, and a colour preset for each." },
     { id: "security", label: "Security", icon: "shield", hint: "How you unlock, when it locks, and your master password." },
+    { id: "sync", label: "Sync with PC", icon: "refresh", hint: "Pair with HideOS on your PC and keep both in step over Wi-Fi." },
+    { id: "browser", label: "Browser", icon: "globe", hint: "The extension that fills and saves logins in Chrome, Opera, Edge and Firefox." },
     { id: "backup", label: "Backup & import", icon: "archive", hint: "Encrypted backups and moving in from other apps." },
     { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI and trusted project files." },
     { id: "about", label: "About", icon: "help", hint: "Version, what's in your vault and how it's protected." },
   ];
+  /** The phone has no browser extension, CLI or phones to pair; the PC doesn't sync "with a PC". */
+  const PHONE_HIDDEN: string[] = ["browser", "developer", "devices"];
+  const TABS = $derived(
+    ALL_TABS.filter((t) => (platform.mobile ? !PHONE_HIDDEN.includes(t.id) : t.id !== "sync")).map((t) =>
+      platform.mobile && t.id === "general" ? { ...t, hint: "Your vault file on this phone." } : t,
+    ),
+  );
   const active = $derived(TABS.find((t) => t.id === tab) ?? TABS[0]);
+  $effect(() => {
+    if (!TABS.some((t) => t.id === tab)) tab = "general";
+  });
+  // Phones: the tab strip scrolls sideways; keep the chosen tab in view.
+  let tabStrip = $state<HTMLElement>();
+  $effect(() => {
+    void tab;
+    if (!viewport.narrow) return;
+    tick().then(() =>
+      tabStrip?.querySelector(".pill-tab.active")?.scrollIntoView({ inline: "center", block: "nearest" }),
+    );
+  });
 
   // ------------------------------------------------------------- data
   let agent = $state<AgentStatus | null>(null);
   let trusted = $state<TrustedProject[]>([]);
   let hotkey = $state<HotkeyStatus | null>(null);
 
+  // Android autofill: re-read when the app comes back from Android's settings.
+  let autofill = $state<AutofillStatus | null>(null);
+  async function loadAutofill() {
+    autofill = await api.autofillStatus().catch(() => null);
+  }
+  $effect(() => {
+    if (!platform.mobile) return;
+    loadAutofill();
+    const back = () => document.visibilityState === "visible" && loadAutofill();
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
+  });
+  async function toggleAutofill() {
+    try {
+      if (autofill?.enabled) {
+        await api.autofillDisable();
+        await loadAutofill();
+      } else {
+        await api.autofillEnable();
+      }
+    } catch (e) {
+      onError(e);
+    }
+  }
+
   onMount(async () => {
+    // The agent, trusted projects and the hotkey are all desktop-only.
+    if (platform.mobile) return;
     try {
       [agent, trusted, hotkey] = await Promise.all([api.agentStatus(), api.listTrustedProjects(), api.getHotkey()]);
     } catch (e) {
@@ -187,7 +240,7 @@
         <p class="card-hint">{active.hint}</p>
       </div>
     </div>
-    <div class="pill-tabs" role="tablist" aria-label="Settings sections">
+    <div class="pill-tabs" role="tablist" aria-label="Settings sections" bind:this={tabStrip}>
       {#each TABS as t (t.id)}
         <button class="pill-tab" class:active={tab === t.id} role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)}>
           <Icon name={t.icon} size={14} />
@@ -202,7 +255,9 @@
       {#snippet windowBody()}
         <WindowSettings {onError} />
       {/snippet}
-      {@render card("Window", "What happens when you close HideOS.", windowBody)}
+      {#if !platform.mobile}
+        {@render card("Window", "What happens when you close HideOS.", windowBody)}
+      {/if}
 
       {#snippet searchBody()}
         {#if hotkey}
@@ -226,7 +281,9 @@
           <p class="card-hint">Loading…</p>
         {/if}
       {/snippet}
-      {@render card("Quick search", "", searchBody)}
+      {#if !platform.mobile}
+        {@render card("Quick search", "", searchBody)}
+      {/if}
 
       {#snippet fileBody()}
         <div class="kv">
@@ -243,7 +300,11 @@
       {#snippet themeBody()}
         <ThemePicker />
       {/snippet}
-      {@render card("Theme", "Pick light, dark, or follow Windows. Each mode remembers its own colour preset.", themeBody)}
+      {@render card(
+        "Theme",
+        `Pick light, dark, or follow ${platform.mobile ? "your phone" : "Windows"}. Each mode remembers its own colour preset.`,
+        themeBody,
+      )}
     {:else if tab === "security"}
       {#snippet unlockBody()}
         <QuickUnlockSettings {onError} />
@@ -256,7 +317,11 @@
           <span class="tile raised round"><Icon name="clock" size={16} /></span>
           <span class="setting-text">
             <strong>Lock after inactivity</strong>
-            <span>HideOS locks itself when you haven't used it for this long. The CLI's requests don't count as activity.</span>
+            <span>
+              HideOS locks itself when you haven't used it for this long.{platform.mobile
+                ? ""
+                : " The CLI's requests don't count as activity."}
+            </span>
           </span>
           <select
             class="input compact"
@@ -273,7 +338,11 @@
           <span class="tile raised round"><Icon name="copy" size={16} /></span>
           <span class="setting-text">
             <strong>Clear copied secrets after</strong>
-            <span>Only cleared if the clipboard still holds the secret. Copies never go to clipboard history or cloud sync.</span>
+            <span>
+              Only cleared if the clipboard still holds the secret.{platform.mobile
+                ? ""
+                : " Copies never go to clipboard history or cloud sync."}
+            </span>
           </span>
           <select
             class="input compact"
@@ -288,6 +357,33 @@
         </div>
       {/snippet}
       {@render card("Auto-lock & clipboard", "", lockBody)}
+
+      {#if platform.mobile && autofill}
+        {#snippet autofillBody()}
+          <div class="setting">
+            <span class="tile raised round"><Icon name="key" size={16} /></span>
+            <span class="setting-text">
+              <strong>Autofill</strong>
+              <span>
+                {#if !autofill?.supported}
+                  This phone has autofill turned off or doesn't support it.
+                {:else if autofill?.enabled}
+                  HideOS is your autofill service. Tap a suggestion above a login field to fill it; a locked vault asks
+                  you to unlock first.
+                {:else}
+                  Let HideOS fill logins in Chrome and other apps. Apps only get logins you've linked to them.
+                {/if}
+              </span>
+            </span>
+            {#if autofill?.supported}
+              <button class="btn small" type="button" onclick={toggleAutofill}>
+                {autofill?.enabled ? "Turn off" : "Turn on"}
+              </button>
+            {/if}
+          </div>
+        {/snippet}
+        {@render card("Autofill", "", autofillBody)}
+      {/if}
 
       {#snippet pwBody()}
         <form class="pw-form" onsubmit={changePassword}>
@@ -306,6 +402,13 @@
         "It's the only key to your vault and can't be recovered, so keep it somewhere safe. Your PIN keeps working after a change.",
         pwBody,
       )}
+    {:else if tab === "sync"}
+      <PhoneSyncSettings {onError} />
+    {:else if tab === "browser"}
+      {#snippet browserBody()}
+        <BrowserSettings {onError} />
+      {/snippet}
+      {@render card("", "", browserBody)}
     {:else if tab === "backup"}
       {#snippet backupBody()}
         <div class="setting">
@@ -337,12 +440,13 @@
           <span class="tile raised round"><Icon name="download" size={16} /></span>
           <span class="setting-text">
             <strong>Import</strong>
-            <span>From Chrome, Edge, Firefox, Bitwarden, KeePass, a .env file or a HideOS backup. You see a preview first.</span>
+            <span>From Google, Apple, Chrome, Edge, Firefox, Bitwarden, KeePass, a .env file or a HideOS backup. You see a preview first.</span>
           </span>
           <button class="btn small pill" onclick={onImport}>Import…</button>
         </div>
       {/snippet}
       {@render card("Backup & import", "HideOS also keeps encrypted copies of your last 10 saves in a folder next to the vault file.", backupBody)}
+      <PasswordSyncSettings {onError} {onImport} />
     {:else if tab === "developer"}
       {#snippet devBody()}
         <label class="setting">
@@ -420,9 +524,17 @@
         <ul class="facts">
           <li><Icon name="key" size={14} /> Your master password goes through Argon2id, so guessing it is slow and expensive.</li>
           <li><Icon name="lock" size={14} /> The vault is encrypted with XChaCha20-Poly1305. Any change to the file is detected.</li>
-          <li><Icon name="fingerprint" size={14} /> A PIN or Windows Hello only works on this PC and this Windows account.</li>
+          {#if platform.mobile}
+            <li><Icon name="fingerprint" size={14} /> A PIN or your fingerprint only works on this phone.</li>
+          {:else}
+            <li><Icon name="fingerprint" size={14} /> A PIN or Windows Hello only works on this PC and this Windows account.</li>
+          {/if}
           <li><Icon name="copy" size={14} /> Copies skip clipboard history and cloud sync and clear after {status.clipboardClearSecs} seconds.</li>
-          <li><Icon name="globe" size={14} /> Nothing leaves your PC unless you run a check, and then only what that check describes.</li>
+          {#if platform.mobile}
+            <li><Icon name="globe" size={14} /> Nothing leaves this phone except encrypted syncing with your own PC over Wi-Fi, and the checks you run.</li>
+          {:else}
+            <li><Icon name="globe" size={14} /> Nothing leaves your PC unless you run a check, and then only what that check describes.</li>
+          {/if}
         </ul>
       {/snippet}
       {@render card("How your vault is protected", "", howBody)}
@@ -672,6 +784,64 @@
   @media (max-width: 900px) {
     .two {
       grid-template-columns: 1fr;
+    }
+  }
+
+  /* Phones: tabs scroll sideways, a setting's picker goes under its text. */
+  @media (max-width: 719.98px) {
+    .page,
+    .body {
+      gap: 14px;
+    }
+    .head {
+      gap: 14px;
+      padding: 16px 0 14px;
+      overflow: hidden;
+    }
+    .head-top {
+      padding: 0 16px;
+    }
+    h2 {
+      font-size: 20px;
+    }
+    .pill-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding: 2px 16px 4px;
+      scrollbar-width: none;
+    }
+    .pill-tabs::-webkit-scrollbar {
+      display: none;
+    }
+    .pill-tab {
+      flex: none;
+    }
+    .group {
+      padding: 16px 16px 12px;
+    }
+    .setting {
+      flex-wrap: wrap;
+    }
+    .setting .compact {
+      flex: 1 1 100%;
+      min-height: 46px;
+      margin-left: 48px;
+      font-size: 16px;
+    }
+    .pw-form.indent {
+      margin-left: 0;
+    }
+    .pw-form > .btn {
+      justify-self: stretch;
+    }
+    .row-buttons > .btn {
+      flex: 1;
+    }
+    .facts li {
+      align-items: flex-start;
+    }
+    .facts :global(svg) {
+      margin-top: 3px;
     }
   }
 </style>

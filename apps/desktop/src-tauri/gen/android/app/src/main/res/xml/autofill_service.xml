@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  No settingsActivity: HideOS's own Settings → Security covers autofill.
+
+  Compatibility mode for Chromium browsers that don't (yet) talk to autofill
+  services themselves: Android builds the view structure, with the page's
+  domain read from the address bar. Which browsers' domains are believed is
+  still decided in Rust (autofill::BROWSERS).
+-->
+<autofill-service xmlns:android="http://schemas.android.com/apk/res/android">
+    <compatibility-package android:name="com.android.chrome" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.chrome.beta" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.chrome.dev" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.chrome.canary" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="org.chromium.chrome" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.brave.browser" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.microsoft.emmx" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.sec.android.app.sbrowser" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.vivaldi.browser" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.opera.browser" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.kiwibrowser.browser" android:maxLongVersionCode="10000000000" />
+</autofill-service>

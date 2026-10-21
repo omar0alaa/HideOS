@@ -126,3 +126,49 @@ fn no_agent_means_not_running() {
     let err = request_to(&unique_pipe("absent"), &Request::Status).unwrap_err();
     assert!(matches!(err, ClientError::NotRunning), "{err:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handler_sees_the_client_hang_up() {
+    use std::{io::Write, sync::atomic::AtomicBool, time::Duration};
+
+    let name = unique_pipe("hangup");
+    let noticed = Arc::new(AtomicBool::new(false));
+    let flag = noticed.clone();
+    let listener = server::bind(&name).unwrap();
+    let handler: server::Handler = Arc::new(move |client: ClientInfo, _req: Request| {
+        assert!(!client.hung_up.is_set());
+        // Wait like a pending approval would, until the client goes away.
+        for _ in 0..100 {
+            if client.hung_up.is_set() {
+                flag.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Response::error(ErrorCode::Timeout, "gone")
+    });
+    tokio::spawn(listener.serve(handler));
+
+    let n = name.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&n)
+            .unwrap();
+        pipe.write_all(b"{\"v\":2,\"request\":{\"type\":\"status\"}}\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // Dropped without reading the reply.
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..100 {
+        if noticed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(noticed.load(Ordering::SeqCst));
+}

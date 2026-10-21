@@ -1,23 +1,36 @@
+// Desktop only: the CLI agent and browser native host (named pipes), Windows
+// Hello, the PC's sync hub, the tray and the quick-search window. The Android
+// build has fingerprint unlock and the phone's sync client instead.
+#[cfg(desktop)]
 mod agent;
+mod autofill;
+#[cfg(desktop)]
+mod browser;
+mod clipboard;
 mod dto;
+mod fingerprint;
+#[cfg(desktop)]
 mod hello;
 mod io;
+mod logins;
 mod palette;
+mod phone_sync;
 mod pin;
 mod profiles;
 mod security;
+mod shared;
+mod site;
+#[cfg(desktop)]
+mod sync;
 mod tools;
+#[cfg(desktop)]
 mod tray;
 
 use std::{
-    ops::RangeInclusive,
+    ops::{Deref, RangeInclusive},
     path::PathBuf,
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::dto::CustomFieldInput;
@@ -25,7 +38,10 @@ use hide_core::{
     CustomField, Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString,
     TotpConfig, Uuid, Vault, generator,
 };
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::ShortcutState;
 use zeroize::Zeroizing;
 
@@ -34,159 +50,81 @@ use crate::dto::{
 };
 
 pub(crate) const DEFAULT_AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
-pub(crate) const DEFAULT_CLIPBOARD_CLEAR: Duration = hide_clipboard::DEFAULT_CLEAR_AFTER;
+pub(crate) const DEFAULT_CLIPBOARD_CLEAR: Duration = clipboard::DEFAULT_CLEAR_AFTER;
 /// Choices offered in Settings; anything else is refused.
-const AUTO_LOCK_RANGE: RangeInclusive<u64> = 60..=60 * 60;
-const CLIPBOARD_CLEAR_RANGE: RangeInclusive<u64> = 10..=5 * 60;
+pub(crate) const AUTO_LOCK_RANGE: RangeInclusive<u64> = 60..=60 * 60;
+pub(crate) const CLIPBOARD_CLEAR_RANGE: RangeInclusive<u64> = 10..=5 * 60;
 const MIN_MASTER_PASSWORD_LEN: usize = 8;
 
+/// The Tauri side's state. The vault session itself is process-wide
+/// ([`shared::Shared`], reached through `Deref`), so the Android autofill
+/// service works on the same unlocked vault.
 pub(crate) struct AppState {
-    pub(crate) path: PathBuf,
-    session: Mutex<Session>,
+    shared: &'static shared::Shared,
+    #[cfg(desktop)]
     pub(crate) agent: agent::AgentState,
+    #[cfg(desktop)]
+    pub(crate) browser: browser::BrowserState,
+    #[cfg(desktop)]
     pub(crate) palette: palette::PaletteState,
     pub(crate) reminders: security::Reminders,
     pub(crate) import: io::ImportState,
-    pub(crate) pin: pin::PinState,
+    #[cfg(desktop)]
+    pub(crate) sync: sync::SyncState,
+    #[cfg(mobile)]
+    pub(crate) phone: phone_sync::PhoneSync,
+    #[cfg(desktop)]
     pub(crate) tray: tray::TrayState,
-    pub(crate) timing: Timing,
 }
 
-/// The user's auto-lock and clipboard timeouts, read on every tick and copy.
-pub(crate) struct Timing {
-    auto_lock_secs: AtomicU64,
-    clipboard_clear_secs: AtomicU64,
-}
+impl Deref for AppState {
+    type Target = shared::Shared;
 
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            auto_lock_secs: AtomicU64::new(DEFAULT_AUTO_LOCK.as_secs()),
-            clipboard_clear_secs: AtomicU64::new(DEFAULT_CLIPBOARD_CLEAR.as_secs()),
-        }
-    }
-}
-
-impl Timing {
-    fn auto_lock(&self) -> Duration {
-        Duration::from_secs(self.auto_lock_secs.load(Ordering::Relaxed))
-    }
-
-    fn clipboard_clear(&self) -> Duration {
-        Duration::from_secs(self.clipboard_clear_secs.load(Ordering::Relaxed))
-    }
-
-    /// Takes saved values, falling back to the defaults for anything out of range.
-    fn load(&self, settings: &palette::Settings) {
-        let pick = |v: u64, range: &RangeInclusive<u64>, default: Duration| {
-            if range.contains(&v) {
-                v
-            } else {
-                default.as_secs()
-            }
-        };
-        self.auto_lock_secs.store(
-            pick(settings.auto_lock_secs, &AUTO_LOCK_RANGE, DEFAULT_AUTO_LOCK),
-            Ordering::Relaxed,
-        );
-        self.clipboard_clear_secs.store(
-            pick(
-                settings.clipboard_clear_secs,
-                &CLIPBOARD_CLEAR_RANGE,
-                DEFAULT_CLIPBOARD_CLEAR,
-            ),
-            Ordering::Relaxed,
-        );
-    }
-}
-
-pub(crate) struct Session {
-    pub(crate) vault: Option<Vault>,
-    last_activity: Instant,
-    /// Last secret we copied, so locking or quitting can clear it.
-    copied: Option<Zeroizing<String>>,
-}
-
-impl Session {
-    fn lock(&mut self) {
-        self.vault = None;
-        if let Some(secret) = self.copied.take() {
-            let _ = hide_clipboard::clear_if_unchanged(&secret);
-        }
+    fn deref(&self) -> &shared::Shared {
+        self.shared
     }
 }
 
 impl AppState {
-    pub(crate) fn session(&self) -> MutexGuard<'_, Session> {
-        self.session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(crate) fn touch(&self) {
-        self.session().last_activity = Instant::now();
-    }
-
     /// Locks the vault and drops any pending or remembered CLI approvals.
     fn lock_all(&self) {
-        self.session().lock();
+        self.lock_session();
+        #[cfg(desktop)]
         self.agent.reset();
         self.import.reset();
+        #[cfg(desktop)]
+        self.sync.on_lock();
+    }
+}
+
+/// What the app does after any unlock, lock or change of the shared session,
+/// including those the Android autofill service makes without the UI.
+struct TauriHooks(AppHandle);
+
+impl shared::Hooks for TauriHooks {
+    fn unlocked(&self) {
+        security::remind(&self.0);
+        // Opening the app on the phone syncs with the PC.
+        #[cfg(mobile)]
+        self.0.state::<AppState>().phone.soon(Duration::ZERO);
+        let _ = self.0.emit("vault-unlocked", ());
     }
 
-    fn vault_op<T>(&self, touch: bool, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
-        let mut session = self.session();
-        if touch {
-            session.last_activity = Instant::now();
-        }
-        let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
-        vault.refresh()?;
-        f(vault)
+    fn locked(&self, reason: &str) {
+        self.0.state::<AppState>().lock_all();
+        let _ = self.0.emit("vault-locked", reason);
     }
 
-    fn mutate_op<T>(
-        &self,
-        touch: bool,
-        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
-    ) -> CmdResult<T> {
-        self.vault_op(touch, |vault| {
-            let result = f(vault).and_then(|out| {
-                vault.save()?;
-                Ok(out)
-            });
-            if result.is_err() && vault.is_dirty() {
-                let _ = vault.revert();
-            }
-            result
-        })
+    fn changed(&self) {
+        // The phone sends its changes to the PC a few seconds later.
+        #[cfg(mobile)]
+        self.0.state::<AppState>().phone.local_change();
     }
+}
 
-    /// Runs `f` on the unlocked vault after picking up changes made elsewhere
-    /// (e.g. by the CLI). Counts as user activity.
-    pub(crate) fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
-        self.vault_op(true, f)
-    }
-
-    /// Like `with_vault`, then saves. On failure the in-memory vault is reverted
-    /// to what's on disk, so the UI never shows changes that weren't saved.
-    pub(crate) fn mutate<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
-        self.mutate_op(true, f)
-    }
-
-    /// For CLI requests, which mustn't keep an idle vault unlocked.
-    pub(crate) fn with_vault_quiet<T>(
-        &self,
-        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
-    ) -> CmdResult<T> {
-        self.vault_op(false, f)
-    }
-
-    pub(crate) fn mutate_quiet<T>(
-        &self,
-        f: impl FnOnce(&mut Vault) -> CmdResult<T>,
-    ) -> CmdResult<T> {
-        self.mutate_op(false, f)
-    }
+/// Makes `vault` the open vault after any kind of unlock.
+pub(crate) fn set_unlocked(app: &AppHandle, vault: Vault) {
+    app.state::<AppState>().set_unlocked(vault);
 }
 
 /// Runs blocking work (Argon2 takes a few hundred ms) off the main thread.
@@ -198,7 +136,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| CommandError::Failed(e.to_string()))?
 }
 
-fn check_new_password(password: &str) -> CmdResult<()> {
+pub(crate) fn check_new_password(password: &str) -> CmdResult<()> {
     if password.chars().count() < MIN_MASTER_PASSWORD_LEN {
         return Err(CommandError::Invalid(format!(
             "Use at least {MIN_MASTER_PASSWORD_LEN} characters."
@@ -256,6 +194,9 @@ async fn create_vault(app: AppHandle, password: String) -> CmdResult<()> {
         let vault = Vault::create(&state.path, &password, KdfParams::default())?;
         // A new vault has a new key, so an old PIN wrap at this path is dropped.
         pin::password_verified(&app, &vault.vault_key_bytes());
+        // A pairing made for an earlier vault can't sync this one.
+        #[cfg(mobile)]
+        phone_sync::forget_pairing(&app);
         let mut session = state.session();
         session.vault = Some(vault);
         session.last_activity = Instant::now();
@@ -272,12 +213,7 @@ async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
         let vault = Vault::open(&state.path, &password)?;
         // Restarts the PIN's 3-day window.
         pin::password_verified(&app, &vault.vault_key_bytes());
-        {
-            let mut session = state.session();
-            session.vault = Some(vault);
-            session.last_activity = Instant::now();
-        }
-        security::remind(&app);
+        set_unlocked(&app, vault);
         Ok(())
     })
     .await
@@ -290,7 +226,9 @@ fn lock(state: State<'_, AppState>) {
 
 /// Records user activity for auto-lock; returns whether the vault is still unlocked.
 #[tauri::command]
-fn touch(state: State<'_, AppState>) -> bool {
+fn touch(app: AppHandle, state: State<'_, AppState>) -> bool {
+    // A phone woken after a long sleep must lock before the tap counts.
+    lock_if_idle(&app);
     let mut session = state.session();
     session.last_activity = Instant::now();
     session.vault.is_some()
@@ -348,13 +286,18 @@ fn copy_text(state: State<'_, AppState>, value: String) -> CmdResult<()> {
 }
 
 fn copy_and_schedule_clear(state: &AppState, value: Zeroizing<String>) -> CmdResult<()> {
-    hide_clipboard::copy_secret(&value)
+    clipboard::copy_secret(&value)
         .map_err(|e| CommandError::Failed(format!("Couldn't copy: {e}")))?;
     let to_clear = value.clone();
     let after = state.timing.clipboard_clear();
     thread::spawn(move || {
-        thread::sleep(after);
-        let _ = hide_clipboard::clear_if_unchanged(&to_clear);
+        // On the wall clock too: a sleeping phone doesn't advance `sleep`.
+        let deadline = SystemTime::now() + after;
+        let started = Instant::now();
+        while started.elapsed() < after && SystemTime::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+        }
+        clipboard::clear_if_unchanged(&to_clear);
     });
     state.session().copied = Some(value);
     Ok(())
@@ -631,79 +574,140 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
     Ok(id)
 }
 
+/// Locks the vault if it's been idle past the timeout, and tells the UI.
+fn lock_if_idle(app: &AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    if !state.is_idle() {
+        return false;
+    }
+    state.lock_all();
+    let _ = app.emit("vault-locked", "idle");
+    true
+}
+
 /// Locks the vault after the auto-lock timeout without activity and tells the UI.
 fn spawn_auto_lock(app: AppHandle) {
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_secs(5));
-            let state = app.state::<AppState>();
-            let idle = {
-                let session = state.session();
-                session.vault.is_some()
-                    && session.last_activity.elapsed() >= state.timing.auto_lock()
-            };
-            if idle {
-                state.lock_all();
-                let _ = app.emit("vault-locked", "idle");
-            }
+            lock_if_idle(&app);
         }
     });
 }
 
+#[derive(serde::Serialize)]
+struct PlatformInfo {
+    os: &'static str,
+    mobile: bool,
+}
+
+/// Which build this is, so the UI can hide what this platform doesn't have.
+#[tauri::command]
+fn platform_info() -> PlatformInfo {
+    PlatformInfo {
+        os: std::env::consts::OS,
+        mobile: cfg!(mobile),
+    }
+}
+
+/// Where the vault lives: `%APPDATA%\HideOS` (or `$HIDE_VAULT`) on the PC,
+/// the app's private data folder on Android.
+fn vault_path(app: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(desktop)]
+    let path = {
+        let _ = app;
+        hide_core::default_vault_path().ok_or("couldn't determine the data directory")?
+    };
+    #[cfg(mobile)]
+    let path = app.path().app_data_dir()?.join(autofill::VAULT_FILE);
+    Ok(path)
+}
+
+/// The process-wide session. On Android both folders are the app's data
+/// folder (`Context.getDataDir()`), which is what the autofill service passes
+/// when it gets there first.
+fn shared_session(app: &AppHandle) -> Result<&'static shared::Shared, Box<dyn std::error::Error>> {
+    let data_dir = app.path().app_local_data_dir()?;
+    Ok(shared::init(vault_path(app)?, data_dir))
+}
+
+fn app_state(shared: &'static shared::Shared) -> AppState {
+    AppState {
+        shared,
+        #[cfg(desktop)]
+        agent: agent::AgentState::default(),
+        #[cfg(desktop)]
+        browser: browser::BrowserState::default(),
+        #[cfg(desktop)]
+        palette: palette::PaletteState::default(),
+        reminders: security::Reminders::default(),
+        import: io::ImportState::default(),
+        #[cfg(desktop)]
+        sync: sync::SyncState::default(),
+        #[cfg(mobile)]
+        phone: phone_sync::PhoneSync::default(),
+        #[cfg(desktop)]
+        tray: tray::TrayState::default(),
+    }
+}
+
+#[cfg(desktop)]
+fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
+    agent::start(app.handle().clone());
+    browser::setup(app.handle());
+    sync::setup(app.handle());
+    palette::setup(app.handle())?;
+    tray::setup(app.handle())?;
+    if let Some(main) = app.get_webview_window("main") {
+        let handle = app.handle().clone();
+        main.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if handle.state::<AppState>().tray.close_to_tray() {
+                    api.prevent_close();
+                    tray::hide_main(&handle);
+                } else {
+                    // The hidden palette window would otherwise keep the app running.
+                    handle.exit(0);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let path = hide_core::default_vault_path().expect("couldn't determine the data directory");
-    tauri::Builder::default()
-        .manage(AppState {
-            path,
-            session: Mutex::new(Session {
-                vault: None,
-                last_activity: Instant::now(),
-                copied: None,
-            }),
-            agent: agent::AgentState::default(),
-            palette: palette::PaletteState::default(),
-            reminders: security::Reminders::default(),
-            import: io::ImportState::default(),
-            pin: pin::PinState::default(),
-            tray: tray::TrayState::default(),
-            timing: Timing::default(),
-        })
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        palette::toggle(app);
-                    }
-                })
-                .build(),
-        )
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    palette::toggle(app);
+                }
+            })
+            .build(),
+    );
+    #[cfg(mobile)]
+    let builder = builder
+        .plugin(tauri_plugin_hideos_keystore::init())
+        .plugin(tauri_plugin_barcode_scanner::init());
+    builder
         .setup(|app| {
-            app.state::<AppState>()
-                .timing
-                .load(&palette::load_settings(app.handle()));
+            let shared = shared_session(app.handle())?;
+            app.manage(app_state(shared));
+            shared.timing.load(&palette::load_settings(app.handle()));
+            shared.set_hooks(Box::new(TauriHooks(app.handle().clone())));
+            clipboard::setup(app.handle());
             spawn_auto_lock(app.handle().clone());
-            agent::start(app.handle().clone());
             security::spawn_reminders(app.handle().clone());
-            palette::setup(app.handle())?;
-            tray::setup(app.handle())?;
-            if let Some(main) = app.get_webview_window("main") {
-                let handle = app.handle().clone();
-                main.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        if handle.state::<AppState>().tray.close_to_tray() {
-                            api.prevent_close();
-                            tray::hide_main(&handle);
-                        } else {
-                            // The hidden palette window would otherwise keep the app running.
-                            handle.exit(0);
-                        }
-                    }
-                });
-            }
+            #[cfg(desktop)]
+            setup_desktop(app)?;
+            #[cfg(mobile)]
+            phone_sync::setup(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -723,9 +727,27 @@ pub fn run() {
             delete_entry,
             generate_password,
             generate_passphrase,
+            platform_info,
+            #[cfg(desktop)]
             agent::agent_requests,
+            #[cfg(desktop)]
             agent::answer_agent_request,
+            #[cfg(desktop)]
             agent::agent_status,
+            #[cfg(desktop)]
+            browser::browser_status,
+            #[cfg(desktop)]
+            browser::browser_repair,
+            #[cfg(desktop)]
+            browser::browser_paired,
+            #[cfg(desktop)]
+            browser::browser_revoke,
+            #[cfg(desktop)]
+            browser::browser_set_enabled,
+            #[cfg(desktop)]
+            browser::browser_pair_pending,
+            #[cfg(desktop)]
+            browser::browser_pair_decision,
             profiles::list_profiles,
             profiles::save_profile,
             profiles::delete_profile,
@@ -734,22 +756,49 @@ pub fn run() {
             tools::totp_code,
             tools::key_templates,
             tools::open_manage_page,
+            tools::parse_totp_qr,
+            #[cfg(desktop)]
             tools::scan_qr_from_clipboard,
+            #[cfg(desktop)]
             palette::palette_hide,
+            #[cfg(desktop)]
             palette::show_main,
+            #[cfg(desktop)]
             palette::get_hotkey,
+            #[cfg(desktop)]
             palette::set_hotkey,
+            #[cfg(desktop)]
             hello::hello_status,
+            #[cfg(desktop)]
             hello::hello_enable,
+            #[cfg(desktop)]
             hello::hello_disable,
+            #[cfg(desktop)]
             hello::hello_unlock,
+            #[cfg(mobile)]
+            autofill::autofill_status,
+            #[cfg(mobile)]
+            autofill::autofill_enable,
+            #[cfg(mobile)]
+            autofill::autofill_disable,
+            #[cfg(mobile)]
+            fingerprint::fingerprint_status,
+            #[cfg(mobile)]
+            fingerprint::fingerprint_enable,
+            #[cfg(mobile)]
+            fingerprint::fingerprint_disable,
+            #[cfg(mobile)]
+            fingerprint::fingerprint_unlock,
             pin::pin_status,
             pin::pin_enable,
             pin::pin_disable,
             pin::pin_unlock,
+            #[cfg(desktop)]
             tray::get_close_to_tray,
+            #[cfg(desktop)]
             tray::set_close_to_tray,
             security::health_report,
+            security::find_duplicate_key,
             security::breach_check,
             security::key_check_supported,
             security::check_key,
@@ -759,12 +808,64 @@ pub fn run() {
             io::import_cancel,
             io::shred_import_source,
             io::export_backup,
+            io::export_password_csv,
+            io::shred_password_csv,
+            #[cfg(desktop)]
+            sync::sync_status,
+            #[cfg(desktop)]
+            sync::sync_set_enabled,
+            #[cfg(desktop)]
+            sync::sync_set_port,
+            #[cfg(desktop)]
+            sync::sync_pair_start,
+            #[cfg(desktop)]
+            sync::sync_pair_cancel,
+            #[cfg(desktop)]
+            sync::sync_pair_pending,
+            #[cfg(desktop)]
+            sync::sync_pair_decision,
+            #[cfg(desktop)]
+            sync::sync_devices,
+            #[cfg(desktop)]
+            sync::sync_device_rename,
+            #[cfg(desktop)]
+            sync::sync_device_revoke,
+            #[cfg(mobile)]
+            phone_sync::phone_sync_status,
+            #[cfg(mobile)]
+            phone_sync::phone_pair_preview,
+            #[cfg(mobile)]
+            phone_sync::phone_pair,
+            #[cfg(mobile)]
+            phone_sync::phone_pair_finish,
+            #[cfg(mobile)]
+            phone_sync::phone_pair_abandon,
+            #[cfg(mobile)]
+            phone_sync::phone_sync_now,
+            #[cfg(mobile)]
+            phone_sync::phone_unpair,
+            #[cfg(mobile)]
+            phone_sync::phone_set_address,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HideOS")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            RunEvent::Exit => {
                 app.state::<AppState>().lock_all();
+                #[cfg(desktop)]
+                sync::shutdown(&app.state::<AppState>());
             }
+            // Back from the background: lock if it sat idle (the phone may
+            // have slept), else sync with the PC.
+            RunEvent::Resumed if app.try_state::<AppState>().is_some() => {
+                let locked = lock_if_idle(app);
+                #[cfg(mobile)]
+                if !locked {
+                    app.state::<AppState>().phone.resumed();
+                }
+                #[cfg(desktop)]
+                let _ = locked;
+            }
+            _ => {}
         });
 }

@@ -11,21 +11,49 @@ name = "hideos_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+serde_json = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
-hide-agent = { path = "../../../crates/hide-agent", features = ["server"] }
-hide-clipboard = { path = "../../../crates/hide-clipboard" }
 hide-core = { path = "../../../crates/hide-core" }
 hide-net = { path = "../../../crates/hide-net" }
+hide-sync = { path = "../../../crates/hide-sync" }
+mdns-sd = { version = "0.21.5", default-features = false }
+psl = "2.1.241"
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 rqrr = "0.11.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.1"
+subtle = "2.6.1"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
-windows = { version = "0.62", features = ["Security_Credentials", "Security_Cryptography", "Storage_Streams", "Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography"] }
+url = "2.5.8"
 zeroize = "1.9.1"
+
+# The desktop app's extras: the CLI agent and browser native host over named
+# pipes, the Windows clipboard, the quick-search hotkey.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+hide-agent = { path = "../../../crates/hide-agent", features = ["server"] }
+hide-clipboard = { path = "../../../crates/hide-clipboard" }
+tauri-plugin-global-shortcut = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Security_Credentials", "Security_Cryptography", "Storage_Streams", "Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_SystemInformation"] }
+winreg = "0.56.0"
+
+# Android: the Keystore (fingerprint and PIN unlock, the sync key, the
+# clipboard) and the camera QR scanner for pairing.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+tauri-plugin-hideos-keystore = { path = "plugins/keystore" }
+
+# The autofill service calls into the vault session without Tauri.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

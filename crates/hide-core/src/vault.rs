@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -15,6 +15,7 @@ use crate::{
     entry::Entry,
     error::{Error, Result},
     format::{HEADER_LEN, Header, KDF_SECTION_LEN, WRAPPED_KEY_LEN},
+    merge::{Replica, TOMBSTONE_TTL, Tombstone},
     profile::Profile,
     project::TrustedProject,
 };
@@ -25,12 +26,21 @@ pub const DEFAULT_BACKUP_COUNT: usize = 10;
 /// keep opening.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct VaultData {
+    /// Identifies this vault for sync: copies of one vault share it. Made on
+    /// create, or on the first save of a vault from before sync existed.
+    #[serde(default)]
+    pub vault_id: Option<Uuid>,
     #[serde(default)]
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub profiles: Vec<Profile>,
     #[serde(default)]
     pub trusted_projects: Vec<TrustedProject>,
+    /// Deleted entries, so sync deletes them on other devices too.
+    #[serde(default)]
+    pub deleted: Vec<Tombstone>,
+    #[serde(default)]
+    pub deleted_profiles: Vec<Tombstone>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -73,7 +83,10 @@ impl Vault {
             path,
             header,
             vault_key,
-            data: VaultData::default(),
+            data: VaultData {
+                vault_id: Some(Uuid::new_v4()),
+                ..VaultData::default()
+            },
             dirty: true,
             backup_count: DEFAULT_BACKUP_COUNT,
         };
@@ -263,9 +276,16 @@ impl Vault {
         self.data.entries.iter().filter(move |e| e.matches(&query))
     }
 
-    pub fn add(&mut self, entry: Entry) -> Result<Uuid> {
+    /// Adds an entry. Re-adding a deleted one (e.g. from a backup) drops its
+    /// deletion record and bumps `rev`, so sync brings it back everywhere.
+    pub fn add(&mut self, mut entry: Entry) -> Result<Uuid> {
         if self.get(entry.id).is_some() {
             return Err(Error::DuplicateEntry(entry.id));
+        }
+        if let Some(i) = self.data.deleted.iter().position(|t| t.id == entry.id) {
+            let tombstone = self.data.deleted.remove(i);
+            entry.rev = entry.rev.max(tombstone.rev) + 1;
+            entry.updated = Utc::now();
         }
         let id = entry.id;
         self.data.entries.push(entry);
@@ -273,12 +293,14 @@ impl Vault {
         Ok(id)
     }
 
-    /// Edits an entry in place and bumps `updated`. The id can't be changed.
+    /// Edits an entry in place and bumps `updated` and `rev`. The id can't be changed.
     pub fn update(&mut self, id: Uuid, edit: impl FnOnce(&mut Entry)) -> Result<()> {
         let entry = self.entry_mut(id)?;
+        let rev = entry.rev;
         edit(entry);
         entry.id = id;
         entry.updated = Utc::now();
+        entry.rev = rev + 1;
         self.dirty = true;
         Ok(())
     }
@@ -291,10 +313,115 @@ impl Vault {
             .position(|e| e.id == id)
             .ok_or(Error::EntryNotFound(id))?;
         self.dirty = true;
+        let now = Utc::now();
         for profile in &mut self.data.profiles {
+            let before = profile.vars.len();
             profile.vars.retain(|v| v.entry != id);
+            if profile.vars.len() != before {
+                profile.updated = now;
+                profile.rev += 1;
+            }
         }
-        Ok(self.data.entries.remove(index))
+        let entry = self.data.entries.remove(index);
+        prune_tombstones(&mut self.data.deleted, now);
+        self.data.deleted.retain(|t| t.id != id);
+        self.data.deleted.push(Tombstone::of_entry(&entry, now));
+        Ok(entry)
+    }
+
+    pub(crate) fn record_deleted_profile(&mut self, profile: &Profile) {
+        let now = Utc::now();
+        prune_tombstones(&mut self.data.deleted_profiles, now);
+        self.data.deleted_profiles.retain(|t| t.id != profile.id);
+        self.data
+            .deleted_profiles
+            .push(Tombstone::of_profile(profile, now));
+    }
+
+    /// Like [`Vault::add`] for entries: re-adding a deleted profile revives it.
+    pub(crate) fn revive_profile(&mut self, profile: &mut Profile) {
+        if let Some(i) = self
+            .data
+            .deleted_profiles
+            .iter()
+            .position(|t| t.id == profile.id)
+        {
+            let tombstone = self.data.deleted_profiles.remove(i);
+            profile.rev = profile.rev.max(tombstone.rev) + 1;
+            profile.updated = Utc::now();
+        }
+    }
+
+    /// This vault's sync identity, if it has one yet (see [`Vault::ensure_vault_id`]).
+    pub fn vault_id(&self) -> Option<Uuid> {
+        self.data.vault_id
+    }
+
+    /// Gives an older vault its sync identity; save afterwards to keep it.
+    pub fn ensure_vault_id(&mut self) -> Uuid {
+        if let Some(id) = self.data.vault_id {
+            return id;
+        }
+        let id = Uuid::new_v4();
+        self.data.vault_id = Some(id);
+        self.dirty = true;
+        id
+    }
+
+    /// For a phone creating its copy of the PC's vault when pairing.
+    pub fn set_vault_id(&mut self, id: Uuid) {
+        if self.data.vault_id != Some(id) {
+            self.data.vault_id = Some(id);
+            self.dirty = true;
+        }
+    }
+
+    /// Deletion records of entries, kept for [`crate::merge::TOMBSTONE_TTL`].
+    pub fn deleted_entries(&self) -> &[Tombstone] {
+        &self.data.deleted
+    }
+
+    pub fn deleted_profiles(&self) -> &[Tombstone] {
+        &self.data.deleted_profiles
+    }
+
+    /// A copy of everything that syncs.
+    pub fn replica(&self) -> Replica {
+        Replica {
+            vault_id: self.data.vault_id,
+            entries: self.data.entries.clone(),
+            profiles: self.data.profiles.clone(),
+            deleted_entries: self.data.deleted.clone(),
+            deleted_profiles: self.data.deleted_profiles.clone(),
+        }
+    }
+
+    /// Replaces everything that syncs with `replica`, usually the result of
+    /// [`crate::merge::merge`]. Trusted project files stay. Marks the vault
+    /// dirty only if something changed; save afterwards.
+    pub fn apply_replica(&mut self, replica: Replica) {
+        let Replica {
+            vault_id,
+            entries,
+            profiles,
+            deleted_entries,
+            deleted_profiles,
+        } = replica;
+        let vault_id = vault_id.or(self.data.vault_id);
+        if self.data.vault_id == vault_id
+            && self.data.entries == entries
+            && self.data.profiles == profiles
+            && self.data.deleted == deleted_entries
+            && self.data.deleted_profiles == deleted_profiles
+        {
+            return;
+        }
+        self.data.vault_id = vault_id;
+        self.data.entries = entries;
+        self.data.profiles = profiles;
+        self.data.deleted = deleted_entries;
+        self.data.deleted_profiles = deleted_profiles;
+        self.dirty = true;
     }
 
     pub fn mark_used(&mut self, id: Uuid) -> Result<()> {
@@ -337,6 +464,7 @@ impl Vault {
             }
         };
 
+        self.data.vault_id.get_or_insert_with(Uuid::new_v4);
         let mut header = self.header.clone();
         header.revision = next_revision;
         header.payload_nonce = crypto::random_array()?;
@@ -390,6 +518,10 @@ impl Vault {
         }
         Ok(())
     }
+}
+
+fn prune_tombstones(tombstones: &mut Vec<Tombstone>, now: DateTime<Utc>) {
+    tombstones.retain(|t| t.deleted_at >= now - TOMBSTONE_TTL);
 }
 
 fn wrap_vault_key(

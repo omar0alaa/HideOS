@@ -134,6 +134,8 @@
           </label>
         {:else if format === "bitwarden"}
           <p class="hint">Use Bitwarden's “.json” export, not “.json (Encrypted)”.</p>
+        {:else if format === "apple_csv"}
+          <p class="hint">2FA codes from Apple's OTPAuth column become each login's 2FA. A login saved for several websites becomes one entry.</p>
         {/if}
         {#if error}<p class="error-text" role="alert">{error}</p>{/if}
       </form>

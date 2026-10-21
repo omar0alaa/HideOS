@@ -5,8 +5,10 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
+#[cfg(desktop)]
+use crate::blocking;
 use crate::{
-    AppState, blocking,
+    AppState,
     dto::{CmdResult, CommandError},
     find,
 };
@@ -46,7 +48,29 @@ pub struct ScannedTotp {
     account: String,
 }
 
+fn scanned_totp(content: &str) -> CmdResult<ScannedTotp> {
+    let config = TotpConfig::parse_uri(content)?;
+    Ok(ScannedTotp {
+        uri: content.to_owned(),
+        issuer: config.issuer.clone(),
+        account: config.account.clone(),
+    })
+}
+
+/// A QR code the phone's camera read, checked like a clipboard scan.
+#[tauri::command]
+pub fn parse_totp_qr(content: String) -> CmdResult<ScannedTotp> {
+    let content = content.trim();
+    if !content.starts_with("otpauth://") {
+        return Err(CommandError::Invalid(
+            "That QR code isn't a 2FA setup code.".into(),
+        ));
+    }
+    scanned_totp(content)
+}
+
 /// Reads a 2FA QR code from a screenshot on the clipboard (e.g. Win+Shift+S).
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn scan_qr_from_clipboard() -> CmdResult<ScannedTotp> {
     blocking(|| {
@@ -64,12 +88,7 @@ pub async fn scan_qr_from_clipboard() -> CmdResult<ScannedTotp> {
                 continue;
             };
             if content.starts_with("otpauth://") {
-                let config = TotpConfig::parse_uri(&content)?;
-                return Ok(ScannedTotp {
-                    uri: content,
-                    issuer: config.issuer.clone(),
-                    account: config.account.clone(),
-                });
+                return scanned_totp(&content);
             }
         }
         Err(CommandError::Invalid(

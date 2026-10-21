@@ -1,0 +1,13 @@
+<form action="/login" method="post">
+  <div style="position:absolute; left:-9999px; top:0">
+    <input type="text" name="hp_user" tabindex="-1" autocomplete="off" />
+    <input type="password" name="hp_pass" tabindex="-1" />
+  </div>
+  <input type="text" name="website" style="display:none" />
+  <input type="password" name="trap_pw" style="opacity:0" />
+  <input type="email" name="email_confirm" aria-hidden="true" tabindex="-1" />
+  <p hidden><input type="password" name="hidden_pw" /></p>
+  <label>Email <input type="email" name="email" id="real_email" /></label>
+  <label>Password <input type="password" name="password" id="real_pw" /></label>
+  <button type="submit">Sign in</button>
+</form>

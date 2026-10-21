@@ -33,7 +33,13 @@ pub struct Entry {
     #[serde(default)]
     pub fields: Vec<CustomField>,
     pub created: DateTime<Utc>,
+    /// When the entry last changed, by the clock of the device that changed it.
     pub updated: DateTime<Utc>,
+    /// Bumped on every change ([`crate::Vault::update`]). Sync compares this
+    /// before `updated`, so a device with a wrong clock can't win by it.
+    #[serde(default)]
+    pub rev: u64,
+    /// Local usage stat: changing it doesn't bump `rev`; sync keeps the later one.
     #[serde(default)]
     pub last_used: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -254,6 +260,7 @@ impl Entry {
             fields: Vec::new(),
             created: now,
             updated: now,
+            rev: 0,
             last_used: None,
             expires_at: None,
             history: Vec::new(),

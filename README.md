@@ -24,7 +24,8 @@ See [PLAN.md](PLAN.md) for the roadmap.
 | `crates/hide-core` | Vault format, crypto, entries, generator |
 | `crates/hide-clipboard` | Clipboard copy and clear, shared by the CLI and the app |
 | `crates/hide-agent` | Named-pipe protocol between the app and the CLI |
-| `crates/hide-net` | The only networked code: breach lookups and key validation, run on request |
+| `crates/hide-net` | The only code that reaches the internet: breach lookups and key validation, run on request |
+| `crates/hide-sync` | Wi-Fi sync with phones on the local network: pairing, the Noise channel, the protocol |
 | `crates/hide-cli` | The `hide` command |
 | `apps/desktop` | Tauri 2 + SvelteKit desktop app |
 
@@ -89,6 +90,22 @@ hide export everything.json --format json --plaintext
 ```
 
 Imports show a preview first. Duplicates (same title, type and secret) are skipped, and title clashes get a number. `--delete-source` overwrites the plaintext export before deleting it. The desktop app has the same import and backup under **Settings → Backup & import**.
+
+#### Apple and Google passwords
+
+Neither Apple Passwords (iCloud Keychain) nor Google Password Manager has an API for other apps, so logins move as their CSV files, both ways:
+
+```bash
+hide import "Google Passwords.csv" --delete-source   # name,url,username,password,note
+hide import Passwords.csv --delete-source            # Apple: Title,URL,Username,Password,Notes,OTPAuth
+hide export hideos-for-google.csv --format google-csv --plaintext
+hide export hideos-for-apple.csv --format apple-csv --plaintext
+```
+
+- **Getting a file:** Google: passwords.google.com → Settings → Export passwords. Apple: Passwords app on a Mac → File → Export All Passwords to File; iPhone/iPad (iOS 18.2+): Settings → Apps → Safari → Export; Windows: iCloud Passwords → select accounts → Export Passwords. Both are detected by their header row (`--format apple-csv` forces Apple's).
+- **Importing:** Apple's `OTPAuth` (`otpauth://…`) becomes the login's 2FA. Rows for the same login on several websites become one entry with several URLs; repeated rows are imported once.
+- **Exporting:** logins only (not keys, tokens or notes), one row per website. The Apple file includes 2FA as `otpauth://` URIs; Google's has no column for it. Logins without a website are written too, but Google and Apple may skip them. Then import at passwords.google.com → Settings → Import passwords, or in the Passwords app on a Mac with File → Import Passwords from File.
+- The files are unencrypted. Values are written exactly as stored, so a password starting with `=`, `+`, `-` or `@` stays intact, which also means a spreadsheet app could treat it as a formula: don't open these files in one, and delete them once imported (the desktop app offers to do it for you).
 
 ### Entries with more than one secret
 
@@ -199,6 +216,53 @@ the CLI and `hide run` don't depend on it.
 and five for dark. The choice applies instantly to every window, including the quick-search palette,
 and is remembered between runs. Every preset is checked against WCAG contrast ratios, so body text
 stays readable.
+
+## Browser extension
+
+The HideOS extension (`apps/extension`) fills and saves website logins in Chrome, Opera, Edge and
+Firefox. It keeps nothing itself: it asks the desktop app for each login through
+`hideos-native-host.exe`, a small relay installed next to the app that talks to the same named pipe
+as the CLI. Nothing listens on a network port. The design and protocol are in
+[docs/browser-extension.md](docs/browser-extension.md).
+
+- **Install:** in Chrome, Opera or Edge open `chrome://extensions` (or `opera://extensions`,
+  `edge://extensions`), turn on Developer mode, choose **Load unpacked** and pick the extension
+  folder shown in **Settings → Browser**. In Firefox, install the signed `.xpi`.
+- **Pair:** click the HideOS icon in the toolbar and choose Pair. HideOS asks you to confirm the
+  6-digit code the extension shows. Paired browsers are listed in **Settings → Browser**, each with
+  **Revoke**.
+- **What it can do:** list the logins for the site you're on (the app decides which logins match,
+  using the public suffix list, and never sends passwords to `http:` pages for `https:` logins),
+  fill one when you ask, offer to save or update a login after you sign in, and generate passwords.
+  Listing, filling and saving need HideOS unlocked.
+- **Registration:** at every start, and from **Settings → Browser → Repair**, the app writes the
+  native host manifests to `%LOCALAPPDATA%\HideOS\native-messaging` and points the browsers'
+  per-user registry keys at them. **Allow the browser extension** in the same tab turns it all off.
+- **Building the installer:** `pnpm tauri build` in `apps/desktop` first runs
+  `src-tauri/scripts/bundle-extras.mjs`, which builds `hideos-native-host.exe` and copies it to
+  `src-tauri/binaries/` for the bundler, and copies `apps/extension/dist/chrome` into the installer
+  if it has been built (`pnpm --dir apps/extension build`). In development, `pnpm tauri dev` builds
+  the host into `target/debug` next to the app.
+
+## Sync with your phone
+
+The desktop app can keep HideOS on your phone in sync over your Wi-Fi: no cloud, no account, and
+everything end-to-end encrypted (Noise protocol) with keys exchanged once through a QR code. The PC
+is the hub; phones connect to it. The design is in [docs/sync.md](docs/sync.md).
+
+- **Turn it on:** **Settings → Devices → Sync with phones** (off by default). HideOS then listens on
+  port 48217 (changeable there) and announces itself on the local network. Windows Firewall asks
+  once to allow it on private networks.
+- **Pair:** **Pair a phone** shows a QR code that works once, for 5 minutes. On the phone open
+  HideOS → Sync with PC → Scan. The PC asks you to approve the phone; check that both show the same
+  four words.
+- **Syncing:** the phone syncs when it opens and after each change. Edits on both sides are merged
+  per entry; if both changed the same password, the other version is kept in its history. Deletions
+  carry over. Your PC must be unlocked for a phone to sync; the master password never leaves either
+  device.
+- **Remove a phone:** **Settings → Devices → Remove**. It can't connect again until paired anew.
+- **Without a phone yet:** `cargo run -p hide-sync --example phone -- <dir> pair "<QR code text>"` acts as
+  one, for testing.
 
 ## Tests
 

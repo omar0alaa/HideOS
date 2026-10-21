@@ -163,7 +163,21 @@
           {#if !e.tags.length}<span class="none">—</span>{/if}
         </span>
         <span class="c-upd muted" role="cell">{relativeTime(e.updated)}</span>
-        <span role="cell"><span class="chip status {st.tone}">{st.label}</span></span>
+        <span class="c-status" class:ok={st.tone === "ok"} role="cell"><span class="chip status {st.tone}">{st.label}</span></span>
+        <!-- Phones: copying is one tap, without opening the menu. -->
+        <span class="c-copy" role="cell">
+          <button
+            class="round-btn sm"
+            onclick={(ev) => {
+              ev.stopPropagation();
+              menuFor = null;
+              onCopy(e);
+            }}
+            aria-label="Copy {inSentence(primaryCopy(e.kind).label)} for {e.title}"
+          >
+            <Icon name="copy" size={17} />
+          </button>
+        </span>
         <span class="c-act" role="cell">
           <button
             class="round-btn sm"
@@ -618,6 +632,100 @@
     }
     .c-type {
       display: none;
+    }
+  }
+
+  .c-copy {
+    display: none;
+  }
+
+  /* Phones: a list of cards. Tap one for details; copy and the menu sit on the right. */
+  @media (max-width: 719.98px) {
+    .table-card {
+      gap: 12px;
+      padding: 16px 12px 10px;
+    }
+    header {
+      padding: 0 4px;
+    }
+    .pill-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      margin: 0 -12px;
+      padding: 0 12px 2px;
+      scrollbar-width: none;
+    }
+    .pill-tabs::-webkit-scrollbar {
+      display: none;
+    }
+    .pill-tab {
+      flex: none;
+      height: 38px;
+    }
+    .table {
+      gap: 8px;
+    }
+    .tr.head,
+    .c-type,
+    .c-tags,
+    .c-upd,
+    .c-status.ok {
+      display: none;
+    }
+    .table .tr:not(.head) {
+      grid-template-columns: minmax(0, 1fr) auto auto auto;
+      gap: 2px;
+      min-height: 68px;
+      padding: 8px 2px 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+    }
+    .table .tr.selected {
+      border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+      background: var(--accent-soft);
+    }
+    .c-status {
+      margin-right: 4px;
+    }
+    .c-copy {
+      display: flex;
+    }
+    .c-copy .round-btn,
+    .c-act .round-btn {
+      width: 44px;
+      height: 44px;
+      border-color: transparent;
+      background: transparent;
+      color: var(--text-2);
+    }
+    .c-copy .round-btn:active,
+    .c-act .round-btn:active {
+      background: var(--surface-hover);
+    }
+    .menu {
+      top: 48px;
+      width: 230px;
+    }
+    .menu.up {
+      bottom: 48px;
+    }
+    .menu button {
+      min-height: 46px;
+      font-size: 14px;
+    }
+    .group-head {
+      padding: 12px 6px 2px;
+      border-top: 0;
+    }
+    .seg button {
+      height: 34px;
+    }
+    .tag-select {
+      height: 40px;
+    }
+    footer {
+      padding: 8px 6px 6px;
     }
   }
 </style>

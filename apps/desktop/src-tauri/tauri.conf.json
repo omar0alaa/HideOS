@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HideOS",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "identifier": "com.hideos.desktop",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "node src-tauri/scripts/bundle-extras.mjs dev && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "node src-tauri/scripts/bundle-extras.mjs && pnpm build",
     "frontendDist": "../build"
   },
   "app": {
@@ -45,9 +45,16 @@
     "longDescription": "HideOS keeps passwords, API keys, tokens and 2FA secrets in one encrypted file on your PC, with a CLI that injects them into your dev tools.",
     "category": "Utility",
     "copyright": "MIT License",
+    "externalBin": [
+      "binaries/hideos-native-host"
+    ],
+    "resources": {
+      "extension-bundle/": "extension/"
+    },
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
       }
     }
   }

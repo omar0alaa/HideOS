@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, ApiError, PIN_OFFER_DISMISSED_KEY, type HelloStatus, type PinStatus, type Status } from "$lib/api";
+  import { api, ApiError, PIN_OFFER_DISMISSED_KEY, type FingerprintStatus, type PinStatus, type Status } from "$lib/api";
+  import { biometric, biometricName, platform } from "$lib/platform.svelte";
   import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
+  import PhonePair from "./PhonePair.svelte";
   import PinPad from "./PinPad.svelte";
   import PinSetup from "./PinSetup.svelte";
 
@@ -20,7 +22,11 @@
   let error = $state<string | null>(null);
   let capsLock = $state(false);
   let passwordEl = $state<HTMLInputElement>();
-  let hello = $state<HelloStatus | null>(null);
+  /** Windows Hello on the PC, the fingerprint on the phone. */
+  let hello = $state<FingerprintStatus | null>(null);
+  const bio = $derived(biometricName());
+  /** Phone with no vault yet: copying the vault from the PC instead of starting empty. */
+  let fromPc = $state(false);
   let pin = $state<PinStatus | null>(null);
   // svelte-ignore state_referenced_locally
   let ready = $state(!status.exists);
@@ -28,8 +34,10 @@
   let usePassword = $state(false);
   let pinValue = $state("");
   let shake = $state(0);
-  /** After a password unlock: offering a PIN, or setting one up. */
+  /** After a password unlock: offering a PIN (or the fingerprint, on the phone), or setting a PIN up. */
   let offer = $state<"ask" | "setup" | null>(null);
+  /** The phone's offer is the fingerprint, if it has one enrolled. */
+  let offerFingerprint = $state(false);
 
   const canHello = $derived(!creating && !!hello?.enrolled && !hello.expired);
   const canPin = $derived(!creating && !!pin?.enrolled && !pin.passwordDue);
@@ -40,7 +48,7 @@
   onMount(() => {
     if (!status.exists) return;
     Promise.all([
-      api.helloStatus().catch(() => null),
+      biometric.status().catch(() => null),
       api.pinStatus().catch(() => null),
     ]).then(([h, p]) => {
       hello = h;
@@ -64,11 +72,11 @@
     busy = true;
     error = null;
     try {
-      await api.helloUnlock();
+      await biometric.unlock();
       onUnlocked();
     } catch (err) {
       error = (err as Error).message;
-      hello = await api.helloStatus().catch(() => null);
+      hello = await biometric.status().catch(() => null);
       busy = false;
       if (!canHello) focusPassword();
     }
@@ -110,8 +118,23 @@
   /** Offer a PIN once, if no quick-unlock method is set up yet. */
   async function shouldOffer(): Promise<boolean> {
     if (offerDismissed()) return false;
-    const [p, h] = await Promise.all([api.pinStatus().catch(() => null), api.helloStatus().catch(() => null)]);
+    const [p, h] = await Promise.all([api.pinStatus().catch(() => null), biometric.status().catch(() => null)]);
+    offerFingerprint = platform.mobile && !!h?.available;
     return !!p && !p.enrolled && !h?.enrolled;
+  }
+
+  async function enableFingerprint() {
+    busy = true;
+    error = null;
+    try {
+      await biometric.enable();
+      toast("Fingerprint unlock is on");
+      finishOffer();
+    } catch (err) {
+      error = (err as Error).message;
+    } finally {
+      busy = false;
+    }
   }
 
   function finishOffer() {
@@ -163,7 +186,23 @@
   <div class="card glass">
     <div class="logo"><Icon name={view === "ask" || view === "setup" ? "grid" : "shield"} size={28} /></div>
 
-    {#if view === "ask"}
+    {#if fromPc}
+      <h1>Set up from your PC</h1>
+      <p class="lead">Copy your vault from HideOS on your PC to this phone. They keep syncing afterwards.</p>
+      <PhonePair setup onCancel={() => (fromPc = false)} onFinished={() => onUnlocked()} />
+    {:else if view === "ask" && offerFingerprint}
+      <h1>Unlock faster with your fingerprint</h1>
+      <p class="lead">Next time, touch the sensor instead of typing your master password. You'll still enter it every 14 days.</p>
+      {#if error}<p class="error-text center" role="alert">{error}</p>{/if}
+      <div class="offer-buttons">
+        <button class="btn primary big" type="button" onclick={enableFingerprint} disabled={busy}>
+          <Icon name="fingerprint" size={17} />
+          {busy ? "Waiting for your fingerprint…" : "Use fingerprint"}
+        </button>
+        <button class="btn big" type="button" onclick={() => (offer = "setup")} disabled={busy}>Use a 6-digit PIN instead</button>
+        <button class="btn ghost big" type="button" onclick={finishOffer} disabled={busy}>Not now</button>
+      </div>
+    {:else if view === "ask"}
       <h1>Unlock faster with a 6-digit PIN</h1>
       <p class="lead">Next time, type a PIN instead of your master password. You'll still enter the master password every 3 days.</p>
       <div class="offer-buttons">
@@ -193,21 +232,24 @@
         bind:value={pinValue}
         {shake}
         disabled={busy}
-        leftKey={{ label: "Use password", onClick: switchToPassword }}
         onComplete={unlockWithPin}
       />
       {#if error}<p class="error-text center" role="alert">{error}</p>{/if}
       <button class="link center" type="button" onclick={switchToPassword}>Use master password instead</button>
     {:else if view === "hello"}
       <h1>Unlock HideOS</h1>
-      <p class="lead">Use your Windows Hello PIN, fingerprint or face.</p>
+      <p class="lead">{platform.mobile ? "Touch the fingerprint sensor." : "Use your Windows Hello PIN, fingerprint or face."}</p>
       {#if notice}
         <p class="notice"><Icon name="clock" size={14} /> {notice}</p>
       {/if}
       <!-- svelte-ignore a11y_autofocus -->
       <button class="btn primary submit" type="button" onclick={unlockWithHello} disabled={busy} autofocus>
         <Icon name="fingerprint" size={16} />
-        {busy ? "Waiting for Windows Hello…" : "Unlock with Windows Hello"}
+        {#if platform.mobile}
+          {busy ? "Waiting for your fingerprint…" : "Unlock with fingerprint"}
+        {:else}
+          {busy ? "Waiting for Windows Hello…" : "Unlock with Windows Hello"}
+        {/if}
       </button>
       {#if error}<p class="error-text center" role="alert">{error}</p>{/if}
       <button class="link center" type="button" onclick={switchToPassword}>Use master password instead</button>
@@ -281,18 +323,28 @@
         </button>
       </form>
 
+      {#if creating && platform.mobile}
+        <div class="or" aria-hidden="true"><span>or</span></div>
+        <button class="btn big from-pc" type="button" onclick={() => (fromPc = true)} disabled={busy}>
+          <Icon name="monitor" size={16} /> Set up from your PC
+        </button>
+        <p class="hint">Already use HideOS on your PC? Copy your vault to this phone instead of starting empty.</p>
+      {/if}
+
       {#if quick}
         <button class="link center" type="button" onclick={() => ((usePassword = false), (error = null))}>
-          {quick === "pin" ? "Use your PIN instead" : "Use Windows Hello instead"}
+          {quick === "pin" ? "Use your PIN instead" : platform.mobile ? "Use your fingerprint instead" : "Use Windows Hello instead"}
         </button>
+      {:else if hello?.invalidated}
+        <p class="info">
+          <Icon name="fingerprint" size={14} /> A fingerprint was added or removed on this phone, so fingerprint unlock was turned
+          off. Unlock with your master password, then turn it on again in Settings.
+        </p>
       {:else if hello?.expired}
-        <p class="hint">Windows Hello unlock expired. Enter your master password, then turn it on again in Settings.</p>
+        <p class="hint">{bio} unlock expired. Enter your master password, then turn it on again in Settings.</p>
       {/if}
     {/if}
 
-    {#if view !== "ask" && view !== "setup"}
-      <p class="path" title={status.path}>{status.path}</p>
-    {/if}
   </div>
 </main>
 
@@ -397,13 +449,62 @@
     font-size: 12.5px;
     text-align: center;
   }
-  .path {
-    margin: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-align: center;
+  .or {
+    display: flex;
+    align-items: center;
+    gap: 12px;
     color: var(--muted);
-    font-size: 11.5px;
+    font-size: 12px;
+  }
+  .or::before,
+  .or::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+
+  /* Phones: no floating card, everything sized for thumbs, clear of the system bars. */
+  @media (max-width: 719.98px) {
+    main {
+      height: 100dvh;
+      padding: calc(env(safe-area-inset-top, 0px) + 20px) max(20px, env(safe-area-inset-right, 0px))
+        calc(env(safe-area-inset-bottom, 0px) + 20px) max(20px, env(safe-area-inset-left, 0px));
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      gap: 18px;
+      padding: 8px 0;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+      backdrop-filter: none;
+    }
+    .logo {
+      width: 64px;
+      height: 64px;
+      border-radius: 20px;
+    }
+    h1 {
+      font-size: 23px;
+    }
+    .lead {
+      font-size: 14.5px;
+    }
+    .pw .input {
+      padding-right: 50px;
+    }
+    .pw .icon-btn {
+      top: 1px;
+      right: 1px;
+    }
+    .submit {
+      height: 50px;
+      font-size: 15px;
+    }
+    .hint {
+      font-size: 13px;
+    }
   }
 </style>

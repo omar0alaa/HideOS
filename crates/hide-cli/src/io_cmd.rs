@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use hide_core::{
     KdfParams,
-    import::{self, ImportFormat, ImportOptions, ItemStatus},
+    import::{self, ImportFormat, ImportOptions, ItemStatus, PasswordCsv},
 };
 use zeroize::Zeroizing;
 
@@ -23,6 +23,7 @@ impl From<ImportFormatArg> for ImportFormat {
     fn from(f: ImportFormatArg) -> Self {
         match f {
             ImportFormatArg::Browser => ImportFormat::BrowserCsv,
+            ImportFormatArg::AppleCsv => ImportFormat::AppleCsv,
             ImportFormatArg::Bitwarden => ImportFormat::Bitwarden,
             ImportFormatArg::KeepassCsv => ImportFormat::KeepassCsv,
             ImportFormatArg::KeepassXml => ImportFormat::KeepassXml,
@@ -148,14 +149,15 @@ pub fn export(ctx: &Ctx, file: &Path, format: ExportFormat, plaintext: bool) -> 
         bail!("{} already exists", file.display());
     }
     if format != ExportFormat::Hide && !plaintext {
+        let (name, what) = match format {
+            ExportFormat::Json => ("JSON", "every secret"),
+            ExportFormat::GoogleCsv => ("Google CSV", "every login's password"),
+            ExportFormat::AppleCsv => ("Apple CSV", "every login's password and 2FA secret"),
+            _ => ("CSV", "every secret"),
+        };
         bail!(
-            "a {} export writes every secret unencrypted; pass --plaintext if you really mean it, \
-             or use the default encrypted backup",
-            if format == ExportFormat::Json {
-                "JSON"
-            } else {
-                "CSV"
-            }
+            "a {name} export writes {what} unencrypted; pass --plaintext if you really mean it, \
+             or use the default encrypted backup"
         );
     }
     let vault = ctx.unlock()?;
@@ -183,6 +185,74 @@ pub fn export(ctx: &Ctx, file: &Path, format: ExportFormat, plaintext: bool) -> 
                 file.display()
             );
         }
+        ExportFormat::GoogleCsv | ExportFormat::AppleCsv => {
+            let target = if format == ExportFormat::GoogleCsv {
+                PasswordCsv::Google
+            } else {
+                PasswordCsv::Apple
+            };
+            let (text, stats) = vault.export_password_csv(target);
+            fs::write(file, text.as_bytes())?;
+            eprintln!(
+                "Wrote {} for {} to {}.",
+                count(stats.logins, "login"),
+                target.label(),
+                file.display()
+            );
+            if stats.not_logins > 0 {
+                eprintln!(
+                    "  Left out {} that aren't logins (API keys, tokens, notes, 2FA-only).",
+                    count(stats.not_logins, "entry")
+                );
+            }
+            if stats.without_url > 0 {
+                eprintln!(
+                    "  No website on {}; {} may skip those when importing.",
+                    count(stats.without_url, "login"),
+                    target.label()
+                );
+            }
+            if stats.totp_left_out > 0 {
+                eprintln!(
+                    "  Left out {}: Google's file has no column for them (apple-csv keeps them).",
+                    count(stats.totp_left_out, "2FA secret")
+                );
+            }
+            if stats.fields_left_out > 0 {
+                eprintln!(
+                    "  Left out the extra fields of {}: the file has no room for them.",
+                    count(stats.fields_left_out, "login")
+                );
+            }
+            eprintln!(
+                "{}",
+                match target {
+                    PasswordCsv::Google =>
+                        "Import it at passwords.google.com > Settings > Import passwords \
+                         (Google imports up to 3,000 at a time).",
+                    PasswordCsv::Apple =>
+                        "Import it in the Passwords app on a Mac (File > Import Passwords from File) \
+                         or in iCloud Passwords for Windows.",
+                }
+            );
+            eprintln!(
+                "warning: {} holds these passwords in plain text, exactly as stored. Don't open it \
+                 in a spreadsheet app (values starting with = + - @ can run as formulas), and \
+                 delete it once it's imported.",
+                file.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// `1 login`, `2 logins`, `3 entries`.
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else if let Some(stem) = noun.strip_suffix('y') {
+        format!("{n} {stem}ies")
+    } else {
+        format!("{n} {noun}s")
+    }
 }

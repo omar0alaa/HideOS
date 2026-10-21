@@ -11,6 +11,7 @@
     type CustomFieldInput,
     type EntryDetail,
     type EntryInput,
+    type EntryRef,
     type KeyTemplate,
     type Kind,
     type SecretField,
@@ -18,6 +19,7 @@
   import Generator from "./Generator.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
+  import { CameraDenied, canScan, openAppSettings, scanQrCode } from "$lib/scan.svelte";
 
   let {
     kind: initialKind,
@@ -62,6 +64,8 @@
   let totpMode = $state<"keep" | "set" | "remove">(init.entry?.hasTotp ? "keep" : "set");
   let totp = $state("");
   let scanning = $state(false);
+  const camera = canScan();
+  let cameraDenied = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
 
@@ -94,6 +98,24 @@
     { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[kind],
   );
   const isKey = $derived(kind === "api_key" || kind === "token");
+
+  // Warn when this key is already saved in another entry. Only titles come back.
+  let duplicates = $state<EntryRef[]>([]);
+  $effect(() => {
+    const value = secret.trim();
+    if (!isKey || value.length < 8) {
+      duplicates = [];
+      return;
+    }
+    const timer = setTimeout(() => {
+      api
+        .findDuplicateKey(value, init.entry?.id ?? null)
+        .then((found) => (duplicates = found))
+        .catch(() => (duplicates = []));
+    }, 300);
+    return () => clearTimeout(timer);
+  });
+  const quoteTitles = (refs: EntryRef[]) => refs.map((r) => `“${r.title}”`).join(", ");
   const detected = $derived(isKey ? detectTemplate(templates, secret) : null);
   const known = $derived(isKey ? templateFor(templates, provider) : null);
   /** Companion values this provider issues that aren't on the entry yet. */
@@ -130,8 +152,17 @@
   async function pasteQr(target: "secret" | "totp") {
     scanning = true;
     error = null;
+    cameraDenied = false;
     try {
-      const scanned = await api.scanQrFromClipboard();
+      // The phone reads the code with its camera; the PC from a screenshot on the clipboard.
+      let scanned: Awaited<ReturnType<typeof api.parseTotpQr>>;
+      if (camera) {
+        const content = await scanQrCode("totp");
+        if (content === null) return;
+        scanned = await api.parseTotpQr(content);
+      } else {
+        scanned = await api.scanQrFromClipboard();
+      }
       if (target === "secret") {
         secret = scanned.uri;
         if (!issuer.trim()) issuer = scanned.issuer;
@@ -143,6 +174,7 @@
       }
     } catch (e) {
       error = (e as Error).message;
+      cameraDenied = e instanceof CameraDenied;
     } finally {
       scanning = false;
     }
@@ -319,8 +351,14 @@
             <Icon name={showSecret ? "eye-off" : "eye"} />
           </button>
           {#if kind === "totp"}
-            <button type="button" class="btn small" onclick={() => pasteQr("secret")} disabled={scanning} title="Read a QR code screenshot from the clipboard">
-              <Icon name="qr" size={13} /> {scanning ? "Reading…" : "Paste QR"}
+            <button
+              type="button"
+              class="btn small"
+              onclick={() => pasteQr("secret")}
+              disabled={scanning}
+              title={camera ? "Scan the setup QR code with the camera" : "Read a QR code screenshot from the clipboard"}
+            >
+              <Icon name="qr" size={13} /> {scanning ? (camera ? "Scanning…" : "Reading…") : camera ? "Scan QR" : "Paste QR"}
             </button>
           {/if}
           {#if kind === "password"}
@@ -332,12 +370,21 @@
             </button>
           {/if}
         </div>
+        {#if duplicates.length}
+          <small class="duplicate" role="status">
+            <Icon name="alert" size={12} /> This {inSentence(secretLabel)} is already saved as {quoteTitles(duplicates)}.
+          </small>
+        {/if}
         {#if detected}
           <small class="detected"><Icon name="check" size={12} /> Recognised: {detected.name} key</small>
         {:else if editing}
           <small>The previous value is kept in the entry's history.</small>
         {:else if kind === "totp"}
-          <small>Copy a screenshot of the setup QR code (Win+Shift+S), then click Paste QR.</small>
+          <small>
+            {camera
+              ? "Tap Scan QR and point the camera at the setup QR code, or type the setup key."
+              : "Copy a screenshot of the setup QR code (Win+Shift+S), then click Paste QR."}
+          </small>
         {/if}
       </label>
       {#if showGenerator}
@@ -383,7 +430,7 @@
               spellcheck="false"
             />
             <button type="button" class="btn small" onclick={() => pasteQr("totp")} disabled={scanning}>
-              <Icon name="qr" size={13} /> {scanning ? "Reading…" : "Paste QR"}
+              <Icon name="qr" size={13} /> {scanning ? (camera ? "Scanning…" : "Reading…") : camera ? "Scan QR" : "Paste QR"}
             </button>
             {#if init.entry?.hasTotp}
               <button type="button" class="btn small" onclick={() => (totpMode = "keep")}>Cancel</button>
@@ -525,6 +572,9 @@
     <label class="check"><input type="checkbox" bind:checked={favorite} /> Favorite</label>
 
     {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+    {#if cameraDenied}
+      <button class="link" type="button" onclick={() => openAppSettings()}>Open Android settings</button>
+    {/if}
   </form>
 
   {#snippet footer()}
@@ -592,6 +642,12 @@
   .reveal-btn {
     justify-self: start;
   }
+  .duplicate {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--warn) !important;
+  }
   .detected {
     display: inline-flex;
     align-items: center;
@@ -622,5 +678,27 @@
   }
   .error-text {
     margin: 0;
+  }
+
+  /* Phones: one column, and the buttons beside a secret wrap under it. */
+  @media (max-width: 719.98px) {
+    .kinds button {
+      min-height: 58px;
+      align-content: center;
+    }
+    .secret {
+      flex-wrap: wrap;
+    }
+    .secret .input {
+      flex: 1 1 calc(100% - 56px);
+      min-width: 0;
+    }
+    .two,
+    .field-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .totp-state {
+      flex-wrap: wrap;
+    }
   }
 </style>

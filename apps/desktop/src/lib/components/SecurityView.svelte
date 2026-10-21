@@ -44,6 +44,7 @@
           report.expiring.length +
           report.weak.length +
           report.reused.reduce((n, g) => n + g.length, 0) +
+          report.duplicateKeys.reduce((n, g) => n + g.length, 0) +
           report.keysToRotate.length +
           report.oldPasswords.length
       : 0,
@@ -180,6 +181,22 @@
           {/each}
         {/snippet}
         {@render card("layers", "Reused passwords", "One leak exposes every account sharing it.", "danger", reusedBody)}
+      {/if}
+      {#if report.duplicateKeys.length}
+        {#snippet dupeBody()}
+          {#each report!.duplicateKeys as group, i (i)}
+            <div class="group">
+              {#each group as entry (entry.id)}{@render entryRow(entry, `same key in ${group.length} entries`, "warn")}{/each}
+            </div>
+          {/each}
+        {/snippet}
+        {@render card(
+          "key",
+          "Duplicate API keys",
+          "The same key is saved more than once. Keep one entry, so rotating it never leaves a stale copy behind.",
+          "warn",
+          dupeBody,
+        )}
       {/if}
       {#if report.keysToRotate.length}
         {#snippet rotateBody()}
@@ -431,5 +448,55 @@
     padding: 10px 18px;
     color: var(--ok);
     font-size: 13px;
+  }
+
+  /* Phones: one column; the Refresh button goes under the summary. */
+  @media (max-width: 719.98px) {
+    .inner {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+    .head {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 10px 16px;
+      padding: 18px 16px;
+    }
+    .score {
+      grid-row: span 2;
+      width: 84px;
+      height: 84px;
+      padding-top: 23px;
+    }
+    .num {
+      font-size: 24px;
+    }
+    h2 {
+      font-size: 20px;
+    }
+    .head-text p {
+      font-size: 13px;
+    }
+    .head .btn {
+      justify-self: start;
+    }
+    .card header {
+      padding: 14px 16px 10px;
+    }
+    .row {
+      min-height: 48px;
+      padding: 10px 16px;
+    }
+    .detail {
+      max-width: 55%;
+    }
+    .check {
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 14px 16px;
+    }
+    .check .btn {
+      flex: 1 1 100%;
+    }
   }
 </style>

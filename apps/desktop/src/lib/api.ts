@@ -157,6 +157,8 @@ export interface HealthReport {
   score: number;
   weak: { entry: EntryRef; score: number; warning: string | null }[];
   reused: EntryRef[][];
+  /** API keys and tokens holding the same secret, grouped. */
+  duplicateKeys: EntryRef[][];
   oldPasswords: { entry: EntryRef; ageDays: number }[];
   keysToRotate: { entry: EntryRef; ageDays: number }[];
   expired: { entry: EntryRef; expiresAt: string; daysLeft: number }[];
@@ -175,10 +177,18 @@ export type KeyStatus =
 
 export type KeyCheck = KeyStatus & { updated: boolean };
 
-export type ImportFormat = "browser_csv" | "bitwarden" | "keepass_csv" | "keepass_xml" | "dotenv" | "hide";
+export type ImportFormat =
+  | "browser_csv"
+  | "apple_csv"
+  | "bitwarden"
+  | "keepass_csv"
+  | "keepass_xml"
+  | "dotenv"
+  | "hide";
 
 export const IMPORT_FORMATS: { id: ImportFormat; label: string }[] = [
-  { id: "browser_csv", label: "Browser passwords (Chrome, Edge, Firefox CSV)" },
+  { id: "browser_csv", label: "Browser or Google passwords (Chrome, Edge, Firefox, Google CSV)" },
+  { id: "apple_csv", label: "Apple Passwords / iCloud Keychain (CSV)" },
   { id: "bitwarden", label: "Bitwarden (unencrypted JSON)" },
   { id: "keepass_csv", label: "KeePass / KeePassXC (CSV)" },
   { id: "keepass_xml", label: "KeePass (XML)" },
@@ -376,6 +386,9 @@ export const api = {
   // --- end PIN unlock and close-to-tray ---
 
   healthReport: () => call<HealthReport>("health_report"),
+  /** Other keys/tokens already holding this secret (titles only), to warn before saving a copy. */
+  findDuplicateKey: (secret: string, exclude: string | null) =>
+    call<EntryRef[]>("find_duplicate_key", { secret, exclude }),
   breachCheck: () => call<BreachResult>("breach_check"),
   keyCheckSupported: (provider: string) => call<boolean>("key_check_supported", { provider }),
   checkKey: (id: string) => call<KeyCheck>("check_key", { id }),
@@ -388,8 +401,105 @@ export const api = {
   shredImportSource: () => call<void>("shred_import_source"),
   exportBackup: (password: string) => call<string | null>("export_backup", { password }),
 
+  // --- Apple & Google passwords (types: PasswordCsvFormat below) ---
+  /** Save dialog, then writes the logins as a plaintext CSV. `null` if cancelled. */
+  /** Asks for the master password: the file holds every login in plain text. */
+  exportPasswordCsv: (format: PasswordCsvFormat, password: string) =>
+    call<PasswordCsvExport | null>("export_password_csv", { format, password }),
+  /** Overwrites and deletes the CSV just exported (and only that file). */
+  shredPasswordCsv: () => call<void>("shred_password_csv"),
+  // --- end Apple & Google passwords ---
+
+  // --- Browser extension (types: BrowserStatus below) ---
+  /** Native host registration per browser, the Allow setting and the bundled extension folder. */
+  browserStatus: () => call<BrowserStatus>("browser_status"),
+  /** Rewrites the native host manifests and registry keys. */
+  browserRepair: () => call<BrowserStatus>("browser_repair"),
+  browserPaired: () => call<PairedBrowser[]>("browser_paired"),
+  browserRevoke: (id: string) => call<void>("browser_revoke", { id }),
+  /** "Allow the browser extension". Off answers every browser request with `disabled`. */
+  browserSetEnabled: (enabled: boolean) => call<boolean>("browser_set_enabled", { enabled }),
+  /** The pairing request waiting for an answer, if any (for a page that reloads mid-request). */
+  browserPairPending: () => call<PairRequest | null>("browser_pair_pending"),
+  browserPairDecision: (requestId: number, approve: boolean) =>
+    call<void>("browser_pair_decision", { requestId, approve }),
+  onBrowserPairRequest: (handler: (r: PairRequest) => void) =>
+    subscribe<PairRequest>("browser-pair-request", handler),
+  /** Answered, timed out or cancelled. */
+  onBrowserPairDone: (handler: (requestId: number) => void) =>
+    subscribe<number>("browser-pair-done", handler),
+  // --- end Browser extension ---
+
+  // --- Sync with phones (types: SyncStatus below) ---
+  syncStatus: () => call<SyncStatus>("sync_status"),
+  /** "Sync with phones". The listener only runs while this is on. */
+  syncSetEnabled: (enabled: boolean) => call<SyncStatus>("sync_set_enabled", { enabled }),
+  syncSetPort: (port: number) => call<SyncStatus>("sync_set_port", { port }),
+  /** Needs the vault unlocked. Turns sync on if it's off. Valid 5 minutes, for one phone. */
+  syncPairStart: () => call<PairingCode>("sync_pair_start"),
+  /** The QR code was closed: it stops working. */
+  syncPairCancel: () => call<void>("sync_pair_cancel"),
+  /** The phone waiting for an answer, if any (for a page that reloads mid-request). */
+  syncPairPending: () => call<DevicePairRequest | null>("sync_pair_pending"),
+  syncPairDecision: (requestId: number, approve: boolean) =>
+    call<void>("sync_pair_decision", { requestId, approve }),
+  syncDevices: () => call<PairedDevice[]>("sync_devices"),
+  syncDeviceRename: (id: string, name: string) => call<void>("sync_device_rename", { id, name }),
+  /** Forgets the phone's key; it can't connect again until paired anew. */
+  syncDeviceRevoke: (id: string) => call<void>("sync_device_revoke", { id }),
+  onDevicePairRequest: (handler: (r: DevicePairRequest) => void) =>
+    subscribe<DevicePairRequest>("device-pair-request", handler),
+  /** Answered, timed out, or the phone gave up. */
+  onDevicePairDone: (handler: (requestId: number) => void) => subscribe<number>("device-pair-done", handler),
+  /** A phone connected with the QR code on screen; it no longer works. */
+  onDevicePairCodeUsed: (handler: () => void) => subscribe<null>("device-pair-code-used", handler),
+  /** A phone synced; reload anything showing vault contents. */
+  onVaultSynced: (handler: (e: VaultSynced) => void) => subscribe<VaultSynced>("vault-synced", handler),
+  // --- end Sync with phones ---
+
+  // --- Android: platform, fingerprint unlock, sync with the PC (types: PlatformInfo below) ---
+  /** Which build this is. In the browser dev server, `?android` pretends to be the phone. */
+  platformInfo: () => call<PlatformInfo>("platform_info"),
+  /** Android only. Same rules as Windows Hello: master password every 14 days. */
+  fingerprintStatus: () => call<FingerprintStatus>("fingerprint_status"),
+  /** Shows the fingerprint prompt. Needs an unlocked vault; turns the PIN off. */
+  fingerprintEnable: () => call<void>("fingerprint_enable"),
+  fingerprintDisable: () => call<void>("fingerprint_disable"),
+  /** Shows the fingerprint prompt. */
+  fingerprintUnlock: () => call<void>("fingerprint_unlock"),
+  /** Android only: whether HideOS is the phone's autofill service. */
+  autofillStatus: () => call<AutofillStatus>("autofill_status"),
+  /** Opens Android's "use HideOS for autofill?" screen; check `autofillStatus` when the app is back. */
+  autofillEnable: () => call<void>("autofill_enable"),
+  /** Stops HideOS being the autofill service. */
+  autofillDisable: () => call<void>("autofill_disable"),
+  /** A scanned QR code's text (e.g. from the camera) as a 2FA secret, like `scanQrFromClipboard`. */
+  parseTotpQr: (content: string) => call<ScannedTotp>("parse_totp_qr", { content }),
+  phoneSyncStatus: () => call<PhoneSyncStatus>("phone_sync_status"),
+  /** Reads a scanned `hideos-pair:` code without connecting, to show both fingerprints first. */
+  phonePairPreview: (uri: string) => call<PairPreview>("phone_pair_preview", { uri }),
+  /**
+   * Connects and waits (up to ~2.5 minutes) for "Pair" on the PC, then receives its vault.
+   * Works locked (no vault yet: then `needsPassword`) or unlocked (the phone's items are kept and sent to the PC).
+   */
+  phonePair: (uri: string) => call<PairResult>("phone_pair", { uri }),
+  /** After `phonePair` said `needsPassword`: creates this phone's vault from what the PC sent and unlocks it. */
+  phonePairFinish: (password: string) => call<void>("phone_pair_finish", { password }),
+  /** Drops a received vault that wasn't saved (the user backed out of choosing a password). */
+  phonePairAbandon: () => call<void>("phone_pair_abandon"),
+  phoneSyncNow: () => call<PhoneSyncStatus>("phone_sync_now"),
+  /** Forgets the PC on this phone (the vault stays). Remove the phone on the PC too. */
+  phoneUnpair: () => call<void>("phone_unpair"),
+  /** Last resort when the PC can't be found: "192.168.1.23:48217". */
+  phoneSetAddress: (address: string) => call<PhoneSyncStatus>("phone_set_address", { address }),
+  /** Sync started or finished (automatic syncs too). A sync that changed the vault also sends `vault-synced`. */
+  onPhoneSyncStatus: (handler: (s: PhoneSyncStatus) => void) => subscribe<PhoneSyncStatus>("phone-sync-status", handler),
+  // --- end Android ---
+
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
+  /** Fires after any unlock, including one in Android's autofill screen while the app sat locked. */
+  onUnlocked: (handler: () => void) => subscribe<null>("vault-unlocked", handler),
   onAgentRequest: (handler: (r: ApprovalRequest) => void) =>
     subscribe<ApprovalRequest>("agent-request", handler),
   onAgentRequestDone: (handler: (id: number) => void) =>
@@ -410,6 +520,193 @@ export interface PinStatus {
 /** Remembers that the "unlock faster with a PIN" offer was dismissed. */
 export const PIN_OFFER_DISMISSED_KEY = "hideos.pinOfferDismissed";
 // --- end PIN unlock ---
+
+// --- Apple & Google passwords ---
+/** The CSV layouts Google Password Manager and Apple Passwords import and export. */
+export type PasswordCsvFormat = "google" | "apple";
+
+/** What went into an exported CSV (no secrets). Mirrors hide-core's `PasswordCsvStats`. */
+export interface PasswordCsvStats {
+  logins: number;
+  /** One row per website. */
+  rows: number;
+  /** Written anyway, but Google and Apple may skip them on import. */
+  withoutUrl: number;
+  /** Google only: its file has no column for 2FA secrets. */
+  totpLeftOut: number;
+  /** Logins whose custom fields couldn't go in the file. */
+  fieldsLeftOut: number;
+  /** API keys, tokens, notes and 2FA-only entries, which aren't exported. */
+  notLogins: number;
+}
+
+export interface PasswordCsvExport {
+  path: string;
+  name: string;
+  stats: PasswordCsvStats;
+}
+// --- end Apple & Google passwords ---
+
+// --- Browser extension ---
+/** A browser extension asking to pair; the extension shows the same `code`. */
+export interface PairRequest {
+  requestId: number;
+  /** The name the extension gave, e.g. "Chrome". */
+  browser: string;
+  /** 6 digits. */
+  code: string;
+  /** Reported by the native host, e.g. "chrome-extension://…/". */
+  origin: string;
+}
+
+export interface PairedBrowser {
+  id: string;
+  name: string;
+  origin: string;
+  pairedAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface BrowserRegistration {
+  id: "chrome" | "edge" | "chromium" | "firefox";
+  /** "Chrome and Opera", "Microsoft Edge", … */
+  name: string;
+  registryKey: string;
+  manifestPath: string;
+  /** The registry key points at the manifest, and the manifest at this app's native host. */
+  registered: boolean;
+}
+
+export interface BrowserStatus {
+  enabled: boolean;
+  /** Where hideos-native-host.exe should be: next to the app. */
+  hostPath: string;
+  hostFound: boolean;
+  manifestDir: string;
+  browsers: BrowserRegistration[];
+  /** The bundled unpacked extension for Chrome, Opera and Edge, if this build has one. */
+  extensionDir: string | null;
+  /** Why the last registration failed. */
+  error: string | null;
+}
+// --- end Browser extension ---
+
+// --- Sync with phones ---
+export interface SyncStatus {
+  enabled: boolean;
+  port: number;
+  defaultPort: number;
+  /** The listener is running. */
+  listening: boolean;
+  /** Why it isn't, although sync is on (e.g. the port is taken). */
+  error: string | null;
+  /** "192.168.1.23:48217", while listening. */
+  address: string | null;
+  /** This PC's key as 4 words. */
+  fingerprint: string | null;
+}
+
+/** A pairing QR code. */
+export interface PairingCode {
+  /** An SVG document; trusted, made by the app. */
+  svg: string;
+  expiresAt: string;
+  secondsLeft: number;
+  address: string;
+  desktopName: string;
+  fingerprint: string;
+}
+
+/** A phone that scanned the QR code, waiting for approval. */
+export interface DevicePairRequest {
+  requestId: number;
+  name: string;
+  /** The phone's key as 4 words; the phone shows the same. */
+  fingerprint: string[];
+  /** This PC's key as 4 words; the phone shows these too. */
+  desktopFingerprint: string[];
+  address: string;
+}
+
+export interface PairedDevice {
+  id: string;
+  name: string;
+  fingerprint: string;
+  pairedAt: string;
+  lastSyncAt: string | null;
+  lastAddress: string | null;
+}
+
+export interface VaultSynced {
+  device: string;
+  /** This PC's vault changed. */
+  changed: boolean;
+  received: number;
+  deleted: number;
+}
+// --- end Sync with phones ---
+
+// --- Android ---
+export interface PlatformInfo {
+  os: "windows" | "android" | "linux" | "macos" | "ios";
+  /** Android (or iOS): no tray, quick search, CLI agent or browser extension; fingerprint instead of Windows Hello. */
+  mobile: boolean;
+}
+
+export interface FingerprintStatus extends HelloStatus {
+  /**
+   * A fingerprint was added (or all removed) since it was set up, so Android
+   * invalidated the key: unlock with the master password and turn it on again.
+   */
+  invalidated: boolean;
+  /** Why it isn't available, for the hint: "noHardware" | "noneEnrolled" | "unavailable". */
+  reason: "noHardware" | "noneEnrolled" | "unavailable" | null;
+}
+
+export interface AutofillStatus {
+  /** The phone has autofill (and it isn't turned off). */
+  supported: boolean;
+  /** HideOS is the phone's autofill service. */
+  enabled: boolean;
+}
+
+export interface PhoneSyncStatus {
+  paired: boolean;
+  desktopName: string | null;
+  /** The PC's key as 4 words. */
+  desktopFingerprint: string | null;
+  /** This phone's name as the PC sees it, e.g. "Pixel 9". */
+  phoneName: string;
+  /** This phone's key as 4 words. */
+  phoneFingerprint: string;
+  /** Where the PC was last reached, "192.168.1.23:48217". */
+  address: string | null;
+  lastSyncAt: string | null;
+  /** The last attempt failed: a sentence for the user. Cleared by the next success. */
+  lastError: string | null;
+  /** The PC no longer knows this phone ("removed on your PC"): pair again. */
+  removed: boolean;
+  syncing: boolean;
+}
+
+export interface PairPreview {
+  desktopName: string;
+  address: string;
+  desktopFingerprint: string[];
+  phoneFingerprint: string[];
+  phoneName: string;
+}
+
+export interface PairResult {
+  desktopName: string;
+  /** Items now on this phone from the PC. */
+  received: number;
+  /** This phone has no vault yet: ask for a master password, then `phonePairFinish`. */
+  needsPassword: boolean;
+  /** Paired, but the first sync didn't finish (e.g. the PC locked); it syncs later. */
+  syncError: string | null;
+}
+// --- end Android ---
 
 /** Which window this page is running in. In a plain browser, `?palette` previews the palette. */
 export async function windowLabel(): Promise<string> {
@@ -484,7 +781,7 @@ export type IconName =
   | "terminal" | "globe" | "smartphone" | "tag" | "layers" | "ticket" | "alert"
   | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard" | "grid" | "bell"
   | "help" | "chevron-right" | "chevron-down" | "more" | "arrow-up" | "arrow-right" | "trending"
-  | "download" | "archive" | "sparkles" | "crown" | "activity";
+  | "download" | "archive" | "sparkles" | "crown" | "activity" | "monitor";
 
 /** Days until `iso` (negative when past), or null. */
 export function daysUntil(iso: string | null): number | null {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { theme, type Mode } from "$lib/theme.svelte";
   import Icon from "./Icon.svelte";
+  import { platform } from "$lib/platform.svelte";
 
   const MODES: { value: Mode; label: string }[] = [
     { value: "light", label: "Light" },
@@ -25,7 +26,7 @@
   </div>
 
   <p class="lead">
-    {theme.mode === "system" ? "Following Windows — currently" : "Showing"}
+    {theme.mode === "system" ? `Following ${platform.mobile ? "your phone" : "Windows"} — currently` : "Showing"}
     {theme.resolved} colours.
   </p>
 
@@ -178,5 +179,19 @@
     border-radius: var(--radius-pill);
     background: var(--accent);
     color: var(--accent-text);
+  }
+
+  @media (max-width: 719.98px) {
+    .modes {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      justify-self: stretch;
+    }
+    .mode {
+      height: 40px;
+    }
+    .swatches {
+      grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    }
   }
 </style>

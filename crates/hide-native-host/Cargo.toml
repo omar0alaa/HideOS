@@ -1,0 +1,17 @@
+[package]
+name = "hide-native-host"
+description = "Native messaging host that relays the HideOS browser extension to the desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hideos-native-host"
+path = "src/main.rs"
+
+[dependencies]
+hide-agent = { path = "../hide-agent" }
+hide-core = { path = "../hide-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1.9.1"

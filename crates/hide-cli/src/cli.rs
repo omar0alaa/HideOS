@@ -142,10 +142,12 @@ pub enum Command {
         online: bool,
     },
 
-    /// Import from a browser, Bitwarden, KeePass, a .env file or a HideOS backup
+    /// Import from a browser, Google Password Manager, Apple Passwords,
+    /// Bitwarden, KeePass, a .env file or a HideOS backup
     ///
     /// Shows what will be imported first. Duplicates are skipped and title
-    /// clashes get a number.
+    /// clashes get a number. The format is detected from the file; Google's and
+    /// Apple's CSV exports are recognised by their header row.
     Import {
         file: PathBuf,
         /// Format, if it can't be detected
@@ -166,11 +168,15 @@ pub enum Command {
     },
 
     /// Export the vault: an encrypted backup with its own password by default
+    ///
+    /// google-csv and apple-csv write your logins (not keys, tokens or notes)
+    /// in the CSV layout passwords.google.com and Apple's Passwords app import.
+    /// Those files are unencrypted: import them, then delete them.
     Export {
         file: PathBuf,
         #[arg(long, value_enum, default_value_t = ExportFormat::Hide)]
         format: ExportFormat,
-        /// Required for the unencrypted json and csv formats
+        /// Required for the unencrypted json, csv, google-csv and apple-csv formats
         #[arg(long)]
         plaintext: bool,
     },
@@ -379,8 +385,12 @@ pub struct EnvArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ImportFormatArg {
-    /// Chrome, Edge, Brave or Firefox password CSV
+    /// Chrome, Edge, Brave, Firefox or Google Password Manager CSV
+    #[value(alias = "google-csv", alias = "google")]
     Browser,
+    /// Apple Passwords / iCloud Passwords CSV (Title,URL,Username,Password,Notes,OTPAuth)
+    #[value(alias = "apple")]
+    AppleCsv,
     /// Bitwarden unencrypted JSON
     Bitwarden,
     KeepassCsv,
@@ -398,6 +408,10 @@ pub enum ExportFormat {
     Json,
     /// Plaintext CSV (needs --plaintext)
     Csv,
+    /// Logins for passwords.google.com and Chrome: name,url,username,password,note (needs --plaintext)
+    GoogleCsv,
+    /// Logins for Apple Passwords, with 2FA: Title,URL,Username,Password,Notes,OTPAuth (needs --plaintext)
+    AppleCsv,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]

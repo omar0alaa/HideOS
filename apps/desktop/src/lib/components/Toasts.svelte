@@ -34,6 +34,22 @@
     background: var(--danger);
     color: var(--danger-text);
   }
+  /* Phones: above the bottom navigation and the gesture bar. */
+  @media (max-width: 719.98px) {
+    .toasts {
+      bottom: calc(env(safe-area-inset-bottom, 0px) + 20px);
+      width: calc(100% - 32px);
+    }
+    :global(body:has(.tabbar)) .toasts {
+      bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 12px);
+    }
+    .toast {
+      max-width: 100%;
+      padding: 11px 18px;
+      font-size: 14px;
+      text-align: center;
+    }
+  }
   @keyframes pop {
     from {
       opacity: 0;

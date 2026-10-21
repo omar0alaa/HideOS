@@ -83,4 +83,37 @@
       transform: translateX(28px);
     }
   }
+
+  /* Phones: a full-screen sheet that slides up. */
+  @media (max-width: 719.98px) {
+    .scrim {
+      padding: 0;
+    }
+    .drawer {
+      width: 100%;
+      padding-top: env(safe-area-inset-top, 0px);
+      border: 0;
+      border-radius: 0;
+      backdrop-filter: none;
+      animation: up 0.26s var(--ease);
+    }
+    .bar {
+      min-height: 56px;
+      padding: 6px 8px 0 20px;
+    }
+    .bar .round-btn {
+      width: 44px;
+      height: 44px;
+    }
+    .body {
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      overscroll-behavior: contain;
+    }
+  }
+  @keyframes up {
+    from {
+      opacity: 0;
+      transform: translateY(48px);
+    }
+  }
 </style>

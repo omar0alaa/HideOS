@@ -1,0 +1,6 @@
+# Standalone package (not part of a workspace). Hoisted node_modules keep
+# esbuild, web-ext and vitest happy on Windows, as in apps/desktop.
+nodeLinker: hoisted
+allowBuilds:
+  # esbuild's postinstall only checks that its platform binary is present.
+  esbuild: true

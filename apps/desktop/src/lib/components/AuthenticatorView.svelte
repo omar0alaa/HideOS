@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { api, ApiError, kindInfo, type EntrySummary } from "$lib/api";
   import Icon from "./Icon.svelte";
+  import { platform } from "$lib/platform.svelte";
 
   let {
     entries,
@@ -104,7 +105,7 @@
     <div class="head-text">
       <h2 class="card-title">2FA codes</h2>
       <p class="card-hint">
-        One-time codes for {withCodes.length} account{withCodes.length === 1 ? "" : "s"}. Click a code to copy it; it
+        One-time codes for {withCodes.length} account{withCodes.length === 1 ? "" : "s"}. {platform.mobile ? "Tap" : "Click"} a code to copy it; it
         clears from the clipboard after {clearSecs} seconds.
       </p>
     </div>
@@ -350,5 +351,35 @@
   }
   .empty .btn {
     margin-top: 12px;
+  }
+
+  @media (max-width: 719.98px) {
+    .auth {
+      gap: 14px;
+    }
+    .head {
+      flex-wrap: wrap;
+      gap: 12px 14px;
+      padding: 16px;
+    }
+    .head-text {
+      flex-basis: calc(100% - 60px);
+    }
+    .head .btn {
+      flex: 1 1 100%;
+    }
+    .grid {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+    }
+    .code-card {
+      padding: 16px;
+    }
+    .code-card:hover {
+      transform: none;
+    }
+    .code {
+      min-height: 60px;
+    }
   }
 </style>

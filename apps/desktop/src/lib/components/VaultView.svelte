@@ -9,6 +9,7 @@
     KINDS,
     kindInfo,
     primaryCopy,
+    relativeTime,
     type EntryDetail as Detail,
     type EntryInput,
     type BreachResult,
@@ -17,9 +18,11 @@
     type IconName,
     type KeyTemplate,
     type Kind,
+    type PhoneSyncStatus,
     type SecretField,
     type Status,
   } from "$lib/api";
+  import { platform, viewport } from "$lib/platform.svelte";
   import { prefs } from "$lib/prefs.svelte";
   import { toast } from "$lib/toast.svelte";
   import Dashboard from "./Dashboard.svelte";
@@ -97,6 +100,22 @@
       /* private mode: just don't remember it */
     }
   }
+  /** Profiles and the terminal tips are for the CLI, which the phone doesn't have. */
+  const devMode = $derived(prefs.devMode && !platform.mobile);
+
+  // The phone's sync with the PC, for the small "Synced 2 minutes ago" line on Home.
+  let phoneSync = $state<PhoneSyncStatus | null>(null);
+  const syncNote = $derived.by(() => {
+    const s = phoneSync;
+    if (!s?.paired) return null;
+    const pc = s.desktopName ?? "your PC";
+    if (s.syncing) return { text: `Syncing with ${pc}…`, tone: "busy" as const };
+    if (s.removed) return { text: `Removed on ${pc}`, tone: "bad" as const };
+    if (s.lastError) return { text: "Last sync didn't work", tone: "bad" as const };
+    if (s.lastSyncAt) return { text: `Synced ${relativeTime(s.lastSyncAt)}`, tone: "ok" as const };
+    return { text: `Paired with ${pc}`, tone: "ok" as const };
+  });
+
   /** Types listed under "All items"; 2FA has its own tab. */
   const NAV_KINDS = KINDS.filter((k) => k.kind !== "totp");
 
@@ -170,6 +189,9 @@
   const dueEntries = $derived(
     entries.filter(isDue).sort((a, b) => (daysUntil(a.expiresAt) ?? 0) - (daysUntil(b.expiresAt) ?? 0)),
   );
+
+  /** Phones are tapped, not clicked. */
+  const tapify = (s: string) => (platform.mobile ? s.replace(/\bClick\b/g, "Tap") : s);
 
   const scopeTitle: Record<Scope, string> = { all: "All items", favorites: "Favorites", expiring: "Expiring soon" };
   const scopeHint: Record<Scope, string> = {
@@ -432,7 +454,16 @@
     window.addEventListener("keydown", activity);
     window.addEventListener("focus", onFocus);
     window.addEventListener("click", closeMenus);
+    // A phone synced: show what it brought.
+    const offSynced = api.onVaultSynced(() => load());
+    let offPhone = () => {};
+    if (platform.mobile) {
+      api.phoneSyncStatus().then((s) => (phoneSync = s)).catch(() => {});
+      offPhone = api.onPhoneSyncStatus((s) => (phoneSync = s));
+    }
     return () => {
+      offSynced();
+      offPhone();
       window.removeEventListener("pointerdown", activity);
       window.removeEventListener("keydown", activity);
       window.removeEventListener("focus", onFocus);
@@ -442,7 +473,7 @@
 
   // Profiles are a developer tool; leaving developer mode leaves the page too.
   $effect(() => {
-    if (!prefs.devMode && view === "profiles") go("home");
+    if (!devMode && view === "profiles") go("home");
   });
 
   const lockMinutes = $derived(Math.max(1, Math.round(status.autoLockSecs / 60)));
@@ -458,15 +489,24 @@
   </button>
 {/snippet}
 
+{#snippet tab(icon: IconName, label: string, active: boolean, onclick: () => void)}
+  <button class="tab" class:active {onclick} aria-current={active ? "page" : undefined}>
+    <span class="pip"><Icon name={icon} size={20} /></span>
+    <span class="tab-label">{label}</span>
+  </button>
+{/snippet}
+
 {#snippet table(home: boolean)}
   <EntryTable
     entries={home ? recent : listed}
     title={home ? "Your vault" : scope === "all" && kindTab !== "all" ? kindInfo(kindTab).plural : scopeTitle[scope]}
-    hint={home
-      ? "Recently changed items. Click one to view, copy or edit it."
-      : scope === "all" && kindTab === "password"
-        ? "Your website logins. Group them by site or see them all in one list."
-        : scopeHint[scope]}
+    hint={tapify(
+      home
+        ? "Recently changed items. Click one to view, copy or edit it."
+        : scope === "all" && kindTab === "password"
+          ? "Your website logins. Group them by site or see them all in one list."
+          : scopeHint[scope],
+    )}
     bind:kind={kindTab}
     bind:tag={tagTab}
     limit={home ? 6 : null}
@@ -530,7 +570,7 @@
       {@render navItem("smartphone", "2FA codes", isNav("codes"), () => go("codes"))}
       {@render navItem("star", "Favorites", isNav("items", "favorites"), () => go("items", "favorites"))}
       {@render navItem("clock", "Expiring soon", isNav("items", "expiring"), () => go("items", "expiring"), count("expiring"), "", true)}
-      {#if prefs.devMode}
+      {#if devMode}
         {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
       {/if}
       {@render navItem("shield", "Security", isNav("security"), () => go("security"))}
@@ -558,11 +598,11 @@
           bind:value={query}
           oninput={onSearchInput}
           onkeydown={onSearchKey}
-          placeholder="Search by name, username, provider or tag…"
+          placeholder={viewport.narrow ? "Search your vault" : "Search by name, username, provider or tag…"}
           spellcheck="false"
           aria-label="Search entries"
         />
-        <kbd>Ctrl F</kbd>
+        {#if !platform.mobile}<kbd>Ctrl F</kbd>{/if}
       </div>
 
       <div class="pop-wrap">
@@ -606,13 +646,15 @@
         {/if}
       </div>
 
-      <button class="round-btn" onclick={() => (showHelp = true)} aria-label="Keyboard shortcuts">
-        <Icon name="help" size={18} />
-      </button>
+      {#if !platform.mobile}
+        <button class="round-btn wide-only" onclick={() => (showHelp = true)} aria-label="Keyboard shortcuts">
+          <Icon name="help" size={18} />
+        </button>
+      {/if}
 
       <div class="pop-wrap">
         <button
-          class="btn primary pill big"
+          class="btn primary pill big new-btn"
           onclick={(e) => {
             e.stopPropagation();
             newMenuOpen = !newMenuOpen;
@@ -621,7 +663,7 @@
           aria-haspopup="menu"
           aria-expanded={newMenuOpen}
         >
-          <Icon name="plus" size={16} /> New entry
+          <Icon name="plus" size={16} /> <span class="new-label">New entry</span>
         </button>
         {#if newMenuOpen}
           <div class="popover menu" role="menu">
@@ -634,6 +676,11 @@
           </div>
         {/if}
       </div>
+
+      <!-- Phones: the sidebar's lock button lives in the header. -->
+      <button class="round-btn narrow-only" onclick={lock} aria-label="Lock">
+        <Icon name="lock" size={18} />
+      </button>
     </header>
 
     <div class="content" class:fill={view === "profiles"}>
@@ -651,7 +698,12 @@
           onShowItems={(s) => go("items", s)}
           onShowSecurity={() => go("security")}
           onShowProfiles={() => go("profiles")}
-          devMode={prefs.devMode}
+          {devMode}
+          {syncNote}
+          onShowSync={() => {
+            settingsTab = "sync";
+            go("settings");
+          }}
         />
       {:else if view === "items"}
         {@render table(false)}
@@ -682,6 +734,15 @@
       {/if}
     </div>
   </main>
+
+  <!-- Phones: bottom navigation instead of the sidebar. -->
+  <nav class="tabbar narrow-only" aria-label="Sections">
+    {@render tab("grid", "Home", view === "home", () => go("home"))}
+    {@render tab("layers", "Items", view === "items", () => go("items"))}
+    {@render tab("smartphone", "2FA", view === "codes", () => go("codes"))}
+    {@render tab("shield", "Security", view === "security", () => go("security"))}
+    {@render tab("settings", "Settings", view === "settings", () => go("settings"))}
+  </nav>
 </div>
 
 {#if drawerOpen && detail}
@@ -1172,6 +1233,145 @@
     }
     .search kbd {
       display: none;
+    }
+  }
+
+  /* Phones: header with search, cards in one column, bottom navigation. */
+  .narrow-only {
+    display: none;
+  }
+  @media (max-width: 719.98px) {
+    .shell {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      height: 100vh;
+      height: 100dvh;
+      padding: 0;
+    }
+    .sidebar,
+    .wide-only {
+      display: none;
+    }
+    .narrow-only {
+      display: inline-grid;
+    }
+    main {
+      flex: 1;
+      gap: 0;
+    }
+    .topbar {
+      gap: 8px;
+      padding: calc(env(safe-area-inset-top, 0px) + 10px) max(14px, env(safe-area-inset-right, 0px)) 10px
+        max(14px, env(safe-area-inset-left, 0px));
+    }
+    .search {
+      min-width: 0;
+      max-width: none;
+      height: 44px;
+      margin-right: 0;
+      padding: 0 14px;
+      gap: 8px;
+    }
+    .search input {
+      font-size: 16px;
+    }
+    .round-btn {
+      width: 44px;
+      height: 44px;
+    }
+    .btn.new-btn {
+      width: 44px;
+      height: 44px;
+      padding: 0;
+    }
+    .new-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .popover.notes {
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 0px) + 62px);
+      left: 12px;
+      right: 12px;
+      width: auto;
+      max-height: 65vh;
+    }
+    .menu {
+      width: 220px;
+    }
+    .menu button,
+    .note {
+      min-height: 48px;
+    }
+    .content {
+      margin: 0;
+      padding: 2px max(14px, env(safe-area-inset-right, 0px)) calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + 18px)
+        max(14px, env(safe-area-inset-left, 0px));
+      overscroll-behavior-y: contain;
+    }
+
+    .tabbar {
+      position: fixed;
+      z-index: 35;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 2px;
+      min-height: 0;
+      overflow: visible;
+      padding: 6px max(6px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px))
+        max(6px, env(safe-area-inset-left, 0px));
+      border-top: 1px solid var(--border);
+      background: color-mix(in srgb, var(--surface) 90%, transparent);
+      backdrop-filter: blur(18px) saturate(1.2);
+      box-shadow: 0 -10px 28px -20px rgb(0 0 0 / 0.35);
+    }
+    .tab {
+      display: grid;
+      justify-items: center;
+      align-content: center;
+      gap: 3px;
+      min-width: 0;
+      min-height: 56px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .pip {
+      display: grid;
+      place-items: center;
+      width: 56px;
+      height: 30px;
+      border-radius: var(--radius-pill);
+      transition: background var(--speed) var(--ease);
+    }
+    .tab-label {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tab.active {
+      color: var(--text);
+    }
+    .tab.active .pip {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .tab:active .pip {
+      background: var(--surface-hover);
     }
   }
 </style>

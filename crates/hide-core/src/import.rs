@@ -1,6 +1,12 @@
 //! Importing from other password managers, browsers, `.env` files and HideOS
 //! backups, and exporting. Imports are two-step: parse into an [`ImportPlan`],
 //! preview it against the vault, then apply it.
+//!
+//! Google Password Manager and Apple Passwords have no API for other apps, so
+//! moving logins to and from them goes through their CSV files: Google's
+//! `name,url,username,password,note` (read by the browser CSV importer) and
+//! Apple's `Title,URL,Username,Password,Notes,OTPAuth`. See
+//! [`Vault::export_password_csv`] for the other direction.
 
 use std::{collections::HashMap, fs, io::Write, path::Path};
 
@@ -11,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     crypto::KdfParams,
-    entry::{Entry, EntryKind, TotpConfig},
+    entry::{Entry, EntryKind, TotpAlgorithm, TotpConfig},
     error::{Error, Result},
     profile::{Profile, is_valid_env_var, is_valid_profile_name},
     secret::SecretString,
@@ -25,8 +31,10 @@ pub const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportFormat {
-    /// Chrome, Edge, Brave or Firefox password CSV.
+    /// Chrome, Edge, Brave, Firefox or Google Password Manager password CSV.
     BrowserCsv,
+    /// Apple Passwords / iCloud Keychain CSV (`Title,URL,Username,Password,Notes,OTPAuth`).
+    AppleCsv,
     /// Bitwarden unencrypted JSON export.
     Bitwarden,
     /// KeePassXC or KeePass 2 CSV export.
@@ -43,6 +51,7 @@ impl ImportFormat {
     pub fn label(self) -> &'static str {
         match self {
             ImportFormat::BrowserCsv => "browser passwords (CSV)",
+            ImportFormat::AppleCsv => "Apple Passwords (CSV)",
             ImportFormat::Bitwarden => "Bitwarden (JSON)",
             ImportFormat::KeepassCsv => "KeePass (CSV)",
             ImportFormat::KeepassXml => "KeePass (XML)",
@@ -137,10 +146,29 @@ pub fn detect(file_name: &str, bytes: &[u8]) -> Option<ImportFormat> {
     if (has("group") && has("title") && has("password")) || (has("account") && has("login name")) {
         return Some(ImportFormat::KeepassCsv);
     }
+    let columns = header_columns(&header);
+    let column = |name: &str| columns.iter().any(|c| c == name);
+    if column("password")
+        && (column("otpauth") || (column("title") && column("url") && column("username")))
+    {
+        return Some(ImportFormat::AppleCsv);
+    }
     if has("password") && (has("url") || has("login_uri")) {
         return Some(ImportFormat::BrowserCsv);
     }
     None
+}
+
+/// The lowercased, trimmed column names of a CSV header line.
+fn header_columns(line: &str) -> Vec<String> {
+    csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(line.as_bytes())
+        .records()
+        .next()
+        .and_then(|r| r.ok())
+        .map(|r| r.iter().map(|c| c.trim().to_ascii_lowercase()).collect())
+        .unwrap_or_default()
 }
 
 /// Reads and parses `path`. `format` overrides detection.
@@ -187,7 +215,7 @@ pub fn parse(format: ImportFormat, text: &str, options: &ImportOptions) -> Resul
         skipped: Vec::new(),
     };
     match format {
-        ImportFormat::BrowserCsv => parse_browser_csv(text, &mut plan)?,
+        ImportFormat::BrowserCsv | ImportFormat::AppleCsv => parse_login_csv(text, &mut plan)?,
         ImportFormat::Bitwarden => parse_bitwarden(text, &mut plan)?,
         ImportFormat::KeepassCsv => parse_keepass_csv(text, &mut plan)?,
         ImportFormat::KeepassXml => parse_keepass_xml(text, &mut plan)?,
@@ -266,6 +294,10 @@ impl Columns {
         )
     }
 
+    fn has_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| self.0.contains_key(*n))
+    }
+
     fn get<'a>(&self, row: &'a csv::StringRecord, names: &[&str]) -> &'a str {
         names
             .iter()
@@ -278,15 +310,24 @@ fn csv_err(e: csv::Error) -> Error {
     Error::Import(format!("couldn't read the CSV: {e}"))
 }
 
-fn parse_browser_csv(text: &str, plan: &mut ImportPlan) -> Result<()> {
+/// Browser, Google and Apple password CSVs: one login per row. Rows that only
+/// differ by URL (browsers and Apple write one row per website) become one
+/// login with several URLs; repeated rows are imported once.
+fn parse_login_csv(text: &str, plan: &mut ImportPlan) -> Result<()> {
     let mut reader = csv_reader(text);
     let cols = Columns::new(reader.headers().map_err(csv_err)?);
+    if !cols.has_any(&["password", "login_password"]) {
+        return Err(Error::Import("this CSV has no password column".into()));
+    }
+    // (lowercased title, username) → indexes into `plan.entries` and their rows.
+    let mut seen: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
     for (i, row) in reader.records().enumerate() {
         let row = row.map_err(csv_err)?;
+        let line = i + 2;
         let url = cols.get(&row, &["url", "login_uri", "origin"]);
         let password = cols.get(&row, &["password", "login_password"]);
         if password.is_empty() {
-            plan.skipped.push(format!("row {}: no password", i + 2));
+            plan.skipped.push(format!("row {line}: no password"));
             continue;
         }
         let title = Some(cols.get(&row, &["name", "title"]).trim())
@@ -300,12 +341,65 @@ fn parse_browser_csv(text: &str, plan: &mut ImportPlan) -> Result<()> {
             password,
             url,
             cols.get(&row, &["note", "notes", "extra"]),
-            cols.get(&row, &["totp", "login_totp"]),
+            cols.get(&row, &["totp", "login_totp", "otpauth"]),
             plan,
         );
-        plan.entries.push(entry);
+        let username = match &entry.kind {
+            EntryKind::Password { username, .. } => username.clone(),
+            _ => String::new(),
+        };
+        let key = (entry.title.to_lowercase(), username);
+        let candidates = seen.entry(key).or_default();
+        let same = candidates
+            .iter()
+            .copied()
+            .find(|&(idx, _)| same_login_but_url(&plan.entries[idx], &entry));
+        match same {
+            Some((idx, first_line)) => {
+                let new_urls = match &entry.kind {
+                    EntryKind::Password { urls, .. } => urls.clone(),
+                    _ => Vec::new(),
+                };
+                let EntryKind::Password { urls, .. } = &mut plan.entries[idx].kind else {
+                    unreachable!("login rows are logins");
+                };
+                let before = urls.len();
+                for u in new_urls {
+                    if !urls.contains(&u) {
+                        urls.push(u);
+                    }
+                }
+                if urls.len() == before {
+                    plan.skipped
+                        .push(format!("row {line}: same login as row {first_line}"));
+                }
+            }
+            None => {
+                candidates.push((plan.entries.len(), line));
+                plan.entries.push(entry);
+            }
+        }
     }
     Ok(())
+}
+
+/// Same login apart from its URLs: password, notes and 2FA match.
+fn same_login_but_url(a: &Entry, b: &Entry) -> bool {
+    match (&a.kind, &b.kind) {
+        (
+            EntryKind::Password {
+                password: pa,
+                totp: ta,
+                ..
+            },
+            EntryKind::Password {
+                password: pb,
+                totp: tb,
+                ..
+            },
+        ) => pa == pb && ta == tb && a.notes == b.notes,
+        _ => false,
+    }
 }
 
 fn parse_keepass_csv(text: &str, plan: &mut ImportPlan) -> Result<()> {
@@ -917,6 +1011,183 @@ impl Vault {
         let bytes = Zeroizing::new(out.into_inner().unwrap_or_default());
         Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Google Password Manager and Apple Passwords CSV
+
+/// The CSV layouts Google Password Manager and Apple Passwords read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordCsv {
+    /// `name,url,username,password,note` (passwords.google.com, Chrome).
+    Google,
+    /// `Title,URL,Username,Password,Notes,OTPAuth` (Passwords app, iCloud Passwords).
+    Apple,
+}
+
+impl PasswordCsv {
+    pub fn label(self) -> &'static str {
+        match self {
+            PasswordCsv::Google => "Google Password Manager",
+            PasswordCsv::Apple => "Apple Passwords",
+        }
+    }
+
+    /// Suggested name for the exported file.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            PasswordCsv::Google => "hideos-for-google.csv",
+            PasswordCsv::Apple => "hideos-for-apple.csv",
+        }
+    }
+
+    /// The importer that reads this layout back.
+    pub fn import_format(self) -> ImportFormat {
+        match self {
+            PasswordCsv::Google => ImportFormat::BrowserCsv,
+            PasswordCsv::Apple => ImportFormat::AppleCsv,
+        }
+    }
+
+    fn header(self) -> &'static [&'static str] {
+        match self {
+            PasswordCsv::Google => &["name", "url", "username", "password", "note"],
+            PasswordCsv::Apple => &["Title", "URL", "Username", "Password", "Notes", "OTPAuth"],
+        }
+    }
+}
+
+/// What went into a Google or Apple CSV export (no secrets).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordCsvStats {
+    /// Logins written.
+    pub logins: usize,
+    /// CSV rows: one per website, so a login with three URLs takes three.
+    pub rows: usize,
+    /// Logins without a website. They're written, but Google and Apple may
+    /// skip them on import.
+    pub without_url: usize,
+    /// Google only: logins whose 2FA secret was left out (Google's file has no
+    /// column for it).
+    pub totp_left_out: usize,
+    /// Logins whose custom fields were left out (neither file has room).
+    pub fields_left_out: usize,
+    /// API keys, tokens, notes and standalone 2FA entries, which aren't logins.
+    pub not_logins: usize,
+}
+
+impl Vault {
+    /// Logins as a Google Password Manager or Apple Passwords CSV, one row per
+    /// website. Values are written exactly as stored (quoted per RFC 4180),
+    /// including ones that start with `=`, `+`, `-` or `@`: spreadsheet apps may
+    /// run those as formulas, so the file shouldn't be opened in one.
+    pub fn export_password_csv(
+        &self,
+        format: PasswordCsv,
+    ) -> (Zeroizing<String>, PasswordCsvStats) {
+        let mut stats = PasswordCsvStats::default();
+        // The header unquoted, exactly as Google and Apple write it; every
+        // value quoted, so spaces and line breaks survive any reader.
+        let mut header = csv::Writer::from_writer(Vec::new());
+        let _ = header.write_record(format.header());
+        let buf = header.into_inner().unwrap_or_default();
+        let mut out = csv::WriterBuilder::new()
+            .quote_style(csv::QuoteStyle::Always)
+            .from_writer(buf);
+        for e in self.entries() {
+            let EntryKind::Password {
+                username,
+                password,
+                urls,
+                totp,
+            } = &e.kind
+            else {
+                stats.not_logins += 1;
+                continue;
+            };
+            stats.logins += 1;
+            if !e.fields.is_empty() {
+                stats.fields_left_out += 1;
+            }
+            let otpauth = match (format, totp) {
+                (PasswordCsv::Apple, Some(t)) => otpauth_uri(t),
+                (PasswordCsv::Google, Some(_)) => {
+                    stats.totp_left_out += 1;
+                    Zeroizing::new(String::new())
+                }
+                (_, None) => Zeroizing::new(String::new()),
+            };
+            let urls: Vec<&str> = urls
+                .iter()
+                .map(|u| u.trim())
+                .filter(|u| !u.is_empty())
+                .collect();
+            if urls.is_empty() {
+                stats.without_url += 1;
+            }
+            for url in urls.iter().copied().chain(urls.is_empty().then_some("")) {
+                stats.rows += 1;
+                let mut row = vec![
+                    e.title.as_str(),
+                    url,
+                    username.as_str(),
+                    password.expose(),
+                    e.notes.expose(),
+                ];
+                if format == PasswordCsv::Apple {
+                    row.push(otpauth.as_str());
+                }
+                let _ = out.write_record(&row);
+            }
+        }
+        let bytes = Zeroizing::new(out.into_inner().unwrap_or_default());
+        (
+            Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()),
+            stats,
+        )
+    }
+}
+
+/// `otpauth://totp/Issuer:account?secret=…&issuer=…&algorithm=…&digits=…&period=…`,
+/// which [`TotpConfig::parse_uri`] reads back.
+pub fn otpauth_uri(t: &TotpConfig) -> Zeroizing<String> {
+    /// Percent-encodes everything but RFC 3986 unreserved characters.
+    fn enc(out: &mut String, s: &str) {
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    let mut uri = Zeroizing::new(String::with_capacity(128));
+    uri.push_str("otpauth://totp/");
+    // The label's issuer is split off at the first `:`, so leave out an
+    // issuer that contains one (the `issuer` parameter still carries it).
+    if !t.issuer.is_empty() && !t.issuer.contains(':') {
+        enc(&mut uri, &t.issuer);
+        uri.push(':');
+    }
+    enc(&mut uri, &t.account);
+    uri.push_str("?secret=");
+    enc(&mut uri, t.secret.expose());
+    if !t.issuer.is_empty() {
+        uri.push_str("&issuer=");
+        enc(&mut uri, &t.issuer);
+    }
+    let algorithm = match t.algorithm {
+        TotpAlgorithm::Sha1 => "SHA1",
+        TotpAlgorithm::Sha256 => "SHA256",
+        TotpAlgorithm::Sha512 => "SHA512",
+    };
+    uri.push_str(&format!(
+        "&algorithm={algorithm}&digits={}&period={}",
+        t.digits, t.period
+    ));
+    uri
 }
 
 /// Overwrites a file with zeros before deleting it. Best effort: SSDs and

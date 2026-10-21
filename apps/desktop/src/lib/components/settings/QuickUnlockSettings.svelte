@@ -1,19 +1,22 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, ApiError, type HelloStatus, type PinStatus } from "$lib/api";
+  import { api, ApiError, type FingerprintStatus, type PinStatus } from "$lib/api";
+  import { biometric, biometricName, platform } from "$lib/platform.svelte";
   import { toast } from "$lib/toast.svelte";
   import Icon from "../Icon.svelte";
   import PinSetup from "../PinSetup.svelte";
 
   /**
-   * One quick-unlock method at a time: off, a 6-digit PIN or Windows Hello.
+   * One quick-unlock method at a time: off, a 6-digit PIN or Windows Hello
+   * (the fingerprint on Android).
    * The backend enforces it too (turning one on turns the other off).
    */
   let { onError }: { onError: (e: unknown) => void } = $props();
 
   type Method = "off" | "pin" | "hello";
 
-  let hello = $state<HelloStatus | null>(null);
+  let hello = $state<FingerprintStatus | null>(null);
+  const bio = $derived(biometricName());
   let pin = $state<PinStatus | null>(null);
   let busy = $state<Method | null>(null);
   let settingUp = $state(false);
@@ -26,7 +29,7 @@
     new Date(iso).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
   async function reload() {
-    [hello, pin] = await Promise.all([api.helloStatus().catch(() => null), api.pinStatus()]);
+    [hello, pin] = await Promise.all([biometric.status().catch(() => null), api.pinStatus()]);
   }
 
   onMount(() => {
@@ -48,11 +51,11 @@
     busy = method;
     try {
       if (method === "hello") {
-        await api.helloEnable();
-        toast("Windows Hello unlock is on");
+        await biometric.enable();
+        toast(`${bio} unlock is on`);
       } else {
         if (current === "pin") await api.pinDisable();
-        if (current === "hello") await api.helloDisable();
+        if (current === "hello") await biometric.disable();
         toast("Quick unlock is off");
       }
     } catch (err) {
@@ -70,11 +73,11 @@
     toast(replaced === "pin" ? "PIN changed" : "PIN unlock is on");
   }
 
-  const OPTIONS: { id: Method; title: string; icon: "lock" | "grid" | "fingerprint" }[] = [
+  const OPTIONS: { id: Method; title: string; icon: "lock" | "grid" | "fingerprint" }[] = $derived([
     { id: "off", title: "Off", icon: "lock" },
     { id: "pin", title: "6-digit PIN", icon: "grid" },
-    { id: "hello", title: "Windows Hello", icon: "fingerprint" },
-  ];
+    { id: "hello", title: bio, icon: "fingerprint" },
+  ]);
 </script>
 
 <div class="quick">
@@ -106,7 +109,7 @@
     <div class="panel">
       <PinSetup onEnabled={pinEnabled} onCancel={() => (settingUp = false)} onLocked={onError} />
       {#if current === "hello"}
-        <p class="hint center">Setting a PIN turns Windows Hello unlock off.</p>
+        <p class="hint center">Setting a PIN turns {bio} unlock off.</p>
       {/if}
     </div>
   {:else if current === "pin" && pin}
@@ -131,7 +134,13 @@
     <div class="panel row">
       <div class="text">
         <span class="status"><span class="dot"></span> On until {new Date(hello.expiresAt).toLocaleDateString()}</span>
-        <span>Unlock with your Windows Hello PIN, fingerprint or face. Your master password is needed every 14 days.</span>
+        <span>
+          {#if platform.mobile}
+            Unlock with a fingerprint enrolled on this phone. Your master password is needed every 14 days.
+          {:else}
+            Unlock with your Windows Hello PIN, fingerprint or face. Your master password is needed every 14 days.
+          {/if}
+        </span>
       </div>
       <div class="buttons">
         <button class="btn small" type="button" onclick={() => choose("off")} disabled={!!busy}>Turn off</button>
@@ -139,18 +148,29 @@
     </div>
   {:else}
     <p class="hint">
-      {#if hello?.expired}
-        Windows Hello unlock expired. Choose it again to renew it.
+      {#if hello?.invalidated}
+        A fingerprint was added or removed on this phone, so fingerprint unlock was turned off. Choose it again to turn it back on.
+      {:else if hello?.expired}
+        {bio} unlock expired. Choose it again to renew it.
       {:else}
         You'll unlock with your master password only.
       {/if}
-      A PIN needs the master password every 3 days and allows 5 wrong tries. Windows Hello needs it every 14 days.
+      A PIN needs the master password every 3 days and allows 5 wrong tries. {bio} needs it every 14 days.
     </p>
   {/if}
 
   {#if hello && !hello.available}
     <p class="hint">
-      <Icon name="alert" size={13} /> Windows Hello isn't set up on this PC. Add a PIN, fingerprint or face in Windows Settings › Accounts › Sign-in options to use it here.
+      <Icon name="alert" size={13} />
+      {#if !platform.mobile}
+        Windows Hello isn't set up on this PC. Add a PIN, fingerprint or face in Windows Settings › Accounts › Sign-in options to use it here.
+      {:else if hello.reason === "noHardware"}
+        This phone has no fingerprint sensor HideOS can use.
+      {:else if hello.reason === "noneEnrolled"}
+        Add a fingerprint in Android Settings › Security first.
+      {:else}
+        Fingerprint unlock isn't available on this phone right now.
+      {/if}
     </p>
   {/if}
 </div>
@@ -264,5 +284,23 @@
   .center {
     margin-top: 10px;
     text-align: center;
+  }
+
+  @media (max-width: 719.98px) {
+    .option {
+      min-height: 72px;
+      align-content: center;
+    }
+    .panel.row {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .buttons {
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+    }
+    .buttons .btn {
+      height: 44px;
+    }
   }
 </style>

@@ -1,14 +1,23 @@
 //! The quick-search palette: a small always-on-top window toggled by a global
 //! hotkey, for copying a secret without switching to the main window.
+//!
+//! It also holds the app settings, which every platform has.
 
-use std::{fs, io, path::PathBuf, sync::Mutex};
+#[cfg(desktop)]
+use std::sync::Mutex;
+use std::{fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager};
+#[cfg(desktop)]
+use tauri::{Emitter, State, WebviewUrl, WebviewWindowBuilder};
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+#[cfg(desktop)]
 use crate::dto::{CmdResult, CommandError};
 
+#[cfg(desktop)]
 pub const LABEL: &str = "palette";
 pub const DEFAULT_HOTKEY: &str = "ctrl+shift+space";
 
@@ -23,6 +32,11 @@ pub struct Settings {
     pub auto_lock_secs: u64,
     /// Clear a copied secret from the clipboard after this many seconds.
     pub clipboard_clear_secs: u64,
+    /// "Allow the browser extension": off turns every browser request into `disabled`.
+    pub browser_extension: bool,
+    /// "Sync with phones": the sync listener only runs while this is on.
+    pub sync_enabled: bool,
+    pub sync_port: u16,
 }
 
 impl Default for Settings {
@@ -32,6 +46,9 @@ impl Default for Settings {
             close_to_tray: true,
             auto_lock_secs: crate::DEFAULT_AUTO_LOCK.as_secs(),
             clipboard_clear_secs: crate::DEFAULT_CLIPBOARD_CLEAR.as_secs(),
+            browser_extension: true,
+            sync_enabled: false,
+            sync_port: hide_sync::DEFAULT_PORT,
         }
     }
 }
@@ -45,7 +62,15 @@ fn settings_path(app: &AppHandle) -> Option<PathBuf> {
 
 pub fn load_settings(app: &AppHandle) -> Settings {
     settings_path(app)
-        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|p| load_settings_file(&p))
+        .unwrap_or_default()
+}
+
+/// The settings in `path`, or the defaults. For Android autofill, which
+/// knows the app folder but has no Tauri handle.
+pub(crate) fn load_settings_file(path: &std::path::Path) -> Settings {
+    fs::read_to_string(path)
+        .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
@@ -58,6 +83,7 @@ pub(crate) fn save_settings(app: &AppHandle, settings: &Settings) -> io::Result<
     fs::write(path, serde_json::to_vec_pretty(settings)?)
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotkeyStatus {
@@ -66,17 +92,20 @@ pub struct HotkeyStatus {
     error: Option<String>,
 }
 
+#[cfg(desktop)]
 #[derive(Default)]
 pub struct PaletteState {
     hotkey: Mutex<HotkeyStatus>,
 }
 
+#[cfg(desktop)]
 fn register(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let shortcuts = app.global_shortcut();
     let _ = shortcuts.unregister_all();
     shortcuts.register(hotkey).map_err(|e| e.to_string())
 }
 
+#[cfg(desktop)]
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     // Hiding when focus leaves is done by the page's `blur` handler: tao's
     // Focused(false) also fires when focus moves into the webview itself, which
@@ -102,6 +131,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 pub fn toggle(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else {
         return;
@@ -116,6 +146,7 @@ pub fn toggle(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 pub fn show_main_window(app: &AppHandle) {
     if let Some(palette) = app.get_webview_window(LABEL) {
         let _ = palette.hide();
@@ -127,6 +158,7 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn palette_hide(app: AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
@@ -134,11 +166,13 @@ pub fn palette_hide(app: AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn show_main(app: AppHandle) {
     show_main_window(&app);
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn get_hotkey(state: State<'_, crate::AppState>) -> HotkeyStatus {
     state.palette.hotkey.lock().unwrap().clone()
@@ -146,6 +180,7 @@ pub fn get_hotkey(state: State<'_, crate::AppState>) -> HotkeyStatus {
 
 /// Switches the global hotkey, keeping the old one if the new one can't be
 /// registered.
+#[cfg(desktop)]
 #[tauri::command]
 pub fn set_hotkey(
     app: AppHandle,

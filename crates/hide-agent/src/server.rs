@@ -1,6 +1,14 @@
 //! The desktop app's side of the pipe.
 
-use std::{io, os::windows::io::AsRawHandle, sync::Arc, time::Duration};
+use std::{
+    io,
+    os::windows::io::AsRawHandle,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -19,6 +27,23 @@ use crate::{
 pub struct ClientInfo {
     pub pid: Option<u32>,
     pub exe: Option<String>,
+    /// Set once the client closes its end, e.g. its process exited while a
+    /// handler was waiting for the user. Lets a handler give up early.
+    pub hung_up: HangUp,
+}
+
+/// Whether the client has hung up; see [`ClientInfo::hung_up`].
+#[derive(Clone, Debug, Default)]
+pub struct HangUp(Arc<AtomicBool>);
+
+impl HangUp {
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Handles one request. It runs on a blocking thread, so it may wait (e.g. for
@@ -75,12 +100,22 @@ async fn handle(pipe: NamedPipeServer, handler: Handler) -> io::Result<()> {
     let client = ClientInfo {
         pid,
         exe: pid.and_then(process_image),
+        hung_up: HangUp::default(),
     };
 
     let (read_half, mut write_half) = tokio::io::split(pipe);
     let mut reader = BufReader::new(read_half.take(MAX_MESSAGE_LEN));
     let mut line = String::new();
     reader.read_line(&mut line).await?;
+
+    // Watch for the client hanging up while the handler runs. Clients send
+    // one line and then only read, so anything further is discarded.
+    let hung_up = client.hung_up.clone();
+    let mut watcher = AbortOnDrop(tokio::spawn(async move {
+        let mut sink = [0u8; 64];
+        while reader.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
+        hung_up.set();
+    }));
 
     let response = match serde_json::from_str::<RequestEnvelope>(&line) {
         Ok(envelope) if envelope.v == PROTOCOL_VERSION => {
@@ -110,10 +145,16 @@ async fn handle(pipe: NamedPipeServer, handler: Handler) -> io::Result<()> {
 
     // Closing our end before the client reads can lose the reply, so wait for
     // the client to hang up first (bounded, in case it never does).
-    let mut sink = [0u8; 64];
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        while reader.read(&mut sink).await.map(|n| n > 0).unwrap_or(false) {}
-    })
-    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut watcher.0).await;
     Ok(())
+}
+
+/// Stops the hang-up watcher (and releases its half of the pipe) however
+/// `handle` returns.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "tauri-plugin-hideos-keystore"
+description = "HideOS on Android: Keystore-backed fingerprint unlock, key wrapping, sensitive clipboard and content URIs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+# Lets tauri-build find the Android library (DEP_TAURI_PLUGIN_HIDEOS_KEYSTORE_ANDROID_LIBRARY_PATH).
+links = "tauri-plugin-hideos-keystore"
+
+[dependencies]
+base64 = "0.22.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", default-features = false }
+zeroize = { version = "1.9.1", features = ["serde"] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

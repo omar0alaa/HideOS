@@ -25,6 +25,9 @@ pub struct Profile {
     pub vars: Vec<ProfileVar>,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
+    /// Bumped on every change, like [`Entry::rev`].
+    #[serde(default)]
+    pub rev: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +49,7 @@ impl Profile {
             vars: Vec::new(),
             created: now,
             updated: now,
+            rev: 0,
         }
     }
 
@@ -164,8 +168,9 @@ impl Vault {
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
-    pub fn add_profile(&mut self, profile: Profile) -> Result<Uuid> {
+    pub fn add_profile(&mut self, mut profile: Profile) -> Result<Uuid> {
         self.validate_profile(&profile)?;
+        self.revive_profile(&mut profile);
         let id = profile.id;
         self.data.profiles.push(profile);
         self.dirty = true;
@@ -181,6 +186,7 @@ impl Vault {
         edit(&mut updated);
         updated.id = id;
         updated.updated = Utc::now();
+        updated.rev += 1;
         self.validate_profile(&updated)?;
         let slot = self
             .data
@@ -201,7 +207,9 @@ impl Vault {
             .position(|p| p.id == id)
             .ok_or_else(|| Error::Profile(format!("no profile with id {id}")))?;
         self.dirty = true;
-        Ok(self.data.profiles.remove(index))
+        let profile = self.data.profiles.remove(index);
+        self.record_deleted_profile(&profile);
+        Ok(profile)
     }
 
     fn validate_profile(&self, profile: &Profile) -> Result<()> {

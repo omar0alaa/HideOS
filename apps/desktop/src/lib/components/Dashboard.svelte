@@ -13,6 +13,7 @@
     type Kind,
   } from "$lib/api";
   import Icon from "./Icon.svelte";
+  import { platform } from "$lib/platform.svelte";
 
   let {
     entries,
@@ -28,6 +29,8 @@
     onShowSecurity,
     onShowProfiles,
     devMode,
+    syncNote = null,
+    onShowSync = () => {},
   }: {
     entries: EntrySummary[];
     report: HealthReport | null;
@@ -45,6 +48,9 @@
     onShowProfiles: () => void;
     /** Shows the CLI-facing bits (profiles, the terminal tip). */
     devMode: boolean;
+    /** Phone only: how the last sync with the PC went. */
+    syncNote?: { text: string; tone: "ok" | "busy" | "bad" } | null;
+    onShowSync?: () => void;
   } = $props();
 
   const hour = new Date().getHours();
@@ -76,10 +82,12 @@
     return {
       weak: report.weak.length,
       reused: report.reused.reduce((n, g) => n + g.length, 0),
+      duplicates: report.duplicateKeys.reduce((n, g) => n + g.length, 0),
       rotate: report.keysToRotate.length + report.oldPasswords.length,
       attention: ids([
         ...report.weak.map((w) => w.entry),
         ...report.reused.flat(),
+        ...report.duplicateKeys.flat(),
         ...report.keysToRotate.map((k) => k.entry),
         ...report.oldPasswords.map((o) => o.entry),
       ]),
@@ -167,6 +175,12 @@
     <div class="hero-text">
       <h1>{greeting} <span class="wave" aria-hidden="true">👋</span></h1>
       <p>Here's what's happening in your vault today.</p>
+      {#if syncNote}
+        <button class="sync-note {syncNote.tone}" onclick={onShowSync}>
+          <span class="sync-dot" aria-hidden="true"></span>
+          {syncNote.text}
+        </button>
+      {/if}
     </div>
 
     <svg class="art" viewBox="0 0 260 170" aria-hidden="true">
@@ -341,6 +355,7 @@
         <dl class="issues">
           <div><dt>Weak passwords</dt><dd class:hot={issues.weak}>{issues.weak}</dd></div>
           <div><dt>Reused passwords</dt><dd class:hot={issues.reused}>{issues.reused}</dd></div>
+          <div><dt>Duplicate API keys</dt><dd class:hot={issues.duplicates}>{issues.duplicates}</dd></div>
           <div><dt>Due for rotation</dt><dd class:hot={issues.rotate}>{issues.rotate}</dd></div>
         </dl>
       {/if}
@@ -422,7 +437,7 @@
         <p class="b-intro">
           {#if logins}
             See whether any of your {logins} login password{logins === 1 ? "" : "s"} appear in known data breaches. Only
-            the first 5 characters of each password's hash leave your PC.
+            the first 5 characters of each password's hash leave {platform.mobile ? "this phone" : "your PC"}.
           {:else}
             Add a login and HideOS can check its password against known data breaches.
           {/if}
@@ -998,6 +1013,42 @@
     user-select: text;
   }
 
+  .sync-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 10px;
+    padding: 4px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--chart-ok);
+  }
+  .sync-note.busy .sync-dot {
+    background: var(--accent);
+    animation: pulse 1s ease-in-out infinite alternate;
+  }
+  .sync-note.bad {
+    color: var(--danger);
+  }
+  .sync-note.bad .sync-dot {
+    background: var(--danger);
+  }
+  @keyframes pulse {
+    to {
+      opacity: 0.3;
+    }
+  }
+
   /* Narrow windows: one column, widgets flow under the table. */
   @container home (max-width: 940px) {
     .home {
@@ -1022,6 +1073,66 @@
     }
     .banner {
       flex-wrap: wrap;
+    }
+  }
+
+  /* Phones: tighter cards, the illustration tucked into the corner. */
+  @media (max-width: 719.98px) {
+    .home {
+      gap: 14px;
+    }
+    .main-col,
+    .side-col {
+      gap: 14px;
+    }
+    .hero {
+      padding: 18px 16px 16px;
+    }
+    .hero-text {
+      max-width: 72%;
+    }
+    h1 {
+      font-size: 20px;
+    }
+    .hero-text p {
+      font-size: 13px;
+    }
+    .art {
+      top: -4px;
+      right: -26px;
+      width: 150px !important;
+      opacity: 0.55 !important;
+    }
+    .stats {
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .stat {
+      gap: 4px;
+      padding: 12px;
+    }
+    .stat:hover {
+      transform: none;
+    }
+    .stat-label {
+      font-size: 12px;
+      line-height: 1.25;
+    }
+    .stat-value {
+      margin-top: 2px;
+      font-size: 22px;
+    }
+    .widget {
+      padding: 16px 14px 14px;
+    }
+    .quick button,
+    .activity button {
+      min-height: 52px;
+    }
+    .sync-note {
+      min-height: 32px;
+      max-width: 100%;
+      white-space: nowrap;
     }
   }
 </style>

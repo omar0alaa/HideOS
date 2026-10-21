@@ -110,4 +110,60 @@
       transform: translateY(6px) scale(0.99);
     }
   }
+
+  /* Phones: a bottom sheet, full width, scrolling inside. */
+  @media (max-width: 719.98px) {
+    .backdrop {
+      place-items: end stretch;
+      padding: calc(env(safe-area-inset-top, 0px) + 28px) 0 0;
+    }
+    .modal {
+      position: relative;
+      width: 100% !important;
+      max-height: calc(100vh - 28px);
+      max-height: calc(100dvh - env(safe-area-inset-top, 0px) - 28px);
+      border-bottom: 0;
+      border-radius: 26px 26px 0 0;
+      animation: sheet 0.26s var(--ease);
+    }
+    /* The grabber, as on native sheets. */
+    .modal::before {
+      content: "";
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      width: 38px;
+      height: 4px;
+      border-radius: var(--radius-pill);
+      background: var(--border-strong);
+      transform: translateX(-50%);
+    }
+    header {
+      padding: 20px 10px 2px 20px;
+    }
+    h2 {
+      font-size: 17px;
+    }
+    .body {
+      padding: 12px 20px calc(22px + env(safe-area-inset-bottom, 0px));
+      overscroll-behavior: contain;
+    }
+    .body:not(:last-child) {
+      padding-bottom: 18px;
+    }
+    footer {
+      gap: 10px;
+      padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+    }
+    footer > :global(.btn) {
+      flex: 1;
+      height: 48px;
+    }
+  }
+  @keyframes sheet {
+    from {
+      transform: translateY(40%);
+      opacity: 0;
+    }
+  }
 </style>

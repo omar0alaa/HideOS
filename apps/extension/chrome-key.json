@@ -1,0 +1,5 @@
+{
+  "note": "Public key only. Fixes the unpacked Chrome/Opera extension ID so the native messaging host can allow it.",
+  "id": "meiillcoaphofhdnfondgggbngckghog",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjuLWFLT2b+DBVZwvIbRUXJhd6FW8AH+/OAGdVYjszG2zjBfqqsSnlkIfwS/+DcZRFx4fr9QdopiwSCy19++ELLdDmmJ1bRCDStgRE9tUzLMBlkBsTH9S4X4Pqwy27fwooot6HyqGFw7J1xfL1ERGZUvQLjhuxSuSpMOO7mZh6daNJzvPa+nCWusBMPEhmNH715+BduM/oiA1WFc+yaWLcanvN0vV1mKRksvHFIr9ewsHnTnTXe31QIg2sif9aqGsvcIYY1mziRFGCNCcDCuM+MoE56ycNtkD2Y5DAlfDuxKXqEJItE3q+um78TDAdfMVWf5QqJYWagFAW+fxGO1qiwIDAQAB"
+}

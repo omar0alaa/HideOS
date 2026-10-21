@@ -4,13 +4,18 @@
 //! current Windows user can open. The `hide` CLI sends one JSON request per
 //! connection and gets one JSON response back. Anything that returns a secret
 //! needs the user's approval in the app.
+//!
+//! The browser extension's requests ride the same pipe, relayed by
+//! `hideos-native-host`; see [`browser`].
 
+pub mod browser;
 pub mod client;
 #[cfg(all(windows, feature = "server"))]
 pub mod server;
 #[cfg(windows)]
 mod win;
 
+pub use browser::{BrowserOp, BrowserResult};
 use hide_core::{EnvSpec, SecretString};
 pub use hide_core::{Field, FieldRef};
 use serde::{Deserialize, Serialize};
@@ -58,6 +63,16 @@ pub enum Request {
         #[serde(default)]
         context: Context,
     },
+    /// From the browser extension, via the native host.
+    Browser {
+        /// What the native host knows about its caller: Chrome's calling
+        /// origin, or Firefox's add-on ID. Reported, so informational only.
+        browser: String,
+        /// The pairing token, for every op but `hello`, `pair` and `open_app`.
+        #[serde(default)]
+        token: Option<SecretString>,
+        op: BrowserOp,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +114,10 @@ pub enum Response {
         code: ErrorCode,
         message: String,
     },
+    /// The answer to a [`Request::Browser`].
+    Browser {
+        result: BrowserResult,
+    },
 }
 
 impl Response {
@@ -126,6 +145,14 @@ pub enum ErrorCode {
     Timeout,
     Unsupported,
     Internal,
+    /// Set by the native host when no agent is listening.
+    AppNotRunning,
+    /// The browser extension is turned off in Settings.
+    Disabled,
+    /// Missing or unknown pairing token.
+    Unpaired,
+    /// The entry doesn't belong to the page's site.
+    Mismatch,
 }
 
 #[cfg(test)]

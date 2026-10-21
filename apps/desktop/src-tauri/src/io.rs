@@ -1,5 +1,6 @@
-//! Import and encrypted backup. The parsed import is kept here between
-//! preview and apply, so the secrets never pass through the webview.
+//! Import, encrypted backup, and Google/Apple password CSV export. The parsed
+//! import is kept here between preview and apply, so the secrets never pass
+//! through the webview; exported CSVs are written straight to the chosen file.
 
 use std::{
     fs,
@@ -14,11 +15,14 @@ use std::{
 use chrono::Local;
 use hide_core::{
     KdfParams,
-    import::{self, ImportFormat, ImportOptions, ImportPlan, ImportPreview, ImportSummary},
+    import::{
+        self, ImportFormat, ImportOptions, ImportPlan, ImportPreview, ImportSummary, PasswordCsv,
+        PasswordCsvStats,
+    },
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -32,6 +36,90 @@ pub struct ImportState {
     pending: Mutex<Option<(u64, PathBuf, ImportPlan)>>,
     /// The last file imported from: the only file `shred_import_source` may delete.
     last_source: Mutex<Option<PathBuf>>,
+    /// The last Google/Apple CSV exported: the only file `shred_password_csv` may delete.
+    last_export: Mutex<Option<PathBuf>>,
+    /// Android: the picked documents (`content://`) behind the private copies
+    /// that were imported, and the document the last CSV went to.
+    #[cfg(mobile)]
+    documents: Mutex<std::collections::HashMap<PathBuf, String>>,
+    #[cfg(mobile)]
+    last_export_uri: Mutex<Option<String>>,
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A picked file as a path Rust can read, and its name. On Android the
+/// picker returns a `content://` document, which is copied into the app's
+/// private cache first.
+fn readable(app: &AppHandle, picked: FilePath) -> CmdResult<(PathBuf, String)> {
+    #[cfg(mobile)]
+    if let FilePath::Url(url) = &picked {
+        return android::copy_in(app, url.as_str());
+    }
+    let _ = app;
+    let path = picked
+        .into_path()
+        .map_err(|e| CommandError::Failed(e.to_string()))?;
+    let name = file_name(&path);
+    Ok((path, name))
+}
+
+/// Where to write a file the user chose to save. On Android that's a private
+/// temporary file that [`Target::finish`] copies into the chosen document.
+enum Target {
+    Path(PathBuf),
+    #[cfg(mobile)]
+    Document {
+        uri: String,
+        temp: PathBuf,
+    },
+}
+
+impl Target {
+    fn new(app: &AppHandle, picked: FilePath) -> CmdResult<Self> {
+        #[cfg(mobile)]
+        if let FilePath::Url(url) = &picked {
+            return Ok(Target::Document {
+                uri: url.to_string(),
+                temp: android::temp_file(app)?,
+            });
+        }
+        let _ = app;
+        picked
+            .into_path()
+            .map(Target::Path)
+            .map_err(|e| CommandError::Failed(e.to_string()))
+    }
+
+    fn write_path(&self) -> &std::path::Path {
+        match self {
+            Target::Path(p) => p,
+            #[cfg(mobile)]
+            Target::Document { temp, .. } => temp,
+        }
+    }
+
+    /// Returns what to show as "saved to" and the file's name.
+    fn finish(&self, app: &AppHandle) -> CmdResult<(String, String)> {
+        let _ = app;
+        match self {
+            Target::Path(p) => Ok((p.display().to_string(), file_name(p))),
+            #[cfg(mobile)]
+            Target::Document { uri, temp } => {
+                use tauri_plugin_hideos_keystore::KeystoreExt;
+                let copied = app.keystore().copy_file_to_uri(temp, uri);
+                // The temporary copy may hold plaintext (a CSV): overwrite it.
+                let _ = import::shred(temp);
+                let name = copied
+                    .map_err(|e| CommandError::Failed(format!("Couldn't save the file: {e}")))?;
+                Ok((name.clone(), name))
+            }
+        }
+    }
 }
 
 impl ImportState {
@@ -56,26 +144,19 @@ pub struct PickedFile {
 #[tauri::command]
 pub async fn pick_import_file(app: AppHandle) -> CmdResult<Option<PickedFile>> {
     blocking(move || {
-        let Some(picked) = app
-            .dialog()
-            .file()
-            .set_title("Import into HideOS")
+        let dialog = app.dialog().file().set_title("Import into HideOS");
+        // Android filters by MIME type, which .hide and .env files don't have.
+        #[cfg(desktop)]
+        let dialog = dialog
             .add_filter(
                 "Exports and backups",
                 &["csv", "json", "xml", "env", "hide", "txt"],
             )
-            .add_filter("All files", &["*"])
-            .blocking_pick_file()
-        else {
+            .add_filter("All files", &["*"]);
+        let Some(picked) = dialog.blocking_pick_file() else {
             return Ok(None);
         };
-        let path = picked
-            .into_path()
-            .map_err(|e| CommandError::Failed(e.to_string()))?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let (path, name) = readable(&app, picked)?;
         let mut head = Vec::new();
         fs::File::open(&path)
             .and_then(|f| f.take(64 * 1024).read_to_end(&mut head))
@@ -135,6 +216,9 @@ pub fn import_apply(app: AppHandle, token: u64) -> CmdResult<ImportSummary> {
         }
     };
     let summary = state.mutate(|v| Ok(v.import(plan)?))?;
+    // The private copy of a picked document has done its job.
+    #[cfg(mobile)]
+    let _ = import::shred(&path);
     *lock(&state.import.last_source) = Some(path);
     Ok(summary)
 }
@@ -142,6 +226,8 @@ pub fn import_apply(app: AppHandle, token: u64) -> CmdResult<ImportSummary> {
 #[tauri::command]
 pub fn import_cancel(app: AppHandle) {
     lock(&app.state::<AppState>().import.pending).take();
+    #[cfg(mobile)]
+    android::clear_copies(&app);
 }
 
 /// Overwrites and deletes the file that was just imported.
@@ -151,6 +237,10 @@ pub async fn shred_import_source(app: AppHandle) -> CmdResult<()> {
         let path = lock(&app.state::<AppState>().import.last_source)
             .take()
             .ok_or_else(|| CommandError::Invalid("Nothing to delete.".into()))?;
+        #[cfg(mobile)]
+        if let Some(uri) = lock(&app.state::<AppState>().import.documents).remove(&path) {
+            return android::shred_document(&app, &uri);
+        }
         import::shred(&path).map_err(|e| CommandError::Failed(format!("Couldn't delete it: {e}")))
     })
     .await
@@ -178,16 +268,155 @@ pub async fn export_backup(app: AppHandle, password: String) -> CmdResult<Option
         else {
             return Ok(None);
         };
-        let path = picked
-            .into_path()
-            .map_err(|e| CommandError::Failed(e.to_string()))?;
+        let target = Target::new(&app, picked)?;
+        let path = target.write_path();
         if path.exists() {
             // The dialog already confirmed replacing it.
-            fs::remove_file(&path).map_err(|e| CommandError::Failed(e.to_string()))?;
+            fs::remove_file(path).map_err(|e| CommandError::Failed(e.to_string()))?;
         }
         app.state::<AppState>()
-            .with_vault(|v| Ok(v.export_encrypted(&path, &password, KdfParams::default())?))?;
-        Ok(Some(path.display().to_string()))
+            .with_vault(|v| Ok(v.export_encrypted(path, &password, KdfParams::default())?))?;
+        Ok(Some(target.finish(&app)?.0))
     })
     .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordCsvExport {
+    path: String,
+    name: String,
+    stats: PasswordCsvStats,
+}
+
+/// Asks where to save, then writes the vault's logins as a plaintext CSV that
+/// Google Password Manager or Apple Passwords can import. Returns `None` if
+/// the user cancelled.
+#[tauri::command]
+pub async fn export_password_csv(
+    app: AppHandle,
+    format: PasswordCsv,
+    password: String,
+) -> CmdResult<Option<PasswordCsvExport>> {
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        let state = app.state::<AppState>();
+        // Every password in plain text is worth a second look at who's asking:
+        // the master password is checked before the dialog opens.
+        state.with_vault(|v| Ok(v.verify_password(&password)?))?;
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title(format!("Save logins for {}", format.label()))
+            .set_file_name(format.file_name())
+            .add_filter("CSV", &["csv"])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let target = Target::new(&app, picked)?;
+        let (text, stats) = state.with_vault(|v| Ok(v.export_password_csv(format)))?;
+        // The dialog already confirmed replacing an existing file.
+        fs::write(target.write_path(), text.as_bytes())
+            .map_err(|e| CommandError::Failed(format!("Couldn't save the file: {e}")))?;
+        let (path, name) = target.finish(&app)?;
+        match target {
+            Target::Path(p) => *lock(&state.import.last_export) = Some(p),
+            #[cfg(mobile)]
+            Target::Document { uri, .. } => *lock(&state.import.last_export_uri) = Some(uri),
+        }
+        Ok(Some(PasswordCsvExport { path, name, stats }))
+    })
+    .await
+}
+
+/// Overwrites and deletes the Google/Apple CSV that was just exported.
+#[tauri::command]
+pub async fn shred_password_csv(app: AppHandle) -> CmdResult<()> {
+    blocking(move || {
+        #[cfg(mobile)]
+        if let Some(uri) = lock(&app.state::<AppState>().import.last_export_uri).take() {
+            return android::shred_document(&app, &uri);
+        }
+        let path = lock(&app.state::<AppState>().import.last_export)
+            .take()
+            .ok_or_else(|| CommandError::Invalid("Nothing to delete.".into()))?;
+        if !path.exists() {
+            return Err(CommandError::Invalid(
+                "The file is already gone (moved or deleted).".into(),
+            ));
+        }
+        import::shred(&path).map_err(|e| CommandError::Failed(format!("Couldn't delete it: {e}")))
+    })
+    .await
+}
+
+/// Android's system picker hands out `content://` documents; Rust reads and
+/// writes private copies in the app's cache folder instead.
+#[cfg(mobile)]
+mod android {
+    use std::{fs, path::PathBuf};
+
+    use hide_core::import;
+    use tauri::{AppHandle, Manager};
+    use tauri_plugin_hideos_keystore::KeystoreExt;
+
+    use super::lock;
+    use crate::{
+        AppState,
+        dto::{CmdResult, CommandError},
+    };
+
+    fn dir(app: &AppHandle, name: &str) -> CmdResult<PathBuf> {
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| CommandError::Failed(e.to_string()))?
+            .join(name);
+        fs::create_dir_all(&dir).map_err(|e| CommandError::Failed(e.to_string()))?;
+        Ok(dir)
+    }
+
+    fn random_name() -> CmdResult<String> {
+        let bytes = hide_core::crypto::random_array::<8>()?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Overwrites and removes every earlier copy: only one import at a time.
+    pub(super) fn clear_copies(app: &AppHandle) {
+        if let Ok(dir) = dir(app, "import")
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let _ = import::shred(&entry.path());
+            }
+        }
+        lock(&app.state::<AppState>().import.documents).clear();
+    }
+
+    pub(super) fn copy_in(app: &AppHandle, uri: &str) -> CmdResult<(PathBuf, String)> {
+        clear_copies(app);
+        let path = dir(app, "import")?.join(random_name()?);
+        let name = app
+            .keystore()
+            .copy_uri_to_file(uri, &path)
+            .map_err(|e| CommandError::Failed(format!("Couldn't read the file: {e}")))?;
+        lock(&app.state::<AppState>().import.documents).insert(path.clone(), uri.to_owned());
+        Ok((path, name))
+    }
+
+    pub(super) fn temp_file(app: &AppHandle) -> CmdResult<PathBuf> {
+        Ok(dir(app, "export")?.join(random_name()?))
+    }
+
+    pub(super) fn shred_document(app: &AppHandle, uri: &str) -> CmdResult<()> {
+        match app.keystore().shred_uri(uri) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CommandError::Invalid(
+                "It was overwritten, but the app that holds it didn't let HideOS delete it. Delete it in your Files app."
+                    .into(),
+            )),
+            Err(e) => Err(CommandError::Failed(format!("Couldn't delete it: {e}"))),
+        }
+    }
 }

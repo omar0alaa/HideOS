@@ -418,4 +418,49 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
+
+  /* Phones: the label sits above its value, the buttons stay on the right. */
+  @media (max-width: 719.98px) {
+    article {
+      padding: 8px 16px 28px;
+    }
+    header {
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: 19px;
+    }
+    .head-actions {
+      gap: 0;
+      margin-right: -6px;
+    }
+    .row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 2px 6px;
+      min-height: 64px;
+      padding: 10px 6px 10px 16px;
+    }
+    .label {
+      grid-column: 1;
+      grid-row: 1;
+      font-size: 12px;
+    }
+    .value {
+      grid-column: 1;
+      grid-row: 2;
+    }
+    .value.wide {
+      grid-column: 1 / 3;
+    }
+    .actions {
+      grid-column: 2;
+      grid-row: 1 / 3;
+      opacity: 1;
+    }
+    .facts {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 6px 4px;
+    }
+  }
 </style>

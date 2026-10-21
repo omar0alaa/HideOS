@@ -20,6 +20,18 @@ pub fn health_report(state: State<'_, AppState>) -> CmdResult<health::HealthRepo
     state.with_vault(|v| Ok(health::report(v, Utc::now())))
 }
 
+/// Other API keys and tokens already holding `secret`, so the form can warn
+/// before the same key is saved twice. Returns titles and ids, never secrets.
+#[tauri::command]
+pub fn find_duplicate_key(
+    state: State<'_, AppState>,
+    secret: String,
+    exclude: Option<Uuid>,
+) -> CmdResult<Vec<health::EntryRef>> {
+    let secret = Zeroizing::new(secret);
+    state.with_vault_quiet(|v| Ok(health::entries_with_key(v, &secret, exclude)))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Breached {

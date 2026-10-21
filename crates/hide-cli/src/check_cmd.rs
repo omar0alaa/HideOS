@@ -78,6 +78,12 @@ fn print_report(r: &health::HealthReport) {
             println!("  {}", titles.join(", "));
         }
     }
+    if section("Duplicate API keys", r.duplicate_keys.len()) {
+        for group in &r.duplicate_keys {
+            let titles: Vec<&str> = group.iter().map(|e| e.title.as_str()).collect();
+            println!("  {} (same key)", titles.join(", "));
+        }
+    }
     if section(
         &format!(
             "Keys due for rotation (> {} days)",

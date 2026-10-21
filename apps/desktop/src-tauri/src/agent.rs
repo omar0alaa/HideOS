@@ -161,6 +161,9 @@ fn handle(app: &AppHandle, client: ClientInfo, request: Request) -> Response {
             let (title, value) = prepared.payload;
             Response::Secret { title, value }
         }
+        Request::Browser { browser, token, op } => {
+            crate::browser::handle(app, &client, &browser, token.as_ref(), op)
+        }
     }
 }
 
