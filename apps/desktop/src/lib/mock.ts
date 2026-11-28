@@ -530,6 +530,9 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "browser_set_enabled":
     case "browser_pair_pending":
     case "browser_pair_decision":
+    case "browser_fill_pending":
+    case "browser_fill_decision":
+    case "browser_forget_sites":
       return mockBrowser(cmd, args);
     // --- Sync with phones ---
     case "sync_status":
@@ -682,16 +685,21 @@ async function mockPasswordCsv(cmd: string, args: Record<string, unknown>, needU
 
 // --- Browser extension ---
 // `?pair` shows a pairing request a moment after load; `__hideosMock.pair()`
-// shows another. `?unregistered` starts with the browsers not registered and
-// no native host, `?noext` without a bundled extension folder.
+// shows another. `?fill` shows a browser's first fill on a site (two of them,
+// queued); `__hideosMock.fill()` adds another. `?repair` adds a pairing that
+// failed its check. `?unregistered` starts with the browsers not registered
+// and no native host, `?noext` without a bundled extension folder.
 let browserEnabled = true;
 let browserRegistered = !mockParams.has("unregistered");
-let pendingPair: { requestId: number; browser: string; code: string; origin: string } | null = null;
+let pendingPair: { requestId: number; browser: string; code: string; origin: string; program: string } | null = null;
 let nextPair = 1;
+const chromeProgram = "chrome.exe in C:\\Program Files\\Google\\Chrome\\Application";
 const pairedBrowsers = [
-  { id: crypto.randomUUID(), name: "Chrome", origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/", pairedAt: iso(-12), lastUsedAt: iso(-0.02) },
-  { id: crypto.randomUUID(), name: "Firefox", origin: "firefox:hideos@omar0alaa.github.io", pairedAt: iso(-3), lastUsedAt: null as string | null },
+  { id: crypto.randomUUID(), name: "Chrome", origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/", pairedAt: iso(-12), lastUsedAt: iso(-0.02) as string | null, program: chromeProgram as string | null, approvedSites: 3, needsRepair: false },
+  { id: crypto.randomUUID(), name: "Firefox", origin: "firefox:hideos@omar0alaa.github.io", pairedAt: iso(-3), lastUsedAt: null as string | null, program: "firefox.exe in C:\\Program Files\\Mozilla Firefox" as string | null, approvedSites: 0, needsRepair: false },
 ];
+if (mockParams.has("repair"))
+  pairedBrowsers.push({ id: crypto.randomUUID(), name: "Edge", origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/", pairedAt: iso(-1), lastUsedAt: null, program: null, approvedSites: 0, needsRepair: true });
 
 function mockPairRequest(browser = "Chrome") {
   pendingPair = {
@@ -699,11 +707,26 @@ function mockPairRequest(browser = "Chrome") {
     browser,
     code: String(randomInt(1_000_000)).padStart(6, "0"),
     origin: "chrome-extension://meiillcoaphofhdnfondgggbngckghog/",
+    program: chromeProgram,
   };
   emit("browser-pair-request", pendingPair);
 }
 ((globalThis as unknown as Record<string, Record<string, unknown>>).__hideosMock).pair = mockPairRequest;
 if (mockParams.has("pair")) setTimeout(() => mockPairRequest(), 600);
+
+type MockFill = { requestId: number; browser: string; site: string; page: string; title: string; username: string };
+const pendingFills: MockFill[] = [];
+function mockFillRequest(site = "github.com", page = "github.com", title = "GitHub", username = "omar0alaa") {
+  const request = { requestId: nextPair++, browser: "Chrome", site, page, title, username };
+  pendingFills.push(request);
+  emit("browser-fill-request", request);
+}
+((globalThis as unknown as Record<string, Record<string, unknown>>).__hideosMock).fill = mockFillRequest;
+if (mockParams.has("fill"))
+  setTimeout(() => {
+    mockFillRequest("github.com", "gist.github.com");
+    mockFillRequest("bank.example.com", "bank.example.com", "Bank", "omar@example.com");
+  }, 600);
 
 function mockBrowserStatus() {
   const dir = "C:\\Users\\you\\AppData\\Local\\HideOS\\native-messaging";
@@ -757,9 +780,24 @@ async function mockBrowser(cmd: string, args: Record<string, unknown>): Promise<
     case "browser_pair_decision": {
       if (!pendingPair || pendingPair.requestId !== args.requestId) return;
       if (args.approve)
-        pairedBrowsers.push({ id: crypto.randomUUID(), name: pendingPair.browser, origin: pendingPair.origin, pairedAt: new Date().toISOString(), lastUsedAt: null });
+        pairedBrowsers.push({ id: crypto.randomUUID(), name: pendingPair.browser, origin: pendingPair.origin, pairedAt: new Date().toISOString(), lastUsedAt: null, program: pendingPair.program, approvedSites: 0, needsRepair: false });
       emit("browser-pair-done", pendingPair.requestId);
       pendingPair = null;
+      return;
+    }
+    case "browser_fill_pending":
+      return [...pendingFills];
+    case "browser_fill_decision": {
+      const i = pendingFills.findIndex((f) => f.requestId === args.requestId);
+      if (i < 0) return;
+      if (args.decision === "always" && pairedBrowsers[0]) pairedBrowsers[0].approvedSites += 1;
+      emit("browser-fill-done", pendingFills[i]!.requestId);
+      pendingFills.splice(i, 1);
+      return;
+    }
+    case "browser_forget_sites": {
+      const b = pairedBrowsers.find((x) => x.id === args.id);
+      if (b) b.approvedSites = 0;
       return;
     }
   }

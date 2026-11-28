@@ -26,10 +26,12 @@
   onMount(() => {
     reload().catch(onError);
     // A browser paired while this page is open shows up without a reload.
-    const off = api.onBrowserPairDone(() => {
+    // So does a newly approved site.
+    const refreshPaired = () => {
       api.browserPaired().then((p) => (paired = p)).catch(() => {});
-    });
-    return off;
+    };
+    const offs = [api.onBrowserPairDone(refreshPaired), api.onBrowserFillDone(refreshPaired)];
+    return () => offs.forEach((off) => off());
   });
 
   function fail(err: unknown) {
@@ -70,6 +72,19 @@
       await api.browserRevoke(b.id);
       paired = paired.filter((x) => x.id !== b.id);
       toast(`${b.name} can no longer use HideOS`);
+    } catch (err) {
+      fail(err);
+    } finally {
+      busy = null;
+    }
+  }
+
+  async function forgetSites(b: PairedBrowser) {
+    busy = b.id;
+    try {
+      await api.browserForgetSites(b.id);
+      paired = paired.map((x) => (x.id === b.id ? { ...x, approvedSites: 0 } : x));
+      toast(`${b.name} asks again before filling on any site`);
     } catch (err) {
       fail(err);
     } finally {
@@ -154,7 +169,10 @@
       <header class="sub-head">
         <div>
           <h3 class="card-title">Paired browsers</h3>
-          <p class="card-hint">Pair from the extension's popup; HideOS asks you to confirm the code.</p>
+          <p class="card-hint">
+            Pair from the extension's popup; HideOS asks you to confirm the code. The first fill on each site asks
+            again.
+          </p>
         </div>
       </header>
       {#if paired.length}
@@ -162,11 +180,34 @@
           {#each paired as b (b.id)}
             <li class="row">
               <span class="row-text">
-                <strong>{b.name}</strong>
-                <span>
-                  Paired {fmtDate(b.pairedAt)} · {b.lastUsedAt ? `last used ${relativeTime(b.lastUsedAt)}` : "not used yet"}
-                </span>
+                <strong>
+                  {b.name}
+                  {#if b.needsRepair}<span class="chip warn">Pair again</span>{/if}
+                </strong>
+                {#if b.needsRepair}
+                  <span class="repair">
+                    This pairing failed HideOS's check and is ignored. Revoke it, then pair the browser again.
+                  </span>
+                {:else}
+                  <span>
+                    Paired {fmtDate(b.pairedAt)} · {b.lastUsedAt ? `last used ${relativeTime(b.lastUsedAt)}` : "not used yet"}
+                    · {b.approvedSites === 0
+                      ? "asks before filling on any site"
+                      : `fills on ${b.approvedSites} approved site${b.approvedSites === 1 ? "" : "s"}`}
+                  </span>
+                  {#if b.program}<span class="mono small" title={b.program}>{b.program}</span>{/if}
+                {/if}
               </span>
+              {#if !b.needsRepair && b.approvedSites > 0}
+                <button
+                  class="btn soft pill small"
+                  onclick={() => forgetSites(b)}
+                  disabled={busy === b.id}
+                  title="{b.name} asks again before filling on any site"
+                >
+                  Forget approved sites
+                </button>
+              {/if}
               <button class="btn danger pill small" onclick={() => revoke(b)} disabled={busy === b.id}>Revoke</button>
             </li>
           {/each}
@@ -285,9 +326,18 @@
     font-size: 12.5px;
   }
   .row-text strong {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     color: var(--text);
     font-size: 13.5px;
     font-weight: 600;
+  }
+  .row-text .repair {
+    color: var(--warn);
+  }
+  .row > button {
+    flex: none;
   }
   .row-text .small {
     overflow: hidden;

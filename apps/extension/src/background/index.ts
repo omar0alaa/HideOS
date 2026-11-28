@@ -2,7 +2,7 @@
 // port and the token, and is the only part that talks to HideOS. All listeners
 // are registered synchronously at top level so the browser can wake us for them.
 
-import { browserName, ext } from "../shared/api";
+import { browserName, ext, restrictStorage } from "../shared/api";
 import type { ContentMessage, FillValue, ListValue, PopupMessage, Reply, Status, TabMessage } from "../shared/messages";
 import { NATIVE_HOST, toWireError } from "../shared/protocol";
 import { displayHost, isWebUrl, originOf, sameOrigin } from "../shared/url";
@@ -20,6 +20,9 @@ const native = new NativeClient({ connect, lastError });
 // request at a time, and `pair` waits up to 2 minutes for the user, which
 // would otherwise hold up every other request behind it. Closed right after.
 const pairNative = new NativeClient({ connect, lastError, idleMs: 1000 });
+
+// The token must not be readable from content scripts running in web pages.
+void restrictStorage(ext.storage.local as unknown as Parameters<typeof restrictStorage>[0]);
 
 const store: KeyValueStore = {
   get: async (key) => (await ext.storage.local.get(key))[key],

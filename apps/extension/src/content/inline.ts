@@ -9,13 +9,18 @@
 
 import type { ListValue, Reply } from "../shared/messages";
 import { logo } from "../shared/logo";
+import type { LoginMatch } from "../shared/protocol";
+import { pageCovers } from "./clickguard";
 import { iconFields, type LoginForm } from "./detect";
 import { INLINE_CSS } from "./ui-style";
 import { isVisible } from "./visibility";
 
+/** How a pick ended: filled (or no form to fill), or HideOS's error. */
+export type PickResult = { ok: true; filled: boolean } | { ok: false; code: string; message: string };
+
 export interface InlineCallbacks {
   list(): Promise<Reply<ListValue>>;
-  pick(form: LoginForm, id: string): Promise<boolean>;
+  pick(form: LoginForm, id: string): Promise<PickResult>;
   openApp(): void;
   /** Tests turn this off; jsdom events are never trusted. */
   requireTrusted?: boolean;
@@ -44,6 +49,8 @@ const HOST_STYLE = [
 
 const ICON = 18;
 const MIN_FIELD_WIDTH = 90;
+/** A fill that takes longer than this is probably waiting for approval in HideOS. */
+const APPROVAL_HINT_MS = 700;
 
 interface IconEntry {
   button: HTMLButtonElement;
@@ -64,6 +71,23 @@ export function errorText(reply: Extract<Reply<unknown>, { ok: false }>): { text
         : { text: "HideOS isn't running. Start it, then try again.", openApp: false };
     default:
       return { text: `Couldn't get logins from HideOS (${reply.error.message}).`, openApp: false };
+  }
+}
+
+/** What the menu says when a picked login wasn't filled. */
+export function pickErrorText(code: string, message: string): { text: string; openApp: boolean } {
+  switch (code) {
+    case "denied":
+      return { text: "Filling was denied in HideOS.", openApp: false };
+    case "timeout":
+      return { text: "Nobody answered in HideOS in time. Try again.", openApp: false };
+    case "locked":
+    case "unpaired":
+    case "disabled":
+    case "app_not_running":
+      return errorText({ ok: false, error: { code, message }, status: { kind: "checking" } });
+    default:
+      return { text: `Couldn't fill this login (${message}).`, openApp: false };
   }
 }
 
@@ -131,7 +155,7 @@ export class InlineUi {
         e.preventDefault();
         e.stopPropagation();
         const entry = this.icons.get(field);
-        if (!entry) return;
+        if (!entry || !this.uiIntact(button)) return;
         if (this.menu?.field === field) this.closeMenu();
         else void this.openMenu(field, entry.form);
       });
@@ -226,17 +250,59 @@ export class InlineUi {
         item.addEventListener("click", (e) => {
           if (!this.trusted(e)) return;
           e.preventDefault();
-          if (!this.uiIntact(e)) {
+          if (!this.uiIntact(el)) {
             this.closeMenu();
             return;
           }
           const current = this.menu;
-          this.closeMenu();
-          if (current) void this.cb.pick(current.form, login.id);
+          if (current?.el === el) void this.pick(current, login);
         });
         el.append(item);
       }
     }
+    this.position();
+  }
+
+  /**
+   * Fills the picked login. The menu stays open until HideOS answers: a first
+   * fill on a site waits for the user to approve it in the app, which the
+   * menu says (right away when the list said so, else after a moment).
+   */
+  private async pick(menu: { el: HTMLDivElement; form: LoginForm }, login: LoginMatch): Promise<void> {
+    const { el } = menu;
+    let waiting = false;
+    const showWaiting = () => {
+      if (waiting || this.menu?.el !== el) return;
+      waiting = true;
+      this.replaceBody(el, this.message("Approve in HideOS. It's asking whether this browser may fill this login."));
+    };
+    if (login.needsApproval) showWaiting();
+    const timer = setTimeout(showWaiting, APPROVAL_HINT_MS);
+    const result = await this.cb.pick(menu.form, login.id);
+    clearTimeout(timer);
+    if (this.menu?.el !== el) return; // closed meanwhile
+    if (result.ok) {
+      this.closeMenu();
+      return;
+    }
+    const { text, openApp } = pickErrorText(result.code, result.message);
+    const m = this.message(text);
+    if (openApp) {
+      const b = this.button("Open HideOS", "btn primary");
+      b.addEventListener("click", (e) => {
+        if (!this.trusted(e)) return;
+        this.cb.openApp();
+        this.closeMenu();
+      });
+      m.append(this.doc.createElement("br"), b);
+    }
+    this.replaceBody(el, m);
+  }
+
+  /** Keeps the menu's header, replacing the rest with `content`. */
+  private replaceBody(el: HTMLDivElement, content: HTMLElement): void {
+    for (const child of [...el.children]) if (!child.classList.contains("head")) child.remove();
+    el.append(content);
     this.position();
   }
 
@@ -254,25 +320,25 @@ export class InlineUi {
   }
 
   /**
-   * Clickjacking guard before filling: the page must not have made our menu
-   * invisible (opacity / filter on <html>) or covered the click
-   * point with its own element, tricking the user into picking a login.
+   * Clickjacking guard before opening the menu or filling: the page must not
+   * have made our UI invisible (opacity / filter on <html>), moved our host
+   * down the stack, or put anything of its own over `target` (the icon or the
+   * menu), even an element that lets clicks through. See clickguard.ts.
    */
-  private uiIntact(e: MouseEvent): boolean {
+  private uiIntact(target: Element): boolean {
     if (this.cb.requireTrusted === false) return true; // tests: jsdom has no layout
-    if (this.doc.visibilityState === "hidden") return false;
+    if (this.doc.visibilityState === "hidden" || !this.host) return false;
     // The host hangs off <html>, so only <html> and the host itself can fade it.
     // (Colour filters such as dark-mode inverters are fine; fading/blurring isn't.)
     for (const el of [this.doc.documentElement, this.host]) {
-      if (!el) continue;
       const s = this.win.getComputedStyle(el);
       if (Number.parseFloat(s.opacity) < 0.9 || /opacity|blur/.test(s.filter ?? "") || s.visibility === "hidden") return false;
+      const mask = s.maskImage || (s as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage;
+      if ((s.clipPath && s.clipPath !== "none") || (mask && mask !== "none")) return false;
     }
-    if (typeof this.doc.elementFromPoint === "function") {
-      const top = this.doc.elementFromPoint(e.clientX, e.clientY);
-      if (top !== this.host) return false;
-    }
-    return true;
+    const hostStyle = this.win.getComputedStyle(this.host);
+    if (hostStyle.position !== "fixed" || hostStyle.zIndex !== "2147483647") return false;
+    return !pageCovers(this.doc, this.host, target.getBoundingClientRect());
   }
 
   private message(text: string): HTMLDivElement {
@@ -328,6 +394,8 @@ export class InlineUi {
 
   private position(): void {
     if (this.host && !this.host.isConnected && this.icons.size > 0) this.ensureHost();
+    // Stay the last thing in <html>: anything after us would paint on top.
+    if (this.host?.isConnected && this.host.nextElementSibling) this.doc.documentElement.append(this.host);
     const vw = this.win.innerWidth;
     const vh = this.win.innerHeight;
     for (const [field, { button }] of this.icons) {

@@ -2,19 +2,21 @@
 //! `hideos-native-host`, pairing, and registering the native host with the
 //! browsers. The contract is `docs/browser-extension.md`.
 
+mod caller;
 mod ops;
 mod pairings;
 mod register;
 pub(crate) use crate::site;
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hide_agent::{
@@ -26,7 +28,7 @@ use hide_agent::{
     server::ClientInfo,
 };
 use hide_core::{PasswordOptions, SecretString, Uuid, Vault, generator};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 
 use crate::{
@@ -34,14 +36,20 @@ use crate::{
     dto::{CmdResult, CommandError},
     palette,
 };
+use caller::{BrowserProgram, Proc};
+use pairings::{Lookup, Paired};
 pub(crate) use pairings::{PairedBrowser, Pairings};
 use register::BrowserRegistration;
 
-const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a pairing or fill request waits for the user.
+const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 const GENERATE_LEN: std::ops::RangeInclusive<usize> = 8..=128;
+/// Fill requests waiting for the user at once; more are refused.
+const MAX_WAITING_FILLS: usize = 4;
 /// Set to skip registering the native host at startup, e.g. when running a
 /// test build that shouldn't repoint the browsers at itself.
 const SKIP_REGISTRATION_ENV: &str = "HIDE_SKIP_BROWSER_REGISTRATION";
+const NOT_PAIRED: &str = "This browser isn't paired with HideOS.";
 
 /// An error for the extension, with one of the doc's error codes.
 #[derive(Debug)]
@@ -91,6 +99,79 @@ pub(crate) enum PairAnswer {
     Busy,
 }
 
+/// The user's answer to a browser's first fill on a site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FillAnswer {
+    Once,
+    /// Fill, and let this browser fill on this site from now on.
+    Always,
+    Denied,
+    Timeout,
+    /// Too many fill requests are already waiting.
+    Busy,
+}
+
+/// What the fill approval dialog shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FillAsk {
+    /// The paired browser's name, e.g. "Chrome".
+    pub(crate) browser: String,
+    /// The site the login is for, e.g. `github.com`.
+    pub(crate) site: String,
+    /// The page asking, e.g. `gist.github.com`.
+    pub(crate) page: String,
+    pub(crate) title: String,
+    pub(crate) username: String,
+}
+
+/// At most `max` requests per `window`.
+pub(crate) struct RateLimit {
+    max: usize,
+    window: Duration,
+    hits: Mutex<VecDeque<Instant>>,
+}
+
+impl RateLimit {
+    pub(crate) fn new(max: usize, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            hits: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Counts a request at `now`; false if it's one too many.
+    pub(crate) fn allow(&self, now: Instant) -> bool {
+        let mut hits = guard(&self.hits);
+        while hits
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+        {
+            hits.pop_front();
+        }
+        if hits.len() >= self.max {
+            return false;
+        }
+        hits.push_back(now);
+        true
+    }
+}
+
+/// Limits for the ops anyone who can start the native host may send.
+pub(crate) struct RateLimits {
+    pair: RateLimit,
+    open_app: RateLimit,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self {
+            pair: RateLimit::new(5, Duration::from_secs(60)),
+            open_app: RateLimit::new(10, Duration::from_secs(60)),
+        }
+    }
+}
+
 /// What dispatching needs from the app; the Tauri app in production, a temp
 /// vault in tests.
 pub(crate) trait Backend {
@@ -98,18 +179,30 @@ pub(crate) trait Backend {
     fn app_version(&self) -> String;
     fn unlocked(&self) -> bool;
     fn pairings(&self) -> BrowserResultOf<&Pairings>;
+    /// The native host and its ancestors, as Windows reports them.
+    fn caller(&self) -> Vec<Proc>;
+    fn limits(&self) -> &RateLimits;
     /// Reads the vault without counting as activity.
     fn read<T>(&self, f: impl FnOnce(&Vault) -> BrowserResultOf<T>) -> BrowserResultOf<T>;
     /// Changes and saves the vault, reverting on error; counts as activity.
     fn write<T>(&self, f: impl FnOnce(&mut Vault) -> BrowserResultOf<T>) -> BrowserResultOf<T>;
     /// Blocks until the user pairs or denies, or the timeout.
-    fn ask_pair(&self, browser_name: &str, code: &str, origin: &str) -> PairAnswer;
+    fn ask_pair(
+        &self,
+        browser_name: &str,
+        code: &str,
+        origin: &str,
+        program: &BrowserProgram,
+    ) -> PairAnswer;
     /// Withdraws a waiting pairing with this code from this caller, if any.
     fn cancel_pair(&self, code: &str, origin: &str);
+    /// Blocks until the user answers a first fill on a site, or the timeout.
+    fn ask_fill(&self, ask: &FillAsk) -> FillAnswer;
     fn show_main(&self);
 }
 
-/// Answers one browser op. The caller has already checked who sent it.
+/// Answers one browser op. The caller has already checked that the pipe
+/// client is our native host.
 pub(crate) fn dispatch(
     b: &impl Backend,
     origin: &str,
@@ -129,12 +222,7 @@ fn run(
     op: BrowserOp,
 ) -> BrowserResultOf<BrowserResult> {
     if let BrowserOp::Hello = op {
-        return Ok(BrowserResult::Hello(HelloInfo {
-            paired: paired_browser(b, token)?.is_some(),
-            unlocked: b.unlocked(),
-            enabled: b.enabled(),
-            app_version: b.app_version(),
-        }));
+        return hello(b, token).map(BrowserResult::Hello);
     }
     if !b.enabled() {
         return Err(BrowserError::new(
@@ -150,52 +238,41 @@ fn run(
                     "The pairing code must be 6 digits.",
                 ));
             }
-            let name = pairings::clean_name(&browser_name);
-            match b.ask_pair(&name, &code, origin) {
-                PairAnswer::Approved => {
-                    let token = b
-                        .pairings()?
-                        .add(&name, origin)
-                        .map_err(BrowserError::internal)?;
-                    return Ok(BrowserResult::Pair(PairResult { token }));
-                }
-                PairAnswer::Denied => {
-                    return Err(BrowserError::new(
-                        ErrorCode::Denied,
-                        "Pairing was denied in HideOS.",
-                    ));
-                }
-                PairAnswer::Timeout => {
-                    return Err(BrowserError::new(
-                        ErrorCode::Timeout,
-                        "Nobody answered the pairing request in HideOS in time.",
-                    ));
-                }
-                PairAnswer::Busy => {
-                    return Err(BrowserError::new(
-                        ErrorCode::Denied,
-                        "Another browser is waiting to be paired. Answer that one in HideOS first.",
-                    ));
-                }
-            }
+            return pair(b, origin, &browser_name, &code).map(BrowserResult::Pair);
         }
         BrowserOp::PairCancel { code } => {
             b.cancel_pair(&code, origin);
             return Ok(BrowserResult::Done);
         }
         BrowserOp::OpenApp => {
+            if !b.limits().open_app.allow(Instant::now()) {
+                return Err(BrowserError::new(
+                    ErrorCode::RateLimited,
+                    "HideOS was asked to open too often. Wait a minute and try again.",
+                ));
+            }
             b.show_main();
             return Ok(BrowserResult::Done);
+        }
+        BrowserOp::Unpair => {
+            // Forgetting a pairing lets nothing in, so it only needs the token.
+            let removed = match token.filter(|t| !t.is_empty()) {
+                Some(t) => b
+                    .pairings()?
+                    .remove_token(t.expose())
+                    .map_err(BrowserError::internal)?,
+                None => false,
+            };
+            return if removed {
+                Ok(BrowserResult::Done)
+            } else {
+                Err(BrowserError::new(ErrorCode::Unpaired, NOT_PAIRED))
+            };
         }
         _ => {}
     }
 
-    let Some(browser_id) = paired_browser(b, token)? else {
-        return Err(BrowserError::new(
-            ErrorCode::Unpaired,
-            "This browser isn't paired with HideOS.",
-        ));
-    };
+    let paired = authorize(b, token)?;
     if let BrowserOp::Generate { length } = op {
         let length = length.unwrap_or(DEFAULT_GENERATED_LEN);
         if !GENERATE_LEN.contains(&length) {
@@ -216,12 +293,6 @@ fn run(
             password: generated.value,
         }));
     }
-    if let BrowserOp::Unpair = op {
-        b.pairings()?
-            .remove(browser_id)
-            .map_err(BrowserError::internal)?;
-        return Ok(BrowserResult::Done);
-    }
     if !b.unlocked() {
         return Err(BrowserError::new(ErrorCode::Locked, "HideOS is locked."));
     }
@@ -231,11 +302,17 @@ fn run(
             let Some(page) = site::Site::page(&url) else {
                 return Ok(BrowserResult::List(ListResult { logins: Vec::new() }));
             };
-            let logins = b.read(|v| Ok(ops::list(v, &page)))?;
+            let approved = approved_sites(b, &paired)?;
+            let logins =
+                b.read(|v| Ok(ops::list(v, &page, |s| approved.iter().any(|a| a == s))))?;
             Ok(BrowserResult::List(ListResult { logins }))
         }
         BrowserOp::Fill { url, id } => {
             let page = ops::page(&url)?;
+            let target = b.read(|v| ops::fill_target(v, &page, id))?;
+            if !approved_sites(b, &paired)?.contains(&target.site) {
+                approve_fill(b, &paired, &page, target)?;
+            }
             b.write(|v| ops::fill(v, &page, id))
                 .map(BrowserResult::Fill)
         }
@@ -270,14 +347,174 @@ fn run(
     }
 }
 
-/// The paired browser a token belongs to.
-fn paired_browser(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<Option<Uuid>> {
-    match token.filter(|t| !t.is_empty()) {
-        Some(t) => b
-            .pairings()?
-            .verify(t.expose())
-            .map_err(BrowserError::internal),
-        None => Ok(None),
+fn hello(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<HelloInfo> {
+    let (paired, problem) = if token.is_some_and(|t| !t.is_empty()) {
+        match authorize(b, token) {
+            Ok(_) => (true, None),
+            // Known but not checkable before the first unlock: the popup says
+            // "locked", and the check happens once it's unlocked.
+            Err(e) if e.code == ErrorCode::Locked => (true, None),
+            Err(e) if e.code == ErrorCode::Unpaired && e.message != NOT_PAIRED => {
+                (false, Some(e.message))
+            }
+            Err(e) if e.code == ErrorCode::Unpaired => (false, None),
+            Err(e) => return Err(e),
+        }
+    } else {
+        (false, None)
+    };
+    Ok(HelloInfo {
+        paired,
+        unlocked: b.unlocked(),
+        enabled: b.enabled(),
+        app_version: b.app_version(),
+        problem,
+    })
+}
+
+fn pair(
+    b: &impl Backend,
+    origin: &str,
+    browser_name: &str,
+    code: &str,
+) -> BrowserResultOf<PairResult> {
+    if !b.limits().pair.allow(Instant::now()) {
+        return Err(BrowserError::new(
+            ErrorCode::RateLimited,
+            "Too many pairing requests. Wait a minute and try again.",
+        ));
+    }
+    // New pairings are signed with a key only the unlocked vault gives.
+    if !b.pairings()?.has_key() {
+        return Err(BrowserError::new(
+            ErrorCode::Locked,
+            "Unlock HideOS, then pair again.",
+        ));
+    }
+    let Some(program) = caller::browser_of(&b.caller()) else {
+        return Err(BrowserError::new(
+            ErrorCode::Denied,
+            "HideOS couldn't tell which browser is asking, so it can't pair it.",
+        ));
+    };
+    let name = pairings::clean_name(browser_name);
+    match b.ask_pair(&name, code, origin, &program) {
+        PairAnswer::Approved => {
+            let token = b
+                .pairings()?
+                .add(&name, origin, program)
+                .map_err(BrowserError::internal)?;
+            Ok(PairResult { token })
+        }
+        PairAnswer::Denied => Err(BrowserError::new(
+            ErrorCode::Denied,
+            "Pairing was denied in HideOS.",
+        )),
+        PairAnswer::Timeout => Err(BrowserError::new(
+            ErrorCode::Timeout,
+            "Nobody answered the pairing request in HideOS in time.",
+        )),
+        PairAnswer::Busy => Err(BrowserError::new(
+            ErrorCode::Denied,
+            "Another browser is waiting to be paired. Answer that one in HideOS first.",
+        )),
+    }
+}
+
+/// The verified pairing a token belongs to, started by the browser it was
+/// paired with.
+fn authorize(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<Paired> {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return Err(BrowserError::new(ErrorCode::Unpaired, NOT_PAIRED));
+    };
+    let paired = match b
+        .pairings()?
+        .lookup(token.expose())
+        .map_err(BrowserError::internal)?
+    {
+        Lookup::Paired(p) => p,
+        Lookup::Unknown => return Err(BrowserError::new(ErrorCode::Unpaired, NOT_PAIRED)),
+        Lookup::Tampered => {
+            return Err(BrowserError::new(
+                ErrorCode::Unpaired,
+                "HideOS can't verify this browser's pairing. Pair this browser again.",
+            ));
+        }
+        Lookup::Unverified => {
+            return Err(BrowserError::new(
+                ErrorCode::Locked,
+                "Unlock HideOS so it can check this browser's pairing.",
+            ));
+        }
+    };
+    let chain = b.caller();
+    match &paired.program {
+        Some(program) if caller::check(&chain, program) => {}
+        Some(program) => {
+            return Err(BrowserError::new(
+                ErrorCode::Unpaired,
+                format!(
+                    "This pairing belongs to {}, which didn't send this request. Pair this browser again.",
+                    program.exe
+                ),
+            ));
+        }
+        // Paired by 0.9.0, which didn't record the browser: record it now.
+        None => {
+            let Some(program) = caller::browser_of(&chain) else {
+                return Err(BrowserError::new(
+                    ErrorCode::Unpaired,
+                    "HideOS couldn't tell which browser is asking. Pair this browser again.",
+                ));
+            };
+            b.pairings()?
+                .set_program(paired.id, program)
+                .map_err(BrowserError::internal)?;
+        }
+    }
+    Ok(paired)
+}
+
+fn approved_sites(b: &impl Backend, paired: &Paired) -> BrowserResultOf<Vec<String>> {
+    b.pairings()?
+        .sites(paired.id)
+        .map_err(BrowserError::internal)
+}
+
+/// Asks the user before a browser's first fill on a site.
+fn approve_fill(
+    b: &impl Backend,
+    paired: &Paired,
+    page: &site::Site,
+    target: ops::FillTarget,
+) -> BrowserResultOf<()> {
+    let ask = FillAsk {
+        browser: paired.name.clone(),
+        site: target.site,
+        page: page.display_host(),
+        title: target.title,
+        username: target.username,
+    };
+    match b.ask_fill(&ask) {
+        FillAnswer::Once => Ok(()),
+        FillAnswer::Always => {
+            b.pairings()?
+                .allow_site(paired.id, &ask.site)
+                .map_err(BrowserError::internal)?;
+            Ok(())
+        }
+        FillAnswer::Denied => Err(BrowserError::new(
+            ErrorCode::Denied,
+            "Filling was denied in HideOS.",
+        )),
+        FillAnswer::Timeout => Err(BrowserError::new(
+            ErrorCode::Timeout,
+            "Nobody answered in HideOS in time.",
+        )),
+        FillAnswer::Busy => Err(BrowserError::new(
+            ErrorCode::Denied,
+            "Too many fill requests are waiting in HideOS. Answer those first.",
+        )),
     }
 }
 
@@ -303,12 +540,16 @@ pub(crate) fn is_native_host(client_exe: Option<&str>, app_exe: &Path) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct PairRequest {
     request_id: u64,
-    /// The name the extension gave, e.g. "Chrome".
+    /// The name the extension gave, e.g. "Chrome". Claimed, not verified.
     browser: String,
     /// The 6 digits the extension shows.
     code: String,
-    /// Reported by the native host, e.g. `chrome-extension://…/`.
+    /// Reported by the native host, e.g. `chrome-extension://…/`. Claimed,
+    /// not verified.
     origin: String,
+    /// The program that started the native host, as Windows reports it, e.g.
+    /// `chrome.exe in C:\…`. Recorded with the pairing.
+    program: String,
 }
 
 struct PendingPair {
@@ -316,11 +557,38 @@ struct PendingPair {
     tx: mpsc::Sender<bool>,
 }
 
+/// A paired browser's first fill on a site, waiting for the user.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillRequest {
+    request_id: u64,
+    browser: String,
+    site: String,
+    page: String,
+    title: String,
+    username: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FillDecision {
+    Deny,
+    Once,
+    Always,
+}
+
+struct PendingFill {
+    request: FillRequest,
+    tx: mpsc::Sender<FillDecision>,
+}
+
 pub(crate) struct BrowserState {
     enabled: AtomicBool,
     pairings: OnceLock<Pairings>,
     pending: Mutex<Option<PendingPair>>,
+    fills: Mutex<Vec<PendingFill>>,
     next_id: AtomicU64,
+    limits: RateLimits,
     registration_error: Mutex<Option<String>>,
 }
 
@@ -330,7 +598,9 @@ impl Default for BrowserState {
             enabled: AtomicBool::new(true),
             pairings: OnceLock::new(),
             pending: Mutex::new(None),
+            fills: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
+            limits: RateLimits::default(),
             registration_error: Mutex::new(None),
         }
     }
@@ -361,17 +631,80 @@ pub(crate) fn setup(app: &AppHandle) {
     });
 }
 
+/// After any unlock: hands the pairings their key from the vault (making the
+/// vault's local secret if it has none yet), which also adopts a 0.9.0 file.
+pub(crate) fn unlocked(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(pairings) = state.browser.pairings.get() else {
+        return;
+    };
+    let key = match state.with_vault_quiet(|v| Ok(v.local_key(pairings::KEY_CONTEXT))) {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => state.mutate_quiet(|v| {
+            v.ensure_local_key(pairings::KEY_CONTEXT)
+                .map_err(Into::into)
+        }),
+        Err(e) => Err(e),
+    };
+    match key.map(|k| pairings.set_key(k)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("HideOS: couldn't check paired browsers: {e}"),
+        Err(e) => eprintln!("HideOS: no key for paired browsers: {e:?}"),
+    }
+}
+
 fn register_host() -> Result<(), String> {
     let dir = register::manifest_dir().map_err(|e| e.to_string())?;
     let host = register::host_path().map_err(|e| e.to_string())?;
     register::register(&dir, &host).map_err(|e| e.to_string())
 }
 
+/// Shows the main window and flashes it in the taskbar.
+fn bring_forward(app: &AppHandle) {
+    palette::show_main_window(app);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.request_user_attention(Some(UserAttentionType::Critical));
+    }
+}
+
+enum Waited<T> {
+    Answer(T),
+    /// The host hung up, or `give_up` said so.
+    Gone,
+    Timeout,
+}
+
+/// Waits for the user's answer in short steps, so a host that went away (the
+/// popup closed and the browser stopped it) takes its dialog with it.
+fn wait_for<T>(
+    rx: &mpsc::Receiver<T>,
+    client: &ClientInfo,
+    give_up: impl Fn() -> bool,
+) -> Waited<T> {
+    let deadline = Instant::now() + ASK_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Waited::Timeout;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(250))) {
+            Ok(answer) => return Waited::Answer(answer),
+            Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
+            Err(RecvTimeoutError::Timeout) if client.hung_up.is_set() || give_up() => {
+                return Waited::Gone;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 struct TauriBackend<'a> {
-    /// The native host's pipe connection; a pairing is dropped if it hangs up.
+    /// The native host's pipe connection; a dialog is dropped if it hangs up.
     client: &'a ClientInfo,
     app: &'a AppHandle,
     state: &'a AppState,
+    /// The host's process chain, read once on first use.
+    chain: OnceLock<Vec<Proc>>,
 }
 
 impl Backend for TauriBackend<'_> {
@@ -395,6 +728,16 @@ impl Backend for TauriBackend<'_> {
             .ok_or_else(|| BrowserError::internal("HideOS has no config folder."))
     }
 
+    fn caller(&self) -> Vec<Proc> {
+        self.chain
+            .get_or_init(|| self.client.pid.map(caller::chain_of).unwrap_or_default())
+            .clone()
+    }
+
+    fn limits(&self) -> &RateLimits {
+        &self.state.browser.limits
+    }
+
     fn read<T>(&self, f: impl FnOnce(&Vault) -> BrowserResultOf<T>) -> BrowserResultOf<T> {
         self.state.with_vault_quiet(|v| Ok(f(v)))?
     }
@@ -416,7 +759,13 @@ impl Backend for TauriBackend<'_> {
         out?.ok_or_else(|| BrowserError::internal("No result."))
     }
 
-    fn ask_pair(&self, browser_name: &str, code: &str, origin: &str) -> PairAnswer {
+    fn ask_pair(
+        &self,
+        browser_name: &str,
+        code: &str,
+        origin: &str,
+        program: &BrowserProgram,
+    ) -> PairAnswer {
         let browser = &self.state.browser;
         let id = browser.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let request = PairRequest {
@@ -424,6 +773,7 @@ impl Backend for TauriBackend<'_> {
             browser: browser_name.to_owned(),
             code: code.to_owned(),
             origin: origin.to_owned(),
+            program: program.describe(),
         };
         let (tx, rx) = mpsc::channel();
         {
@@ -437,27 +787,9 @@ impl Backend for TauriBackend<'_> {
             });
         }
         let _ = self.app.emit("browser-pair-request", &request);
-        palette::show_main_window(self.app);
-        if let Some(main) = self.app.get_webview_window("main") {
-            let _ = main.request_user_attention(Some(UserAttentionType::Critical));
-        }
+        bring_forward(self.app);
 
-        // Wait in short steps so a host that went away (the popup closed and
-        // the browser stopped it) takes its dialog with it.
-        let deadline = std::time::Instant::now() + PAIR_TIMEOUT;
-        let answer = loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break Err(RecvTimeoutError::Timeout);
-            }
-            match rx.recv_timeout(left.min(Duration::from_millis(250))) {
-                Err(RecvTimeoutError::Timeout) if self.client.hung_up.is_set() => {
-                    break Ok(false);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                other => break other,
-            }
-        };
+        let answer = wait_for(&rx, self.client, || false);
         {
             let mut pending = guard(&browser.pending);
             if pending.as_ref().is_some_and(|p| p.request.request_id == id) {
@@ -466,9 +798,9 @@ impl Backend for TauriBackend<'_> {
         }
         let _ = self.app.emit("browser-pair-done", id);
         match answer {
-            Ok(true) => PairAnswer::Approved,
-            Ok(false) | Err(RecvTimeoutError::Disconnected) => PairAnswer::Denied,
-            Err(RecvTimeoutError::Timeout) => PairAnswer::Timeout,
+            Waited::Answer(true) => PairAnswer::Approved,
+            Waited::Answer(false) | Waited::Gone => PairAnswer::Denied,
+            Waited::Timeout => PairAnswer::Timeout,
         }
     }
 
@@ -478,6 +810,43 @@ impl Backend for TauriBackend<'_> {
             .filter(|p| p.request.code == code && p.request.origin == origin)
         {
             let _ = p.tx.send(false);
+        }
+    }
+
+    fn ask_fill(&self, ask: &FillAsk) -> FillAnswer {
+        let browser = &self.state.browser;
+        let id = browser.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let request = FillRequest {
+            request_id: id,
+            browser: ask.browser.clone(),
+            site: ask.site.clone(),
+            page: ask.page.clone(),
+            title: ask.title.clone(),
+            username: ask.username.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut fills = guard(&browser.fills);
+            if fills.len() >= MAX_WAITING_FILLS {
+                return FillAnswer::Busy;
+            }
+            fills.push(PendingFill {
+                request: request.clone(),
+                tx,
+            });
+        }
+        let _ = self.app.emit("browser-fill-request", &request);
+        bring_forward(self.app);
+
+        // Locking, or turning the extension off, refuses it.
+        let answer = wait_for(&rx, self.client, || !self.unlocked() || !self.enabled());
+        guard(&browser.fills).retain(|p| p.request.request_id != id);
+        let _ = self.app.emit("browser-fill-done", id);
+        match answer {
+            Waited::Answer(FillDecision::Once) => FillAnswer::Once,
+            Waited::Answer(FillDecision::Always) => FillAnswer::Always,
+            Waited::Answer(FillDecision::Deny) | Waited::Gone => FillAnswer::Denied,
+            Waited::Timeout => FillAnswer::Timeout,
         }
     }
 
@@ -509,6 +878,7 @@ pub(crate) fn handle(
             client,
             app,
             state: &state,
+            chain: OnceLock::new(),
         },
         origin,
         token,
@@ -600,6 +970,7 @@ pub fn browser_paired(state: State<'_, AppState>) -> CmdResult<Vec<PairedBrowser
         .map_err(|e| CommandError::Failed(format!("Couldn't read paired browsers: {e}")))
 }
 
+/// Forgets a pairing, and with it the sites it may fill on.
 #[tauri::command]
 pub fn browser_revoke(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
     state.touch();
@@ -607,6 +978,19 @@ pub fn browser_revoke(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
         .remove(id)
         .map(drop)
         .map_err(|e| CommandError::Failed(format!("Couldn't revoke the browser: {e}")))
+}
+
+/// Makes a paired browser ask again before filling on any site.
+#[tauri::command]
+pub fn browser_forget_sites(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
+    state.touch();
+    if state.session().vault.is_none() {
+        return Err(CommandError::Locked);
+    }
+    pairings_of(&state)?
+        .forget_sites(id)
+        .map(drop)
+        .map_err(|e| CommandError::Failed(format!("Couldn't forget the approved sites: {e}")))
 }
 
 #[tauri::command]
@@ -622,9 +1006,12 @@ pub fn browser_set_enabled(
         .map_err(|e| CommandError::Failed(format!("Couldn't save settings: {e}")))?;
     state.browser.enabled.store(enabled, Ordering::Relaxed);
     if !enabled {
-        // A pairing waiting for an answer is refused.
+        // Anything waiting for an answer is refused.
         if let Some(p) = guard(&state.browser.pending).as_ref() {
             let _ = p.tx.send(false);
+        }
+        for p in guard(&state.browser.fills).iter() {
+            let _ = p.tx.send(FillDecision::Deny);
         }
     }
     Ok(enabled)
@@ -650,6 +1037,31 @@ pub fn browser_pair_decision(state: State<'_, AppState>, request_id: u64, approv
     }
 }
 
+/// Fill requests waiting for an answer, oldest first, for a UI that (re)loads.
+#[tauri::command]
+pub fn browser_fill_pending(state: State<'_, AppState>) -> Vec<FillRequest> {
+    guard(&state.browser.fills)
+        .iter()
+        .map(|p| p.request.clone())
+        .collect()
+}
+
+#[tauri::command]
+pub fn browser_fill_decision(state: State<'_, AppState>, request_id: u64, decision: FillDecision) {
+    state.touch();
+    let enabled = state.browser.enabled.load(Ordering::Relaxed);
+    if let Some(p) = guard(&state.browser.fills)
+        .iter()
+        .find(|p| p.request.request_id == request_id)
+    {
+        let _ = p.tx.send(if enabled {
+            decision
+        } else {
+            FillDecision::Deny
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -659,14 +1071,40 @@ mod tests {
 
     use super::*;
 
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    const HOST: &str = r"C:\Program Files\HideOS\hideos-native-host.exe";
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+    /// How Chrome starts the host: through cmd.exe.
+    fn chain(browser: &str) -> Vec<Proc> {
+        vec![
+            Proc {
+                exe: HOST.into(),
+                started: 30,
+            },
+            Proc {
+                exe: CMD.into(),
+                started: 20,
+            },
+            Proc {
+                exe: browser.into(),
+                started: 10,
+            },
+        ]
+    }
+
     /// A temp vault and pairings file standing in for the app.
     struct TestApp {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         vault: RefCell<Option<Vault>>,
         pairings: Pairings,
         enabled: Cell<bool>,
         answer: Cell<PairAnswer>,
-        asked: RefCell<Vec<(String, String, String)>>,
+        asked: RefCell<Vec<(String, String, String, String)>>,
+        fill_answer: Cell<FillAnswer>,
+        fills_asked: RefCell<Vec<FillAsk>>,
+        chain: RefCell<Vec<Proc>>,
+        limits: RateLimits,
         writes: Cell<usize>,
         shown: Cell<bool>,
         cancelled: RefCell<Vec<(String, String)>>,
@@ -674,6 +1112,13 @@ mod tests {
 
     impl TestApp {
         fn new() -> Self {
+            let app = Self::without_key();
+            app.unlock_key();
+            app
+        }
+
+        /// As right after HideOS starts, before the first unlock.
+        fn without_key() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let vault = Vault::create(
                 dir.path().join("v.hide"),
@@ -683,15 +1128,31 @@ mod tests {
             .unwrap();
             Self {
                 pairings: Pairings::new(dir.path().join("browsers.json")),
-                _dir: dir,
+                dir,
                 vault: RefCell::new(Some(vault)),
                 enabled: Cell::new(true),
                 answer: Cell::new(PairAnswer::Approved),
                 asked: RefCell::new(Vec::new()),
+                fill_answer: Cell::new(FillAnswer::Once),
+                fills_asked: RefCell::new(Vec::new()),
+                chain: RefCell::new(chain(CHROME)),
+                limits: RateLimits::default(),
                 writes: Cell::new(0),
                 shown: Cell::new(false),
                 cancelled: RefCell::new(Vec::new()),
             }
+        }
+
+        /// What `browser::unlocked` does.
+        fn unlock_key(&self) {
+            let key = self
+                .vault
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .ensure_local_key(pairings::KEY_CONTEXT)
+                .unwrap();
+            self.pairings.set_key(key).unwrap();
         }
 
         fn add(&self, entry: Entry) -> Uuid {
@@ -729,8 +1190,12 @@ mod tests {
         }
 
         fn err(&self, token: Option<&str>, op: BrowserOp) -> ErrorCode {
+            self.err_message(token, op).0
+        }
+
+        fn err_message(&self, token: Option<&str>, op: BrowserOp) -> (ErrorCode, String) {
             match self.call(token, op) {
-                Response::Error { code, .. } => code,
+                Response::Error { code, message } => (code, message),
                 other => panic!("expected an error, got {other:?}"),
             }
         }
@@ -762,6 +1227,12 @@ mod tests {
         fn pairings(&self) -> BrowserResultOf<&Pairings> {
             Ok(&self.pairings)
         }
+        fn caller(&self) -> Vec<Proc> {
+            self.chain.borrow().clone()
+        }
+        fn limits(&self) -> &RateLimits {
+            &self.limits
+        }
         fn read<T>(&self, f: impl FnOnce(&Vault) -> BrowserResultOf<T>) -> BrowserResultOf<T> {
             let v = self.vault.borrow();
             f(v.as_ref()
@@ -786,16 +1257,29 @@ mod tests {
                 }
             }
         }
-        fn ask_pair(&self, name: &str, code: &str, origin: &str) -> PairAnswer {
-            self.asked
-                .borrow_mut()
-                .push((name.into(), code.into(), origin.into()));
+        fn ask_pair(
+            &self,
+            name: &str,
+            code: &str,
+            origin: &str,
+            program: &BrowserProgram,
+        ) -> PairAnswer {
+            self.asked.borrow_mut().push((
+                name.into(),
+                code.into(),
+                origin.into(),
+                program.describe(),
+            ));
             self.answer.get()
         }
         fn cancel_pair(&self, code: &str, origin: &str) {
             self.cancelled
                 .borrow_mut()
                 .push((code.into(), origin.into()));
+        }
+        fn ask_fill(&self, ask: &FillAsk) -> FillAnswer {
+            self.fills_asked.borrow_mut().push(ask.clone());
+            self.fill_answer.get()
         }
         fn show_main(&self) {
             self.shown.set(true);
@@ -820,6 +1304,20 @@ mod tests {
     fn list(app: &TestApp, token: &str, url: &str) -> Vec<hide_agent::browser::BrowserLogin> {
         match app.ok(Some(token), BrowserOp::List { url: url.into() }) {
             BrowserResult::List(l) => l.logins,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn fill_op(url: &str, id: Uuid) -> BrowserOp {
+        BrowserOp::Fill {
+            url: url.into(),
+            id,
+        }
+    }
+
+    fn fill(app: &TestApp, token: &str, url: &str, id: Uuid) -> hide_agent::browser::FillResult {
+        match app.ok(Some(token), fill_op(url, id)) {
+            BrowserResult::Fill(f) => f,
             other => panic!("{other:?}"),
         }
     }
@@ -878,14 +1376,16 @@ mod tests {
             ErrorCode::Unpaired
         );
 
-        // Pair: the user is asked with the extension's name and code.
+        // Pair: the user is asked with the extension's name and code, and the
+        // program that really started the host.
         let token = app.pair();
         assert_eq!(
             app.asked.borrow().as_slice(),
             [(
                 "Chrome".to_string(),
                 "482913".to_string(),
-                "chrome-extension://test/".to_string()
+                "chrome-extension://test/".to_string(),
+                r"chrome.exe in C:\Program Files\Google\Chrome\Application".to_string(),
             )]
         );
         assert!(hello(&app, Some(&token)).paired);
@@ -897,8 +1397,10 @@ mod tests {
         assert_eq!(logins[0].id, gh);
         assert_eq!(logins[0].username, "omar");
         assert!(logins[0].has_totp);
+        assert!(logins[0].needs_approval);
+        // A full URL stays on its host.
         let on_gist = list(&app, &token, "https://gist.github.com/");
-        assert_eq!(on_gist.iter().map(|l| l.id).collect::<Vec<_>>(), [gist, gh]);
+        assert_eq!(on_gist.iter().map(|l| l.id).collect::<Vec<_>>(), [gist]);
         assert!(
             list(&app, &token, "https://github.com.evil.io/")
                 .iter()
@@ -908,71 +1410,22 @@ mod tests {
         assert_eq!(app.writes.get(), 0, "listing doesn't write");
 
         // Fill: username, password, 2FA code, and the use is recorded.
-        let BrowserResult::Fill(fill) = app.ok(
-            Some(&token),
-            BrowserOp::Fill {
-                url: "https://github.com/login".into(),
-                id: gh,
-            },
-        ) else {
-            panic!()
-        };
+        let fill = fill(&app, &token, "https://github.com/login", gh);
         assert_eq!(fill.username, "omar");
         assert_eq!(fill.password.expose(), "gh-pw");
         let code = fill.totp.expect("2FA code");
         assert_eq!(code.len(), 6);
         assert!(app.entry(gh).last_used.is_some());
         // A forged id for another site, or an unknown one.
-        assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "https://github.com/".into(),
-                    id: gist
-                }
-            ),
-            ErrorCode::Mismatch
-        );
-        assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "https://evil.io/".into(),
-                    id: gh
-                }
-            ),
-            ErrorCode::Mismatch
-        );
-        assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "http://github.com/".into(),
-                    id: gh
-                }
-            ),
-            ErrorCode::Mismatch
-        );
-        assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "https://github.com/".into(),
-                    id: Uuid::new_v4()
-                }
-            ),
-            ErrorCode::NotFound
-        );
-        assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "file:///x".into(),
-                    id: gh
-                }
-            ),
-            ErrorCode::Invalid
-        );
+        for (url, id, code) in [
+            ("https://github.com/", gist, ErrorCode::Mismatch),
+            ("https://evil.io/", gh, ErrorCode::Mismatch),
+            ("http://github.com/", gh, ErrorCode::Mismatch),
+            ("https://github.com/", Uuid::new_v4(), ErrorCode::NotFound),
+            ("file:///x", gh, ErrorCode::Invalid),
+        ] {
+            assert_eq!(app.err(Some(&token), fill_op(url, id)), code, "{url}");
+        }
 
         // check_save compares inside the app.
         let same = check(&app, &token, "https://github.com/", "omar", "gh-pw");
@@ -1044,7 +1497,10 @@ mod tests {
         };
         assert_eq!(username, "me@example.com");
         assert_eq!(urls, &["https://www.example.com".to_string()]);
+        // Same host with or without www, but not other subdomains or ports.
         assert_eq!(list(&app, &token, "https://example.com/").len(), 1);
+        assert!(list(&app, &token, "https://login.example.com/").is_empty());
+        assert!(list(&app, &token, "https://www.example.com:8443/").is_empty());
         // A second login on the same site gets a distinct title.
         let BrowserResult::Save(second) = app.ok(
             Some(&token),
@@ -1086,6 +1542,22 @@ mod tests {
             ),
             ErrorCode::Invalid
         );
+        // Saved with a port: exactly that host and port.
+        let BrowserResult::Save(local) = app.ok(
+            Some(&token),
+            BrowserOp::Save {
+                url: "http://localhost:3000/login".into(),
+                username: "dev".into(),
+                password: "pw".into(),
+                id: None,
+                title: None,
+            },
+        ) else {
+            panic!()
+        };
+        assert_eq!(app.entry(local.id).title, "localhost:3000");
+        assert_eq!(list(&app, &token, "http://localhost:3000/").len(), 1);
+        assert!(list(&app, &token, "http://localhost:5173/").is_empty());
 
         // Generate needs a token but not an unlocked vault.
         app.lock();
@@ -1116,13 +1588,7 @@ mod tests {
             ErrorCode::Locked
         );
         assert_eq!(
-            app.err(
-                Some(&token),
-                BrowserOp::Fill {
-                    url: "https://github.com/".into(),
-                    id: gh
-                }
-            ),
+            app.err(Some(&token), fill_op("https://github.com/", gh)),
             ErrorCode::Locked
         );
         assert!(matches!(
@@ -1138,6 +1604,239 @@ mod tests {
     }
 
     #[test]
+    fn first_fill_on_a_site_needs_approval() {
+        let app = TestApp::new();
+        let gh = app.add(login("GitHub", "omar", "gh-pw", "github.com"));
+        let bank = app.add(login("Bank", "me", "bank-pw", "https://bank.com"));
+        let token = app.pair();
+
+        // Denied: nothing is handed out or recorded.
+        app.fill_answer.set(FillAnswer::Denied);
+        assert_eq!(
+            app.err(Some(&token), fill_op("https://gist.github.com/", gh)),
+            ErrorCode::Denied
+        );
+        assert!(app.entry(gh).last_used.is_none());
+        assert_eq!(
+            app.fills_asked.borrow().as_slice(),
+            [FillAsk {
+                browser: "Chrome".into(),
+                site: "github.com".into(),
+                page: "gist.github.com".into(),
+                title: "GitHub".into(),
+                username: "omar".into(),
+            }]
+        );
+        app.fill_answer.set(FillAnswer::Timeout);
+        assert_eq!(
+            app.err(Some(&token), fill_op("https://github.com/", gh)),
+            ErrorCode::Timeout
+        );
+        app.fill_answer.set(FillAnswer::Busy);
+        assert_eq!(
+            app.err(Some(&token), fill_op("https://github.com/", gh)),
+            ErrorCode::Denied
+        );
+
+        // Once: filled, and asked again next time.
+        app.fill_answer.set(FillAnswer::Once);
+        fill(&app, &token, "https://github.com/", gh);
+        let asked = app.fills_asked.borrow().len();
+        fill(&app, &token, "https://github.com/", gh);
+        assert_eq!(app.fills_asked.borrow().len(), asked + 1);
+
+        // Always: remembered for this pairing and site, subdomains included
+        // because the login is for the whole of github.com.
+        app.fill_answer.set(FillAnswer::Always);
+        fill(&app, &token, "https://github.com/", gh);
+        app.fill_answer.set(FillAnswer::Denied);
+        let asked = app.fills_asked.borrow().len();
+        fill(&app, &token, "https://github.com/", gh);
+        fill(&app, &token, "https://gist.github.com/", gh);
+        assert_eq!(app.fills_asked.borrow().len(), asked);
+        assert!(!list(&app, &token, "https://github.com/")[0].needs_approval);
+        // Another site still asks.
+        assert!(list(&app, &token, "https://bank.com/")[0].needs_approval);
+        assert_eq!(
+            app.err(Some(&token), fill_op("https://bank.com/", bank)),
+            ErrorCode::Denied
+        );
+        // So does another pairing on the same site.
+        let other = app.pair();
+        assert!(list(&app, &other, "https://github.com/")[0].needs_approval);
+        assert_eq!(
+            app.err(Some(&other), fill_op("https://github.com/", gh)),
+            ErrorCode::Denied
+        );
+        let id = app
+            .pairings
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.approved_sites == 1)
+            .unwrap()
+            .id;
+        // Forgetting the sites asks again.
+        assert!(app.pairings.forget_sites(id).unwrap());
+        assert!(list(&app, &token, "https://github.com/")[0].needs_approval);
+        assert_eq!(
+            app.err(Some(&token), fill_op("https://github.com/", gh)),
+            ErrorCode::Denied
+        );
+    }
+
+    #[test]
+    fn requests_must_come_from_the_paired_browser() {
+        let app = TestApp::new();
+        let token = app.pair();
+        let list_op = || BrowserOp::List {
+            url: "https://a.com/".into(),
+        };
+        list(&app, &token, "https://a.com/");
+
+        // Another program started the native host and feeds it the token.
+        *app.chain.borrow_mut() = chain(r"C:\Users\me\evil.exe");
+        let (code, message) = app.err_message(Some(&token), list_op());
+        assert_eq!(code, ErrorCode::Unpaired);
+        assert!(message.contains("Pair this browser again"), "{message}");
+        assert!(message.contains("chrome.exe"), "{message}");
+        let h = hello(&app, Some(&token));
+        assert!(!h.paired);
+        assert_eq!(h.problem.as_deref(), Some(message.as_str()));
+        assert_eq!(
+            app.err(Some(&token), BrowserOp::Generate { length: None }),
+            ErrorCode::Unpaired
+        );
+        // Started from a copy of the browser elsewhere, or a reused PID.
+        *app.chain.borrow_mut() = chain(r"C:\Temp\chrome.exe");
+        assert_eq!(app.err(Some(&token), list_op()), ErrorCode::Unpaired);
+        let mut reused = chain(CHROME);
+        reused[2].started = 99;
+        *app.chain.borrow_mut() = reused;
+        assert_eq!(app.err(Some(&token), list_op()), ErrorCode::Unpaired);
+        // Nothing known about the caller.
+        app.chain.borrow_mut().clear();
+        assert_eq!(app.err(Some(&token), list_op()), ErrorCode::Unpaired);
+
+        // The paired browser itself is still fine.
+        *app.chain.borrow_mut() = chain(CHROME);
+        list(&app, &token, "https://a.com/");
+
+        // Pairing needs a browser to record.
+        app.chain.borrow_mut().truncate(2);
+        let asked = app.asked.borrow().len();
+        assert_eq!(
+            app.err(
+                None,
+                BrowserOp::Pair {
+                    browser_name: "Chrome".into(),
+                    code: "123456".into()
+                }
+            ),
+            ErrorCode::Denied
+        );
+        assert_eq!(app.asked.borrow().len(), asked);
+    }
+
+    #[test]
+    fn browser_updates_keep_the_pairing() {
+        let app = TestApp::new();
+        let opera = |v: &str| format!(r"C:\Users\me\AppData\Local\Programs\Opera\{v}\opera.exe");
+        *app.chain.borrow_mut() = chain(&opera("115.0.5322.68"));
+        let token = app.pair();
+        *app.chain.borrow_mut() = chain(&opera("116.0.5366.21"));
+        list(&app, &token, "https://a.com/");
+        *app.chain.borrow_mut() =
+            chain(r"C:\Users\me\AppData\Local\Programs\Other\116.0\opera.exe");
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::List {
+                    url: "https://a.com/".into()
+                }
+            ),
+            ErrorCode::Unpaired
+        );
+    }
+
+    #[test]
+    fn a_090_pairing_records_its_browser_on_first_use() {
+        let app = TestApp::without_key();
+        let token = "b".repeat(64);
+        let hash: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(token.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        std::fs::write(
+            app.dir.path().join("browsers.json"),
+            serde_json::to_vec(&serde_json::json!({"browsers": [{
+                "id": Uuid::new_v4(), "name": "Chrome", "origin": "chrome-extension://x/",
+                "tokenSha256": hash, "pairedAt": "2026-10-01T10:00:00Z"
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+        // Before the first unlock the token is known but can't be checked.
+        let h = hello(&app, Some(&token));
+        assert!(h.paired && h.problem.is_none());
+        assert_eq!(
+            app.err(Some(&token), BrowserOp::Generate { length: None }),
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            app.err(
+                None,
+                BrowserOp::Pair {
+                    browser_name: "Chrome".into(),
+                    code: "123456".into()
+                }
+            ),
+            ErrorCode::Locked
+        );
+        app.unlock_key();
+        // First use records the browser; then only that browser is accepted.
+        list(&app, &token, "https://a.com/");
+        assert!(app.pairings.list().unwrap()[0].program.is_some());
+        *app.chain.borrow_mut() = chain(r"C:\Users\me\evil.exe");
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::List {
+                    url: "https://a.com/".into()
+                }
+            ),
+            ErrorCode::Unpaired
+        );
+    }
+
+    #[test]
+    fn a_forged_pairing_gets_a_clear_error() {
+        let app = TestApp::new();
+        let token = app.pair();
+        let path = app.pairings.path().to_owned();
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v["browsers"][0]["sites"] = serde_json::json!(["bank.com"]);
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let (code, message) = app.err_message(
+            Some(&token),
+            BrowserOp::List {
+                url: "https://a.com/".into(),
+            },
+        );
+        assert_eq!(code, ErrorCode::Unpaired);
+        assert!(message.contains("Pair this browser again"));
+        let h = hello(&app, Some(&token));
+        assert!(!h.paired && h.problem.is_some());
+        assert!(app.pairings.list().unwrap()[0].needs_repair);
+        // An unknown token isn't a "problem", just unpaired.
+        assert_eq!(hello(&app, Some("unknown")).problem, None);
+    }
+
+    #[test]
     fn unpair_and_revoke() {
         let app = TestApp::new();
         let token = app.pair();
@@ -1150,6 +1849,7 @@ mod tests {
             app.err(Some(&token), BrowserOp::Unpair),
             ErrorCode::Unpaired
         );
+        assert_eq!(app.err(None, BrowserOp::Unpair), ErrorCode::Unpaired);
 
         let token = app.pair();
         let id = app.pairings.list().unwrap()[0].id;
@@ -1184,13 +1884,51 @@ mod tests {
         assert_eq!(app.err(None, pair("12345")), ErrorCode::Invalid);
         assert_eq!(app.err(None, pair("12345a")), ErrorCode::Invalid);
         assert_eq!(app.asked.borrow().len(), asked);
-        // Pairing works while locked.
+        // Pairing works while locked, once HideOS has the key.
         app.lock();
         app.answer.set(PairAnswer::Approved);
         assert!(matches!(
             app.ok(None, pair("654321")),
             BrowserResult::Pair(_)
         ));
+    }
+
+    #[test]
+    fn pair_and_open_app_are_rate_limited() {
+        let app = TestApp::new();
+        app.answer.set(PairAnswer::Denied);
+        let pair = || BrowserOp::Pair {
+            browser_name: "Chrome".into(),
+            code: "123456".into(),
+        };
+        for _ in 0..5 {
+            assert_eq!(app.err(None, pair()), ErrorCode::Denied);
+        }
+        let asked = app.asked.borrow().len();
+        assert_eq!(app.err(None, pair()), ErrorCode::RateLimited);
+        assert_eq!(app.asked.borrow().len(), asked, "no dialog");
+        for _ in 0..10 {
+            assert!(matches!(
+                app.ok(None, BrowserOp::OpenApp),
+                BrowserResult::Done
+            ));
+        }
+        app.shown.set(false);
+        assert_eq!(app.err(None, BrowserOp::OpenApp), ErrorCode::RateLimited);
+        assert!(!app.shown.get());
+    }
+
+    #[test]
+    fn rate_limit_window() {
+        let limit = RateLimit::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(limit.allow(t0));
+        assert!(limit.allow(t0 + Duration::from_secs(10)));
+        assert!(!limit.allow(t0 + Duration::from_secs(20)));
+        // The first request leaves the window; a refused one doesn't count.
+        assert!(limit.allow(t0 + Duration::from_secs(60)));
+        assert!(!limit.allow(t0 + Duration::from_secs(65)));
+        assert!(limit.allow(t0 + Duration::from_secs(71)));
     }
 
     #[test]

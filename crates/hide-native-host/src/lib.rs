@@ -553,6 +553,7 @@ mod tests {
                             title: "GitHub".into(),
                             username: "me".into(),
                             has_totp: false,
+                            needs_approval: true,
                         }],
                     }),
                 })
@@ -573,7 +574,8 @@ mod tests {
         assert_eq!(
             out.replies(),
             vec![json!({"id": 42, "result": {"logins": [
-                {"id": id, "title": "GitHub", "username": "me", "hasTotp": false}
+                {"id": id, "title": "GitHub", "username": "me", "hasTotp": false,
+                    "needsApproval": true}
             ]}})]
         );
     }

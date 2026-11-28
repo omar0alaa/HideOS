@@ -105,6 +105,71 @@ describe("content script", () => {
     expect(c.ui.menuOpen).toBe(false);
   });
 
+  it("a first fill on a site says Approve in HideOS while it waits, then fills", async () => {
+    loadFixture("classic.html");
+    replies.list = {
+      ok: true,
+      value: { host: "localhost:3000", logins: [{ id: "gh-1", title: "GitHub", username: "omar0alaa", hasTotp: false, needsApproval: true }] },
+    };
+    let answer!: (r: unknown) => void;
+    replies.fill = new Promise((r) => (answer = r));
+    const c = start();
+    const form = c.scanner.forms[0]!;
+    await c.ui.openMenu(form.password!, form);
+    roots[0]!.querySelector<HTMLButtonElement>(".item")!.click();
+    await flush();
+    const menu = roots[0]!.querySelector(".menu")!;
+    expect(c.ui.menuOpen).toBe(true);
+    expect(menu.textContent).toContain("Approve in HideOS");
+    expect(menu.querySelector(".item")).toBeNull();
+    expect(input("password").value).toBe("");
+    answer({ ok: true, value: { username: "omar0alaa", password: "pw-from-vault" } });
+    await flush();
+    await flush();
+    expect(input("password").value).toBe("pw-from-vault");
+    expect(c.ui.menuOpen).toBe(false);
+  });
+
+  it("a denied fill says so in the dropdown and fills nothing", async () => {
+    loadFixture("classic.html");
+    replies.list = {
+      ok: true,
+      value: { host: "localhost:3000", logins: [{ id: "gh-1", title: "GitHub", username: "omar0alaa", hasTotp: false, needsApproval: true }] },
+    };
+    replies.fill = { ok: false, error: { code: "denied", message: "Filling was denied in HideOS." }, status: { kind: "unlocked", appVersion: "" } };
+    const c = start();
+    const form = c.scanner.forms[0]!;
+    await c.ui.openMenu(form.password!, form);
+    roots[0]!.querySelector<HTMLButtonElement>(".item")!.click();
+    await flush();
+    await flush();
+    const menu = roots[0]!.querySelector(".menu")!;
+    expect(c.ui.menuOpen).toBe(true);
+    expect(menu.textContent).toContain("Filling was denied in HideOS.");
+    expect(menu.textContent).not.toContain("Approve in HideOS");
+    expect(input("password").value).toBe("");
+  });
+
+  it("an older app (no needsApproval) that takes a while still gets the approval hint", async () => {
+    vi.useFakeTimers();
+    try {
+      loadFixture("classic.html");
+      replies.list = { ok: true, value: { host: "localhost:3000", logins: [{ id: "gh-1", title: "GitHub", username: "omar0alaa", hasTotp: false }] } };
+      replies.fill = new Promise(() => undefined);
+      const c = start();
+      const form = c.scanner.forms[0]!;
+      await c.ui.openMenu(form.password!, form);
+      roots[0]!.querySelector<HTMLButtonElement>(".item")!.click();
+      await Promise.resolve();
+      const menu = roots[0]!.querySelector(".menu")!;
+      expect(menu.textContent).not.toContain("Approve in HideOS");
+      vi.advanceTimersByTime(800);
+      expect(menu.textContent).toContain("Approve in HideOS");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("locked vault: the dropdown says so and offers Open HideOS", async () => {
     loadFixture("classic.html");
     replies.list = { ok: false, error: { code: "locked", message: "HideOS is locked." }, status: { kind: "locked" } };

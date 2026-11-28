@@ -238,10 +238,19 @@ function loginsCard(): HTMLElement {
 function loginRow(tabId: number, login: LoginMatch): HTMLElement {
   const fill = button("Fill", () => {
     fill.disabled = true;
+    // A first fill on a site waits for approval in HideOS.
+    const waiting = () => {
+      if (fill.disabled) fill.textContent = "Approve in HideOS";
+    };
+    if (login.needsApproval) waiting();
+    const timer = setTimeout(waiting, 700);
     void send<Reply<{ filled: boolean }>>({ type: "popup_fill", tabId, id: login.id }).then((r) => {
+      clearTimeout(timer);
       fill.disabled = false;
+      fill.textContent = "Fill";
       if (r.ok && r.value.filled) window.close();
       else if (r.ok) toast("No login form found on this page");
+      else if (r.error.code === "denied") toast("Filling was denied in HideOS");
       else toast(r.error.message);
     });
   }, "btn primary small");

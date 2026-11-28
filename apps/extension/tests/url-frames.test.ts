@@ -89,6 +89,47 @@ describe("frame rule (same origin as the top page)", () => {
     expect(frameAllowed(win("https://login.bank.example/", "cross-origin"))).toBe(false);
   });
 
+  describe("Firefox (no location.ancestorOrigins): walks up the parents", () => {
+    const blocked = (): FrameLike =>
+      ({
+        get location(): FrameLike["location"] {
+          throw new DOMException("cross-origin", "SecurityError");
+        },
+        top: null,
+      }) as FrameLike;
+    /** A frame at `href` whose parent chain is `parents` (nearest first), ending at `topWin`. */
+    const nested = (href: string, parents: FrameLike[], topWin: FrameLike): FrameLike => {
+      const self = win(href, topWin);
+      let child = self;
+      for (const p of parents) {
+        child.parent = p;
+        child = p;
+      }
+      child.parent = topWin;
+      return self;
+    };
+    const sameTop = win("https://bank.example/login");
+
+    it("same-origin all the way up: allowed", () => {
+      const middle = win("https://bank.example/outer", sameTop);
+      expect(frameAllowed(nested("https://bank.example/inner", [middle], sameTop))).toBe(true);
+      expect(frameAllowed(nested("https://bank.example/frame", [], sameTop))).toBe(true);
+    });
+
+    it("a cross-origin frame in between: not allowed, though the top is same-origin", () => {
+      const middle = blocked();
+      expect(frameAllowed(nested("https://bank.example/inner", [middle], sameTop))).toBe(false);
+      const readable = win("https://evil.example/", sameTop);
+      expect(frameAllowed(nested("https://bank.example/inner", [readable], sameTop))).toBe(false);
+    });
+
+    it("no way to reach the parent: not allowed", () => {
+      const orphan = win("https://bank.example/inner", sameTop);
+      expect(orphan.parent).toBeUndefined();
+      expect(frameAllowed(orphan)).toBe(false);
+    });
+  });
+
   it("sandboxed / opaque-origin and non-web frames: not allowed", () => {
     const sandboxed: FrameLike = { location: { href: "https://bank.example/x", origin: "null" }, top };
     expect(frameAllowed(sandboxed)).toBe(false);

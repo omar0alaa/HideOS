@@ -85,6 +85,16 @@ describe("native client", () => {
     expect((await rejection(p)).code).toBe("timeout");
   });
 
+  it("gives fill the long timeout too: a first fill on a site waits for approval in HideOS", async () => {
+    const p = client.request({ type: "fill", url: "https://github.com/", id: "x" }, "tok");
+    vi.advanceTimersByTime(60_000);
+    expect(client.inFlight).toBe(1);
+    vi.advanceTimersByTime(PAIR_TIMEOUT_MS - 60_000);
+    const e = await rejection(p);
+    expect(e.code).toBe("timeout");
+    expect(e.message).toBe("HideOS didn't answer in time.");
+  });
+
   it("fails everything in flight with app_not_running when the host exits, then reconnects", async () => {
     const a = client.request({ type: "hello" }, null);
     const b = client.request({ type: "pair", browserName: "Chrome", code: "000001" }, null);

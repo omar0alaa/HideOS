@@ -153,6 +153,9 @@ pub enum ErrorCode {
     Unpaired,
     /// The entry doesn't belong to the page's site.
     Mismatch,
+    /// Too many requests that need no token (`pair`, `open_app`) in a short
+    /// time. Added in 0.9.1.
+    RateLimited,
 }
 
 #[cfg(test)]
