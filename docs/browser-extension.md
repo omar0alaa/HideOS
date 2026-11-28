@@ -87,20 +87,26 @@ Every reply: `{"id": number, "result": {...}}` or `{"id": number, "error": {"cod
 
 | op | Needs token | Request fields | Result |
 |---|---|---|---|
-| `hello` | no | | `{ paired, unlocked, enabled, appVersion }` (`paired`: the token is known) |
+| `hello` | no | | `{ paired, unlocked, enabled, appVersion, problem? }` (`paired`: the token is accepted; `problem`: why a token the app has seen isn't, e.g. "…Pair this browser again.") |
 | `pair` | no | `browserName` (e.g. "Chrome"), `code` (6 digits the extension shows) | `{ token }` once the user approves in the app; error `denied` or `timeout` (2 minutes) |
 | `pair_cancel` | no | `code` (of the `pair` to withdraw) | `{}`; closes that pairing dialog, and the waiting `pair` gets `denied`. `{}` too if nothing matches |
 | `unpair` | yes | | `{}`; works while the vault is locked |
-| `list` | yes | `url` (the page's top-level URL) | `{ logins: [{ id, title, username, hasTotp }] }`, matches only, never passwords |
-| `fill` | yes | `url`, `id` | `{ username, password, totp }` (`totp` is the current code or null) |
+| `list` | yes | `url` (the page's top-level URL) | `{ logins: [{ id, title, username, hasTotp, needsApproval }] }`, matches only, never passwords |
+| `fill` | yes | `url`, `id` | `{ username, password, totp }` (`totp` is the current code or null); the first fill on a site waits for approval (see below) |
 | `check_save` | yes | `url`, `username`, `password` | `{ status: "new" \| "changed" \| "same", id? }`, compared inside the app |
 | `save` | yes | `url`, `username`, `password`, optional `id` (update that entry), optional `title` | `{ id, outcome: "created" \| "updated" }` |
 | `generate` | yes | optional `length` (default 20) | `{ password }` |
 | `open_app` | no | | `{}`; shows and focuses the main window (e.g. to unlock) |
 
 Error codes: `app_not_running`, `disabled` (turned off in Settings), `unpaired` (missing or unknown
-token), `locked`, `denied`, `timeout`, `not_found`, `mismatch` (the entry doesn't belong to this
-site), `invalid`, `internal`.
+token, or a pairing that failed a check; the message then says to pair again), `locked`, `denied`,
+`timeout`, `not_found`, `mismatch` (the entry doesn't belong to this site), `rate_limited` (too many
+`pair` or `open_app` requests), `invalid`, `internal`.
+
+Added in 0.9.1, all additive: `needsApproval` in `list`, `problem` in `hello`, and `rate_limited`.
+An extension from 0.9.0 ignores the new fields, shows the message of an unknown code, and times a
+`fill` waiting for approval out after 15 seconds with "HideOS didn't answer in time." A 0.9.1
+extension against a 0.9.0 app sees no `needsApproval` and simply never waits.
 
 Details as implemented by the app:
 
@@ -109,15 +115,21 @@ Details as implemented by the app:
 - `hello` always answers, even when the extension is turned off (`enabled: false`), so the popup can
   say so. Every other op gets `disabled` then.
 - `pair`: `code` must be exactly 6 digits (`invalid` otherwise). Only one pairing waits at a time;
-  a second one gets `denied` while the first is open. Pairing works while the vault is locked.
+  a second one gets `denied` while the first is open. Pairing works while the vault is locked, once
+  HideOS has been unlocked since it started (`locked` "Unlock HideOS, then pair again." before
+  that). At most 5 `pair` requests a minute and 10 `open_app` requests a minute, from all callers
+  together; more get `rate_limited`.
+- `unpair` only needs the token (no unlock, no caller check): forgetting a pairing lets nothing in.
 - `list` on a page that isn't `http:`/`https:` returns `{ logins: [] }`; `fill`, `check_save` and
   `save` get `invalid` for such a URL. Exact host matches come first, then the most recently used.
-- `fill`: `totp` is null when the login has no 2FA secret.
+- `fill`: `totp` is null when the login has no 2FA secret. See "First fill on a site" for when it
+  waits for the user.
 - `check_save` matches the username trimmed and case-insensitively among this site's logins:
   `same` if one has this password, else `changed` (its `id`) if one has this username, else `new`.
 - `save` without `id` titles the login after the page host (`github.com`, `localhost:3000`),
-  adding ` (<username>)` or a number if that title is taken; the URL saved is the page origin
-  (e.g. `https://www.github.com`). An empty password is `invalid`.
+  adding ` (<username>)` or a number if that title is taken; the URL saved is the page origin, with
+  its exact host and port (e.g. `https://www.github.com`, `http://localhost:3000`), so it matches
+  only that host. An empty password is `invalid`.
 - `generate`: `length` 8 to 128, default 20; letters, digits and symbols.
 - `pair_cancel` only withdraws a pairing with the same `code` from the same caller (the `browser`
   the host reported). Like `pair`, it gets `disabled` when the extension is turned off (which also
@@ -126,26 +138,76 @@ Details as implemented by the app:
 ## Pairing
 
 1. The extension makes a random 6-digit code and shows it in its popup, then sends `pair`.
-2. The app shows a dialog: "Pair Chrome with HideOS? Make sure the browser shows 482 913." with
-   **Pair** and **Deny**. Nothing is paired without that click.
+2. The app finds the browser program that started the native host (see "Which browser is asking")
+   and shows a dialog: "Pair Chrome with HideOS? Make sure the browser shows 482 913.", with the
+   program as Windows reports it (`chrome.exe in C:\Program Files\Google\Chrome\Application`), the
+   extension address, a note that the name and address are what the caller claims (not verified),
+   and **Pair** and **Deny**. Nothing is paired without that click. If no browser program can be
+   found, the request gets `denied` without a dialog.
 3. On **Pair**, the app makes a 32-byte random token, stores only its SHA-256 with the browser name,
-   pairing date and last-used date in `browsers.json` in the app config folder, and returns the
-   token. The extension keeps it in `storage.local`.
-4. **Settings → Browser** lists paired browsers with **Revoke**. A revoked or unknown token gets
+   origin, browser program, pairing date and last-used date in `browsers.json` in the app config
+   folder, and returns the token. The extension keeps it in `storage.local`.
+4. **Settings → Browser** lists paired browsers with their program, how many sites each may fill on
+   without asking, **Forget approved sites** and **Revoke**. A revoked or unknown token gets
    `unpaired`, and the extension shows the pairing screen again.
+
+### `browsers.json` can't be edited by other programs
+
+Any program running as the user can write `browsers.json`, so each record carries an HMAC-SHA256
+(`mac`) over everything but `lastUsedAt`, keyed with `Vault::local_key(b"hideos browser pairings")`:
+a secret in the vault that isn't synced or exported. The app learns the key on every unlock and
+keeps it in memory until it quits, so tokens are checked while locked too. Every token check
+verifies the record's MAC; a record that fails is ignored (`unpaired`, "HideOS can't verify this
+browser's pairing. Pair this browser again.", and `hello.problem`) and shown in Settings as needing
+a new pairing. Before the first unlock after the app starts, nothing can be verified: `hello` still
+says `paired` for a known token, every other op but `unpair` gets `locked`.
+
+Files from 0.9.0 have no MACs and no `version`. The first unlock adopts such a file once: every
+record gets its MAC and the file gets `"version": 2`. Records without a valid MAC in a version 2
+file are never adopted. (Someone who can write the file could strip `version` again to have it
+re-adopted at the next unlock; nothing outside the vault can remember the migration.)
+
+### Which browser is asking
+
+The pipe check proves the client is our native host, but anyone can start that host and write to
+its stdin. So the app also reads the host's ancestors from Windows (parent PIDs from a process
+snapshot, then each one's image path and start time): one of the nearest 3 must be the browser
+program recorded at pairing (Chrome-family browsers start the host through `cmd.exe`, Firefox
+directly). Same file name and the same install folder, ignoring case; a versioned sub-folder
+(Opera's `Opera\115.0.5322.68\opera.exe`) is ignored, so browser updates keep the pairing. The walk
+stops at the first "parent" that started after its child, as that PID was reused. A mismatch gets
+`unpaired` with "This pairing belongs to chrome.exe, which didn't send this request. Pair this
+browser again." Pairings made by 0.9.0 have no program yet and record it on their next use. The
+decision is the pure function `browser::caller::check`, unit-tested with made-up chains; it can't
+be tested against real browsers in CI.
+
+### First fill on a site
+
+The first time a pairing asks to `fill` a login on a site (the host of the stored URL that matched,
+e.g. `github.com` or `localhost:3000`), the app asks: "Fill this login in Chrome?" with the login,
+the site and the page, and **Deny**, **Fill once** and **Always allow**. The main window comes
+forward like for pairing; other requests carry on meanwhile; up to 4 wait at once (more get
+`denied`); unanswered ones get `timeout` after 2 minutes, and locking or turning the extension off
+denies them. **Always allow** stores the site in that pairing's record (inside the MAC), so it's
+per browser and site; **Forget approved sites** and revoking clear them. `list` marks logins whose
+site isn't approved yet with `needsApproval: true`, so the extension can say "Approve in HideOS"
+straight away. A denial gets `denied` "Filling was denied in HideOS." and fills nothing.
 
 ## Which logins match a page (decided by the app, never the extension)
 
 - Only `http:` and `https:` pages. Only login entries, and only their stored URLs.
-- Hosts are compared lower-cased, with a leading `www.` ignored.
-- A login matches when the page host equals the entry host, or when the entry host is a registrable
-  domain (public suffix list, eTLD+1) and the page host is a subdomain of it. So `github.com`
-  matches `gist.github.com`, but `a.example.com` doesn't match `b.example.com`, and `github.com`
-  never matches `github.com.evil.io`.
-- IP addresses and `localhost` match exactly, port included.
+- Hosts are compared lower-cased, without trailing dots; `www.example.com` and `example.com` are
+  the same host.
+- A login matches when the page host equals the entry host. The one widening: a stored URL that is
+  just a registrable domain (public suffix list, eTLD+1) typed without scheme or path, like
+  `github.com`, also matches its subdomains (`gist.github.com`); that's the user's explicit choice.
+  `https://github.com` (what the extension saves, and what browsers export) stays on `github.com`.
+  `a.example.com` never matches `b.example.com`, and nothing matches `github.com.evil.io`.
+- IP addresses and `localhost` match exactly.
+- Ports must be equal; a scheme's default port counts as no port (`https://example.com:443` is
+  `https://example.com`).
 - If the stored URL is `https:`, an `http:` page doesn't match (no downgrade). A stored URL without
   a scheme (`github.com/login`) counts as `https:`; stored URLs with other schemes never match.
-- If the stored URL has an explicit port, the page must use the same port.
 - `fill` and `save` with an `id` re-check the match, so a stale or forged id gets `mismatch`.
 
 ## Security rules
@@ -154,12 +216,24 @@ Details as implemented by the app:
   but `hello`, `pair`, `pair_cancel`, `open_app`, `generate` and `unpair` needs the vault unlocked
   (`locked` otherwise).
 - The app checks that the process on the other end of the pipe is the `hideos-native-host.exe` that
-  sits next to the app's own executable. Anything else gets `denied` for browser ops.
+  sits next to the app's own executable. Anything else gets `denied` for browser ops. Token ops
+  also need the host to have been started by the paired browser program, and the pairing record to
+  pass its MAC (see "Pairing").
+- A pairing may fill on a site without asking only after the user chose **Always allow** for it.
 - **Settings → Browser → Allow the browser extension** (on by default) turns every browser op into
   `disabled` when off.
 - `fill` counts as user activity for auto-lock; `list` doesn't.
 - Passwords only travel in `fill` replies and `save`/`check_save` requests. The extension never
   stores them: no caching, no `storage`, nothing in logs.
+- The background calls `storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })` where the
+  browser has it (Chrome), so content scripts can't read the token. No content script reads storage.
+- Clickjacking: clicking the inline icon or a login in its menu is refused if the page could be
+  painting over them: `<html>` or our host faded, clipped or masked, our host's position or
+  z-index changed, anything but our host hit-tested at the centre or near a corner
+  (`elementsFromPoint`), any element after our host at the end of `<html>` overlapping (that catches
+  `pointer-events: none` overlays, which hit testing skips), or anything in the top layer (modal
+  dialogs, open popovers, fullscreen) overlapping. The host moves itself back to the end of
+  `<html>` when the page appends after it.
 - The extension fills only on a user action: clicking the HideOS icon in a login field, choosing a
   login in the popup, or the keyboard shortcut (Ctrl+Shift+L). It never fills on page load.
 - It fills only into frames whose origin is the same as the top-level page, and only into visible
@@ -169,7 +243,10 @@ Details as implemented by the app:
 
 - **Inline icon:** a small HideOS icon inside username and password fields on pages that have a
   login form. Clicking it opens a list of matching logins (title and username); picking one fills
-  the username and password. Locked vault: the list says so and offers **Open HideOS**.
+  the username and password. Locked vault: the list says so and offers **Open HideOS**. A login
+  that needs approval (or a fill that takes over 0.7 s) turns the menu into "Approve in HideOS…"
+  until the app answers; a denial or timeout is shown there. The popup's **Fill** button reads
+  "Approve in HideOS" meanwhile. `fill` gets the same long timeout as `pair`.
 - **Shortcut:** Ctrl+Shift+L fills the first match into the focused form.
 - **Saving:** when a form with a password field is submitted (submit event, a click on its submit
   button, or Enter in the password field), the content script captures the username and password
@@ -222,8 +299,10 @@ Details as implemented by the app:
   status follows the last error code (`app_not_running`, `disabled`, `unpaired` (token deleted),
   `locked`). If the browser can't start `com.hideos.native` at all, the popup says the browser helper
   isn't set up and points at Settings → Browser → Repair.
-- Frames: the content script runs in all frames but does nothing unless the frame's origin (and
-  every ancestor's, where the browser exposes them) equals the top page's. The background checks
+- Frames: the content script runs in all frames but does nothing unless the frame's origin and
+  every ancestor's equal the top page's: from `location.ancestorOrigins` in Chrome; Firefox lacks
+  it, so the script walks `window.parent` up to the top, and a parent it can't read counts as
+  cross-origin. The background checks
   the same thing from the browser's own sender info before answering `list` or `fill`. Popup and
   shortcut fills go to one frame: the most recently focused same-origin frame with a login form,
   else the top frame.

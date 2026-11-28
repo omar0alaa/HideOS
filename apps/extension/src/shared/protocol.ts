@@ -14,7 +14,9 @@ export type ErrorCode =
   | "not_found"
   | "mismatch"
   | "invalid"
-  | "internal";
+  | "internal"
+  /** Too many `pair` or `open_app` requests in a minute (app 0.9.1 and later). */
+  | "rate_limited";
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   "app_not_running",
@@ -27,6 +29,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   "mismatch",
   "invalid",
   "internal",
+  "rate_limited",
 ];
 
 export interface LoginMatch {
@@ -34,6 +37,8 @@ export interface LoginMatch {
   title: string;
   username: string;
   hasTotp: boolean;
+  /** Filling asks the user in HideOS first. Left out by apps before 0.9.1. */
+  needsApproval?: boolean;
 }
 
 export type Op =
@@ -52,7 +57,8 @@ export type Op =
 export type OpType = Op["type"];
 
 export interface Results {
-  hello: { paired: boolean; unlocked: boolean; enabled: boolean; appVersion: string };
+  /** `problem`: why a token the app knows isn't accepted, e.g. "…Pair this browser again." (0.9.1 and later). */
+  hello: { paired: boolean; unlocked: boolean; enabled: boolean; appVersion: string; problem?: string };
   pair: { token: string };
   pair_cancel: Record<string, never>;
   unpair: Record<string, never>;
@@ -63,6 +69,12 @@ export interface Results {
   generate: { password: string };
   open_app: Record<string, never>;
 }
+
+/** Ops that may wait for the user in HideOS (pairing, a first fill on a site). */
+export const WAITING_OPS: ReadonlySet<OpType> = new Set(["pair", "fill"]);
+
+/** The app's answer for a missing or unknown token. */
+export const NOT_PAIRED_MESSAGE = "This browser isn't paired with HideOS.";
 
 /** Ops the app accepts without a token. */
 export const TOKENLESS_OPS: ReadonlySet<OpType> = new Set(["hello", "pair", "pair_cancel", "open_app"]);

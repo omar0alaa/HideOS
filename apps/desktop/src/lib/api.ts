@@ -428,6 +428,17 @@ export const api = {
   /** Answered, timed out or cancelled. */
   onBrowserPairDone: (handler: (requestId: number) => void) =>
     subscribe<number>("browser-pair-done", handler),
+  /** A paired browser's first fill on a site waits for these, oldest first. */
+  browserFillPending: () => call<FillRequest[]>("browser_fill_pending"),
+  browserFillDecision: (requestId: number, decision: FillDecision) =>
+    call<void>("browser_fill_decision", { requestId, decision }),
+  onBrowserFillRequest: (handler: (r: FillRequest) => void) =>
+    subscribe<FillRequest>("browser-fill-request", handler),
+  /** Answered, timed out, or refused because HideOS locked. */
+  onBrowserFillDone: (handler: (requestId: number) => void) =>
+    subscribe<number>("browser-fill-done", handler),
+  /** The browser asks again before filling on any site. Needs the vault unlocked. */
+  browserForgetSites: (id: string) => call<void>("browser_forget_sites", { id }),
   // --- end Browser extension ---
 
   // --- Sync with phones (types: SyncStatus below) ---
@@ -551,12 +562,14 @@ export interface PasswordCsvExport {
 /** A browser extension asking to pair; the extension shows the same `code`. */
 export interface PairRequest {
   requestId: number;
-  /** The name the extension gave, e.g. "Chrome". */
+  /** The name the extension gave, e.g. "Chrome". Claimed by the caller, not verified. */
   browser: string;
   /** 6 digits. */
   code: string;
-  /** Reported by the native host, e.g. "chrome-extension://…/". */
+  /** Reported by the native host, e.g. "chrome-extension://…/". Claimed, not verified. */
   origin: string;
+  /** The program that started the native host, as Windows reports it: "chrome.exe in C:\…". */
+  program: string;
 }
 
 export interface PairedBrowser {
@@ -565,7 +578,28 @@ export interface PairedBrowser {
   origin: string;
   pairedAt: string;
   lastUsedAt: string | null;
+  /** The browser program it was paired with, e.g. "chrome.exe in C:\…"; null until first used (0.9.0 pairings). */
+  program: string | null;
+  /** Sites it may fill on without asking. */
+  approvedSites: number;
+  /** The pairing failed HideOS's check and is ignored: pair the browser again. */
+  needsRepair: boolean;
 }
+
+/** A paired browser asking to fill a login on a site for the first time. */
+export interface FillRequest {
+  requestId: number;
+  /** The paired browser's name, e.g. "Chrome". */
+  browser: string;
+  /** The site the login is for, e.g. "github.com". */
+  site: string;
+  /** The page asking, e.g. "gist.github.com". */
+  page: string;
+  title: string;
+  username: string;
+}
+
+export type FillDecision = "deny" | "once" | "always";
 
 export interface BrowserRegistration {
   id: "chrome" | "edge" | "chromium" | "firefox";

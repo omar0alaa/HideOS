@@ -72,8 +72,9 @@ export function startContent(env: ContentEnv): ContentInstance | null {
     list: () => send<Reply<ListValue>>({ type: "list" }).catch(() => failReply("the extension was reloaded")),
     pick: async (form, id) => {
       const reply = await send<Reply<FillValue>>({ type: "fill", id }).catch(() => null);
-      if (!reply || !reply.ok) return false;
-      return fillForm(form, reply.value);
+      if (!reply) return { ok: false, code: "internal", message: "the extension was reloaded" };
+      if (!reply.ok) return { ok: false, code: String(reply.error.code), message: reply.error.message };
+      return { ok: true, filled: fillForm(form, reply.value) };
     },
     openApp: () => void send({ type: "open_app" }).catch(() => undefined),
     requireTrusted: env.requireTrusted ?? true,

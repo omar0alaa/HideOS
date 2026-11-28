@@ -103,6 +103,9 @@ struct TauriHooks(AppHandle);
 
 impl shared::Hooks for TauriHooks {
     fn unlocked(&self) {
+        // The key that checks paired browsers comes from the open vault.
+        #[cfg(desktop)]
+        browser::unlocked(&self.0);
         security::remind(&self.0);
         // Opening the app on the phone syncs with the PC.
         #[cfg(mobile)]
@@ -748,6 +751,12 @@ pub fn run() {
             browser::browser_pair_pending,
             #[cfg(desktop)]
             browser::browser_pair_decision,
+            #[cfg(desktop)]
+            browser::browser_fill_pending,
+            #[cfg(desktop)]
+            browser::browser_fill_decision,
+            #[cfg(desktop)]
+            browser::browser_forget_sites,
             profiles::list_profiles,
             profiles::save_profile,
             profiles::delete_profile,

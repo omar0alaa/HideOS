@@ -19,7 +19,7 @@
 // two minutes or until its save bar closes, whichever is first.
 
 import type { SaveBarInfo, Status } from "../shared/messages";
-import { HideError, isHideError, TOKENLESS_OPS, type Op, type OpType, type Results } from "../shared/protocol";
+import { HideError, isHideError, NOT_PAIRED_MESSAGE, TOKENLESS_OPS, type Op, type OpType, type Results } from "../shared/protocol";
 import { displayHost, randomPairingCode, siteKey } from "../shared/url";
 
 export interface KeyValueStore {
@@ -121,7 +121,9 @@ export class Controller {
       if (!hello.enabled) this.setStatus({ kind: "disabled" });
       else if (!token || !hello.paired) {
         if (token) await this.storeToken(null);
-        this.setStatus({ kind: "unpaired" });
+        // E.g. the pairing failed HideOS's checks: say why it's needed again.
+        const problem = token && typeof hello.problem === "string" && hello.problem ? hello.problem : null;
+        this.setStatus(problem ? { kind: "unpaired", lastError: problem } : { kind: "unpaired" });
       } else if (!hello.unlocked) this.setStatus({ kind: "locked" });
       else this.setStatus({ kind: "unlocked", appVersion: String(hello.appVersion ?? "") });
     } catch (e) {
@@ -142,7 +144,11 @@ export class Controller {
         break;
       case "unpaired":
         await this.storeToken(null);
-        if (!this.showingPairing) this.setStatus({ kind: "unpaired" });
+        if (!this.showingPairing) {
+          // Anything beyond "not paired" (a pairing that failed a check) is worth showing.
+          const why = e.message && e.message !== NOT_PAIRED_MESSAGE ? e.message : null;
+          this.setStatus(why ? { kind: "unpaired", lastError: why } : { kind: "unpaired" });
+        }
         break;
       case "locked":
         this.setStatus({ kind: "locked" });
@@ -156,7 +162,7 @@ export class Controller {
   async call<K extends OpType>(op: Extract<Op, { type: K }>): Promise<Results[K]> {
     const token = await this.loadToken();
     if (!TOKENLESS_OPS.has(op.type) && !token) {
-      const err = new HideError("unpaired", "This browser isn't paired with HideOS.");
+      const err = new HideError("unpaired", NOT_PAIRED_MESSAGE);
       await this.applyError(err);
       throw err;
     }

@@ -12,6 +12,26 @@ declare const browser: typeof chrome | undefined;
 export const ext: typeof chrome =
   typeof browser !== "undefined" && browser?.runtime ? browser : (globalThis as { chrome?: typeof chrome }).chrome!;
 
+interface AccessLevelArea {
+  setAccessLevel?: (options: { accessLevel: "TRUSTED_CONTEXTS" | "TRUSTED_AND_UNTRUSTED_CONTEXTS" }) => Promise<void>;
+}
+
+/**
+ * Keeps storage.local (which holds the pairing token) out of reach of content
+ * scripts, where the browser supports it (Chrome; Firefox has no such switch).
+ * Content scripts never read storage themselves; everything goes through the
+ * background. Returns whether the restriction was applied.
+ */
+export async function restrictStorage(area: AccessLevelArea | undefined): Promise<boolean> {
+  if (!area || typeof area.setAccessLevel !== "function") return false;
+  try {
+    await area.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** True in Firefox (the `browser` global with getBrowserInfo). */
 export function isFirefox(): boolean {
   const rt = (ext?.runtime ?? {}) as { getBrowserInfo?: unknown };

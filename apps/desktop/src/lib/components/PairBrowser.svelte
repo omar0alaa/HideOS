@@ -26,6 +26,17 @@
       </div>
     </div>
 
+    <dl>
+      <dt>Started by</dt>
+      <dd class="mono" title="Checked by Windows. Later requests must come from this program.">{request.program}</dd>
+      <dt>Extension</dt>
+      <dd class="mono">{request.origin}</dd>
+    </dl>
+    <p class="claimed">
+      The name {request.browser} and the extension address are what the request claims; HideOS can't verify them. The
+      program above is what Windows reports.
+    </p>
+
     <div class="code-box">
       <span class="label">Make sure the browser shows</span>
       <div class="code mono" aria-label="Pairing code {request.code.split('').join(' ')}">
@@ -122,6 +133,32 @@
     margin: 0;
     font-size: 13px;
     line-height: 1.5;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: 80px 1fr;
+    gap: 6px 12px;
+    margin: 0;
+    font-size: 13px;
+  }
+  dt {
+    color: var(--muted);
+    font-weight: 550;
+  }
+  dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  dd.mono {
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .claimed {
+    margin: -6px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
   }
   .warning {
     display: flex;

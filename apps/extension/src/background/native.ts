@@ -9,7 +9,7 @@
 //
 // Nothing here logs message contents: `fill` replies carry passwords.
 
-import { HideError, type NativeReply, type Op, type OpType, type Results } from "../shared/protocol";
+import { HideError, WAITING_OPS, type NativeReply, type Op, type OpType, type Results } from "../shared/protocol";
 
 export interface PortLike {
   postMessage(message: unknown): void;
@@ -26,7 +26,10 @@ export interface NativeClientOptions {
   lastError?: () => string | undefined;
   /** Timeout for ordinary requests. */
   timeoutMs?: number;
-  /** Timeout for `pair`: the app waits up to 2 minutes for the user, plus slack. */
+  /**
+   * Timeout for ops that may wait for the user (`pair`, and `fill` the first
+   * time on a site): the app waits up to 2 minutes, plus slack.
+   */
   pairTimeoutMs?: number;
   /** Close the port after this long with nothing in flight (0 = never). The next request reopens it. */
   idleMs?: number;
@@ -83,7 +86,7 @@ export class NativeClient {
     }
     this.cancelIdle();
     const id = this.takeId();
-    const ms = op.type === "pair" ? this.opts.pairTimeoutMs : this.opts.timeoutMs;
+    const ms = WAITING_OPS.has(op.type) ? this.opts.pairTimeoutMs : this.opts.timeoutMs;
     return new Promise<Results[K]>((resolve, reject) => {
       const timer = this.opts.setTimer(() => {
         if (this.pending.delete(id)) {

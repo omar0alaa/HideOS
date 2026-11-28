@@ -6,12 +6,15 @@
     type ApprovalRequest,
     type Decision,
     type DevicePairRequest,
+    type FillDecision,
+    type FillRequest,
     type PairRequest,
     type Status,
   } from "$lib/api";
   import { toast } from "$lib/toast.svelte";
   import { loadPlatform, platform } from "$lib/platform.svelte";
   import Approval from "$lib/components/Approval.svelte";
+  import FillBrowser from "$lib/components/FillBrowser.svelte";
   import PairBrowser from "$lib/components/PairBrowser.svelte";
   import PairDevice from "$lib/components/PairDevice.svelte";
   import Palette from "$lib/components/Palette.svelte";
@@ -27,6 +30,8 @@
   let requests = $state<ApprovalRequest[]>([]);
   /** A browser extension asking to pair; works locked or unlocked. */
   let pairing = $state<PairRequest | null>(null);
+  /** Paired browsers' first fills on a site, oldest first; only while unlocked. */
+  let fills = $state<FillRequest[]>([]);
   /** A phone that scanned the pairing QR code; works locked or unlocked. */
   let devicePairing = $state<DevicePairRequest | null>(null);
 
@@ -42,6 +47,8 @@
           ? "The vault was locked."
           : null;
     requests = [];
+    // Locking refuses them in the app too.
+    fills = [];
     refreshStatus();
   }
 
@@ -64,6 +71,18 @@
     try {
       await api.browserPairDecision(current.requestId, approve);
       if (approve) toast(`Paired ${current.browser}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
+  async function decideFill(decision: FillDecision) {
+    const [current] = fills;
+    if (!current) return;
+    fills = fills.slice(1);
+    try {
+      await api.browserFillDecision(current.requestId, decision);
+      if (decision === "always") toast(`${current.browser} can fill logins on ${current.site}`);
     } catch (e) {
       toast((e as Error).message, "error");
     }
@@ -113,6 +132,7 @@
     // Pick up anything that arrived before this page loaded.
     api.agentRequests().then((pending) => (requests = pending)).catch(() => {});
     api.browserPairPending().then((p) => (pairing = p)).catch(() => {});
+    api.browserFillPending().then((f) => (fills = f)).catch(() => {});
     api.syncPairPending().then((p) => (devicePairing = p)).catch(() => {});
     return [
       // The tray's Lock sends "manual"; auto-lock sends anything else.
@@ -126,6 +146,10 @@
       api.onBrowserPairDone((id) => {
         if (pairing?.requestId === id) pairing = null;
       }),
+      api.onBrowserFillRequest((r) => {
+        if (!fills.some((x) => x.requestId === r.requestId)) fills = [...fills, r];
+      }),
+      api.onBrowserFillDone((id) => (fills = fills.filter((f) => f.requestId !== id))),
       api.onDevicePairRequest((r) => (devicePairing = r)),
       api.onDevicePairDone((id) => {
         if (devicePairing?.requestId === id) devicePairing = null;
@@ -152,6 +176,10 @@
 {#if status?.unlocked && requests.length}
   {#key requests[0].id}
     <Approval request={requests[0]} queued={requests.length - 1} onDecide={decide} />
+  {/key}
+{:else if label === "main" && status?.unlocked && fills.length}
+  {#key fills[0].requestId}
+    <FillBrowser request={fills[0]} queued={fills.length - 1} onDecide={decideFill} />
   {/key}
 {:else if label === "main" && status && pairing}
   {#key pairing.requestId}

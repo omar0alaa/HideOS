@@ -12,7 +12,7 @@ use crate::logins::{MAX_PASSWORD_LEN, MAX_USERNAME_LEN, free_title, same_secret,
 
 use super::{
     BrowserError,
-    site::{Match, Site, best_match},
+    site::{Match, Site, best_site},
 };
 
 /// Parses the page URL from a request.
@@ -22,21 +22,27 @@ pub(crate) fn page(url: &str) -> Result<Site, BrowserError> {
     })
 }
 
-fn login_match(entry: &Entry, page: &Site) -> Option<Match> {
+/// How a login matches the page, and the site it matched for (its stored
+/// URL's host, e.g. `github.com`): what a browser gets approved for.
+fn login_match(entry: &Entry, page: &Site) -> Option<(Match, String)> {
     match &entry.kind {
-        EntryKind::Password { urls, .. } => best_match(urls, page),
+        EntryKind::Password { urls, .. } => {
+            best_site(urls, page).map(|(m, site)| (m, site.display_host()))
+        }
         _ => None,
     }
 }
 
+type Matched<'a> = (&'a Entry, (Match, String));
+
 /// Logins for this page: exact host matches first, then most recently used.
-fn matching<'a>(vault: &'a Vault, page: &Site) -> Vec<(&'a Entry, Match)> {
-    let mut found: Vec<(&Entry, Match)> = vault
+fn matching<'a>(vault: &'a Vault, page: &Site) -> Vec<Matched<'a>> {
+    let mut found: Vec<Matched<'a>> = vault
         .entries()
         .iter()
         .filter_map(|e| Some((e, login_match(e, page)?)))
         .collect();
-    found.sort_by(|(a, ma), (b, mb)| {
+    found.sort_by(|(a, (ma, _)), (b, (mb, _))| {
         ma.cmp(mb)
             .then_with(|| b.last_used.cmp(&a.last_used))
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
@@ -51,31 +57,65 @@ fn username(entry: &Entry) -> &str {
     }
 }
 
-pub(crate) fn list(vault: &Vault, page: &Site) -> Vec<BrowserLogin> {
+/// Matching logins; `approved` says whether the browser may fill on a site
+/// without asking.
+pub(crate) fn list(
+    vault: &Vault,
+    page: &Site,
+    approved: impl Fn(&str) -> bool,
+) -> Vec<BrowserLogin> {
     matching(vault, page)
         .into_iter()
-        .map(|(e, _)| BrowserLogin {
+        .map(|(e, (_, site))| BrowserLogin {
             id: e.id,
             title: e.title.clone(),
             username: username(e).to_owned(),
             has_totp: e.totp().is_some(),
+            needs_approval: !approved(&site),
         })
         .collect()
 }
 
-/// The login `id`, if it exists and belongs to the page.
-fn checked<'a>(vault: &'a Vault, page: &Site, id: Uuid) -> Result<&'a Entry, BrowserError> {
+/// The login `id`, if it exists and belongs to the page, with its site.
+fn checked<'a>(
+    vault: &'a Vault,
+    page: &Site,
+    id: Uuid,
+) -> Result<(&'a Entry, String), BrowserError> {
     let entry = vault
         .get(id)
         .ok_or_else(|| BrowserError::new(ErrorCode::NotFound, "That login no longer exists."))?;
-    login_match(entry, page)
+    let (_, site) = login_match(entry, page)
         .ok_or_else(|| BrowserError::new(ErrorCode::Mismatch, "That login isn't for this site."))?;
-    Ok(entry)
+    Ok((entry, site))
+}
+
+/// What a `fill` would hand out, for the approval dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FillTarget {
+    /// The site the login matched for, e.g. `github.com`.
+    pub(crate) site: String,
+    pub(crate) title: String,
+    pub(crate) username: String,
+}
+
+/// Checks a `fill` without doing it.
+pub(crate) fn fill_target(
+    vault: &Vault,
+    page: &Site,
+    id: Uuid,
+) -> Result<FillTarget, BrowserError> {
+    let (entry, site) = checked(vault, page, id)?;
+    Ok(FillTarget {
+        site,
+        title: entry.title.clone(),
+        username: username(entry).to_owned(),
+    })
 }
 
 /// Username, password and current 2FA code; records the use.
 pub(crate) fn fill(vault: &mut Vault, page: &Site, id: Uuid) -> Result<FillResult, BrowserError> {
-    let entry = checked(vault, page, id)?;
+    let (entry, _) = checked(vault, page, id)?;
     let result = FillResult {
         username: username(entry).to_owned(),
         password: entry.primary_secret().clone(),

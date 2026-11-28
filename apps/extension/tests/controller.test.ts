@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CAPTURE_TTL_MS, Controller, NEVER_KEY, TOKEN_KEY, type KeyValueStore } from "../src/background/controller";
 import type { Status } from "../src/shared/messages";
-import { HideError, type Op } from "../src/shared/protocol";
+import { HideError, NOT_PAIRED_MESSAGE, type Op } from "../src/shared/protocol";
 
 type Handler = (op: Op, token: string | null) => unknown;
 
@@ -113,11 +113,42 @@ describe("status state machine", () => {
     expect(controller.status).toEqual({ kind: "locked" });
 
     handler = () => {
-      throw new HideError("unpaired", "unknown token");
+      throw new HideError("unpaired", NOT_PAIRED_MESSAGE);
     };
     await expect(controller.call({ type: "list", url: "https://github.com/" })).rejects.toMatchObject({ code: "unpaired" });
     expect(controller.status).toEqual({ kind: "unpaired" });
     expect(store.data.has(TOKEN_KEY)).toBe(false);
+  });
+
+  it("a pairing that failed HideOS's checks says why on the pairing screen", async () => {
+    const why = "This pairing belongs to chrome.exe, which didn't send this request. Pair this browser again.";
+    store.data.set(TOKEN_KEY, "tok");
+    handler = () => {
+      throw new HideError("unpaired", why);
+    };
+    await expect(controller.call({ type: "fill", url: "https://github.com/", id: "x" })).rejects.toMatchObject({ code: "unpaired" });
+    expect(controller.status).toEqual({ kind: "unpaired", lastError: why });
+    expect(store.data.has(TOKEN_KEY)).toBe(false);
+
+    // The same from hello, when the popup opens.
+    store.data.set(TOKEN_KEY, "tok");
+    controller = make();
+    handler = () => ({ ...hello({ paired: false }), problem: why });
+    expect(await controller.refresh()).toEqual({ kind: "unpaired", lastError: why });
+    expect(store.data.has(TOKEN_KEY)).toBe(false);
+    // Without a token there's nothing to explain.
+    handler = () => ({ ...hello({ paired: false }), problem: why });
+    expect(await controller.refresh()).toEqual({ kind: "unpaired" });
+  });
+
+  it("a rate-limited pairing shows the app's message", async () => {
+    handler = () => {
+      throw new HideError("rate_limited", "Too many pairing requests. Wait a minute and try again.");
+    };
+    expect(await controller.startPairing().done).toEqual({
+      kind: "unpaired",
+      lastError: "Too many pairing requests. Wait a minute and try again.",
+    });
   });
 
   it("token ops without a token fail locally as unpaired, without asking the app", async () => {

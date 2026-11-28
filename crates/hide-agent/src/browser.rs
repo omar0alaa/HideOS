@@ -142,6 +142,10 @@ pub struct HelloInfo {
     /// "Allow the browser extension" is on.
     pub enabled: bool,
     pub app_version: String,
+    /// Why a token the app has seen isn't accepted (`paired` is false), e.g.
+    /// the pairing failed its check: pair again. Added in 0.9.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -162,6 +166,10 @@ pub struct BrowserLogin {
     pub title: String,
     pub username: String,
     pub has_totp: bool,
+    /// Filling it asks the user in the app first: this browser hasn't been
+    /// allowed to fill on the login's site yet. Added in 0.9.1.
+    #[serde(default)]
+    pub needs_approval: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -357,9 +365,21 @@ mod tests {
                 paired: true,
                 unlocked: false,
                 enabled: true,
-                app_version: "0.8.0".into()
+                app_version: "0.8.0".into(),
+                problem: None,
             })),
             json!({"paired": true, "unlocked": false, "enabled": true, "appVersion": "0.8.0"})
+        );
+        assert_eq!(
+            content(&BrowserResult::Hello(HelloInfo {
+                paired: false,
+                unlocked: true,
+                enabled: true,
+                app_version: "0.9.1".into(),
+                problem: Some("Pair again.".into()),
+            })),
+            json!({"paired": false, "unlocked": true, "enabled": true, "appVersion": "0.9.1",
+                "problem": "Pair again."})
         );
         assert_eq!(
             content(&BrowserResult::Pair(PairResult {
@@ -373,11 +393,24 @@ mod tests {
                     id,
                     title: "GitHub".into(),
                     username: "me".into(),
-                    has_totp: true
+                    has_totp: true,
+                    needs_approval: true,
                 }]
             })),
-            json!({"logins": [{"id": id, "title": "GitHub", "username": "me", "hasTotp": true}]})
+            json!({"logins": [{"id": id, "title": "GitHub", "username": "me", "hasTotp": true,
+                "needsApproval": true}]})
         );
+        // An app from before 0.9.1 doesn't send the new fields.
+        let old: ListResult = serde_json::from_value(
+            json!({"logins": [{"id": id, "title": "T", "username": "u", "hasTotp": false}]}),
+        )
+        .unwrap();
+        assert!(!old.logins[0].needs_approval);
+        let old: HelloInfo = serde_json::from_value(
+            json!({"paired": true, "unlocked": true, "enabled": true, "appVersion": "0.9.0"}),
+        )
+        .unwrap();
+        assert_eq!(old.problem, None);
         assert_eq!(
             content(&BrowserResult::Fill(FillResult {
                 username: "me".into(),
@@ -467,6 +500,7 @@ mod tests {
             (ErrorCode::Disabled, "disabled"),
             (ErrorCode::Unpaired, "unpaired"),
             (ErrorCode::Mismatch, "mismatch"),
+            (ErrorCode::RateLimited, "rate_limited"),
         ];
         for (code, name) in names {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(name));
