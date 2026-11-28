@@ -317,7 +317,9 @@ mod mobile {
         vault_path, wrap, write_blob,
     };
     use crate::{
-        AppState, blocking,
+        AppState,
+        activity::{self, Event, Kind, Method, Opened},
+        blocking,
         dto::{CmdResult, CommandError},
     };
 
@@ -454,6 +456,7 @@ mod mobile {
             write_blob(&state, &blob)?;
             // Only one quick-unlock method at a time.
             crate::pin::turn_off(&app);
+            activity::record(&app, Event::new(Kind::FingerprintOn));
             Ok(())
         })
         .await
@@ -463,6 +466,7 @@ mod mobile {
     pub async fn fingerprint_disable(app: AppHandle) -> CmdResult<()> {
         blocking(move || {
             turn_off(&app);
+            activity::record(&app, Event::new(Kind::FingerprintOff));
             Ok(())
         })
         .await
@@ -489,7 +493,7 @@ mod mobile {
             let cipher = cipher(&app, "Unlock HideOS", "Touch the sensor to open your vault");
             match open_with(&state, &cipher) {
                 Ok(vault) => {
-                    crate::set_unlocked(&app, vault);
+                    crate::set_unlocked(&app, vault, Opened::Unlocked(Method::Fingerprint));
                     Ok(())
                 }
                 Err(failure) => {

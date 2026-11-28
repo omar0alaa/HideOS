@@ -26,7 +26,9 @@ use tauri_plugin_dialog::{DialogExt, FilePath};
 use zeroize::Zeroizing;
 
 use crate::{
-    AppState, blocking,
+    AppState,
+    activity::{Event, Kind},
+    blocking,
     dto::{CmdResult, CommandError},
 };
 
@@ -318,14 +320,23 @@ pub async fn export_backup(
             // The dialog already confirmed replacing it.
             fs::remove_file(path).map_err(|e| CommandError::Failed(e.to_string()))?;
         }
-        if let Err(e) = app
-            .state::<AppState>()
-            .with_vault(|v| Ok(v.export_encrypted(path, &password, KdfParams::default())?))
-        {
-            target.discard();
-            return Err(e);
-        }
-        Ok(Some(target.finish(&app)?.0))
+        let state = app.state::<AppState>();
+        let exported = state.with_vault(|v| {
+            v.export_encrypted(path, &password, KdfParams::default())?;
+            Ok(v.entries().len())
+        });
+        let count = match exported {
+            Ok(count) => count,
+            Err(e) => {
+                target.discard();
+                return Err(e);
+            }
+        };
+        let saved = target.finish(&app)?.0;
+        state
+            .activity
+            .record(Event::new(Kind::ExportBackup).count(count));
+        Ok(Some(saved))
     })
     .await
 }
@@ -371,6 +382,11 @@ pub async fn export_password_csv(
             return Err(CommandError::Failed(format!("Couldn't save the file: {e}")));
         }
         let (path, name) = target.finish(&app)?;
+        state.activity.record(
+            Event::new(Kind::ExportPlain)
+                .what(&format!("{} CSV", format.label()))
+                .count(stats.logins),
+        );
         match target {
             Target::Path(p) => *lock(&state.import.last_export) = Some(p),
             #[cfg(mobile)]

@@ -30,6 +30,7 @@
   import EntryDetail from "./EntryDetail.svelte";
   import EntryForm from "./EntryForm.svelte";
   import EntryTable from "./EntryTable.svelte";
+  import ActivityView from "./ActivityView.svelte";
   import AuthenticatorView from "./AuthenticatorView.svelte";
   import Generator from "./Generator.svelte";
   import ImportDialog from "./ImportDialog.svelte";
@@ -50,7 +51,7 @@
     onStatusChanged: () => void;
   } = $props();
 
-  type View = "home" | "items" | "codes" | "profiles" | "security" | "settings";
+  type View = "home" | "items" | "codes" | "profiles" | "security" | "activity" | "settings";
   type Scope = "all" | "favorites" | "expiring";
 
   let entries = $state<EntrySummary[]>([]);
@@ -577,6 +578,7 @@
         {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
       {/if}
       {@render navItem("shield", "Security", isNav("security"), () => go("security"))}
+      {@render navItem("activity", "Activity", isNav("activity"), () => go("activity"))}
       <div class="sep"></div>
       {@render navItem("dice", "Generator", false, () => (showGenerator = true), 0, "Ctrl+G")}
       {@render navItem("settings", "Settings", isNav("settings"), () => go("settings"))}
@@ -732,8 +734,10 @@
         />
       {:else if view === "profiles"}
         <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
+      {:else if view === "activity"}
+        <ActivityView onError={handle} />
       {:else}
-        <SecurityView {entries} onError={handle} onEntriesChanged={load} onOpen={open} />
+        <SecurityView {entries} onError={handle} onEntriesChanged={load} onOpen={open} onShowActivity={() => go("activity")} />
       {/if}
     </div>
   </main>
@@ -743,7 +747,7 @@
     {@render tab("grid", "Home", view === "home", () => go("home"))}
     {@render tab("layers", "Items", view === "items", () => go("items"))}
     {@render tab("smartphone", "2FA", view === "codes", () => go("codes"))}
-    {@render tab("shield", "Security", view === "security", () => go("security"))}
+    {@render tab("shield", "Security", view === "security" || view === "activity", () => go("security"))}
     {@render tab("settings", "Settings", view === "settings", () => go("settings"))}
   </nav>
 </div>

@@ -19,7 +19,9 @@ use hide_core::Vault;
 use zeroize::Zeroizing;
 
 use crate::{
-    AUTO_LOCK_RANGE, CLIPBOARD_CLEAR_RANGE, DEFAULT_AUTO_LOCK, DEFAULT_CLIPBOARD_CLEAR, clipboard,
+    AUTO_LOCK_RANGE, CLIPBOARD_CLEAR_RANGE, DEFAULT_AUTO_LOCK, DEFAULT_CLIPBOARD_CLEAR,
+    activity::{self, Activity, Event, Kind, Opened},
+    clipboard,
     dto::{CmdResult, CommandError},
     palette, pin,
 };
@@ -127,6 +129,8 @@ pub(crate) struct Shared {
     session: Mutex<Session>,
     pub(crate) pin: pin::PinState,
     pub(crate) timing: Timing,
+    /// What left the vault, and unlocks; kept in `data_dir`.
+    pub(crate) activity: Activity,
     idle: IdleClock,
     hooks: OnceLock<Box<dyn Hooks>>,
 }
@@ -158,6 +162,7 @@ impl Shared {
     pub(crate) fn new(path: PathBuf, data_dir: PathBuf) -> Self {
         Self {
             path,
+            activity: Activity::new(data_dir.clone()),
             data_dir,
             session: Mutex::new(Session {
                 vault: None,
@@ -194,6 +199,7 @@ impl Shared {
             session.vault = None;
             session.copied.take()
         };
+        self.activity.close();
         if let Some(secret) = copied {
             clipboard::clear_if_unchanged(&secret);
         }
@@ -215,8 +221,20 @@ impl Shared {
             && self.idle.idle_for(session.last_activity) >= self.timing.auto_lock()
     }
 
+    /// Opens the activity log with the key `vault` gives, and records how
+    /// the vault was opened.
+    pub(crate) fn open_activity(&self, vault: &mut Vault, how: Opened) {
+        if let Some(key) = activity::key_of(vault) {
+            self.activity.open(key, how == Opened::Created);
+        }
+        if let Opened::Unlocked(method) = how {
+            self.activity.record(Event::unlocked(method));
+        }
+    }
+
     /// Makes `vault` the open vault after any kind of unlock.
-    pub(crate) fn set_unlocked(&self, vault: Vault) {
+    pub(crate) fn set_unlocked(&self, mut vault: Vault, how: Opened) {
+        self.open_activity(&mut vault, how);
         {
             let mut session = self.session();
             session.vault = Some(vault);
@@ -242,6 +260,8 @@ impl Shared {
             session.vault = None;
             session.copied.take()
         };
+        self.activity.record(Event::new(Kind::AutoLocked));
+        self.activity.close();
         thread::spawn(move || {
             if let Some(secret) = copied {
                 clipboard::clear_if_unchanged(&secret);
@@ -265,6 +285,7 @@ impl Shared {
             // gave the vault a new key: back to the unlock screen.
             Err(hide_core::Error::Rekeyed) => {
                 session.vault = None;
+                self.activity.close();
                 return Err(CommandError::Locked);
             }
             Err(e) => return Err(e.into()),

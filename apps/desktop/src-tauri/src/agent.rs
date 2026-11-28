@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 
 use crate::{
     AppState,
+    activity::{Approval, Event, Kind},
     dto::{CmdResult, CommandError},
 };
 
@@ -119,6 +120,8 @@ pub fn start(app: AppHandle) {
 struct Prepared<T> {
     scope: String,
     source: String,
+    /// For the activity log: the entry, profile or project file asked for.
+    what: String,
     items: Vec<ApprovalItem>,
     entry_ids: Vec<Uuid>,
     payload: T,
@@ -192,8 +195,24 @@ fn prepare_env(vault: &Vault, source: &EnvSource) -> CmdResult<Prepared<Vec<EnvV
             "That resolves to no variables.".into(),
         ));
     }
+    let what = match source {
+        EnvSource::Spec(spec) => match &spec.profile {
+            Some(p) => format!("profile \u{201c}{p}\u{201d}"),
+            None => {
+                let mut titles: Vec<&str> = Vec::new();
+                for r in &resolved {
+                    if !titles.contains(&r.entry_title.as_str()) {
+                        titles.push(&r.entry_title);
+                    }
+                }
+                titles.join(", ")
+            }
+        },
+        EnvSource::Project { .. } => label.to_lowercase(),
+    };
     Ok(Prepared {
         scope,
+        what,
         source: label,
         items: resolved
             .iter()
@@ -229,6 +248,7 @@ fn prepare_get(
     Ok(Prepared {
         scope: format!("get:{}:{field:?}", e.id),
         source: "A single value".to_owned(),
+        what: e.title.clone(),
         items: vec![ApprovalItem {
             name: field.label().into_owned(),
             entry: e.title.clone(),
@@ -250,7 +270,14 @@ fn approve<T>(
         client.exe.as_deref().unwrap_or("?").to_lowercase(),
         prepared.scope
     );
+    let log = |kind: Kind, approval: Option<Approval>| {
+        let n = prepared.items.len();
+        state
+            .activity
+            .record(Event::cli(kind, client.exe.as_deref(), &prepared.what, n).approval(approval));
+    };
     if guard(&state.agent.remembered).contains(&key) {
+        log(Kind::CliRead, Some(Approval::Remembered));
         return Ok(());
     }
 
@@ -284,16 +311,26 @@ fn approve<T>(
     guard(&state.agent.pending).remove(&id);
     let _ = app.emit("agent-request-done", id);
     match decision {
-        Ok(Decision::Once) => Ok(()),
-        Ok(Decision::Session) => {
-            guard(&state.agent.remembered).insert(key);
+        Ok(Decision::Once) => {
+            log(Kind::CliRead, Some(Approval::Once));
             Ok(())
         }
-        Ok(Decision::Deny) => Err(Response::error(ErrorCode::Denied, "Denied in HideOS.")),
-        Err(RecvTimeoutError::Timeout) => Err(Response::error(
-            ErrorCode::Timeout,
-            "Nobody approved the request in time.",
-        )),
+        Ok(Decision::Session) => {
+            guard(&state.agent.remembered).insert(key);
+            log(Kind::CliRead, Some(Approval::Session));
+            Ok(())
+        }
+        Ok(Decision::Deny) => {
+            log(Kind::CliDenied, None);
+            Err(Response::error(ErrorCode::Denied, "Denied in HideOS."))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            log(Kind::CliTimedOut, None);
+            Err(Response::error(
+                ErrorCode::Timeout,
+                "Nobody approved the request in time.",
+            ))
+        }
         Err(RecvTimeoutError::Disconnected) => {
             Err(Response::error(ErrorCode::Locked, "HideOS locked."))
         }

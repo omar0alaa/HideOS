@@ -24,7 +24,9 @@ use windows::{
 use zeroize::Zeroizing;
 
 use crate::{
-    AppState, blocking,
+    AppState,
+    activity::{self, Event, Kind, Method, Opened},
+    blocking,
     dto::{CmdResult, CommandError},
 };
 
@@ -274,6 +276,7 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
             .map_err(|e| CommandError::Failed(format!("Couldn't save: {e}")))?;
         // Only one quick-unlock method at a time.
         crate::pin::turn_off(&app);
+        activity::record(&app, Event::new(Kind::HelloOn));
         Ok(())
     })
     .await
@@ -290,6 +293,7 @@ pub(crate) fn turn_off(app: &AppHandle) {
 pub async fn hello_disable(app: AppHandle) -> CmdResult<()> {
     blocking(move || {
         turn_off(&app);
+        activity::record(&app, Event::new(Kind::HelloOff));
         Ok(())
     })
     .await
@@ -313,7 +317,7 @@ pub async fn hello_unlock(app: AppHandle) -> CmdResult<()> {
         let challenge = unhex_vec(&blob.challenge)?;
         let signature = Zeroizing::new(sign(&challenge, false)?);
         let key = unwrap(&blob, &signature)?;
-        let vault = match Vault::open_with_key(&state.path, &key) {
+        let mut vault = match Vault::open_with_key(&state.path, &key) {
             Ok(v) => v,
             Err(hide_core::Error::WrongPassword) => {
                 // The vault file was replaced; this wrap can never work again.
@@ -324,6 +328,7 @@ pub async fn hello_unlock(app: AppHandle) -> CmdResult<()> {
             }
             Err(e) => return Err(e.into()),
         };
+        state.open_activity(&mut vault, Opened::Unlocked(Method::Hello));
         {
             let mut session = state.session();
             session.vault = Some(vault);

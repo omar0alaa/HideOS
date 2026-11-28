@@ -44,6 +44,7 @@ pub(crate) use devices::{Devices, PairedDevice};
 
 use crate::{
     AppState,
+    activity::{Event, Kind},
     dto::{CmdResult, CommandError},
     palette,
     phone_sync::{
@@ -717,8 +718,11 @@ impl SyncHost for DesktopHost {
                 Some(request.address.to_string()),
                 &key,
             )
-            .map(drop)
-            .map_err(StoreError::new)
+            .map_err(StoreError::new)?;
+        state
+            .activity
+            .record(Event::new(Kind::DevicePaired).who(&request.device_name));
+        Ok(())
     }
 
     fn synced(&self, device: &PublicKey, address: SocketAddr, report: &SyncReport) {
@@ -734,6 +738,9 @@ impl SyncHost for DesktopHost {
                     .flatten()
             })
             .unwrap_or_else(|| report.peer_name.clone());
+        if let Some(event) = Event::synced(&name, &report.merge) {
+            state.activity.record(event);
+        }
         let (removed, replaced) = (report.merge.entries_removed, report.merge.entries_replaced);
         let notice = sync_notice(&name, removed, replaced);
         if let Some(text) = &notice {
@@ -1028,12 +1035,21 @@ pub fn sync_device_rename(state: State<'_, AppState>, id: Uuid, name: String) ->
 #[tauri::command]
 pub fn sync_device_revoke(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
     state.touch();
-    state
-        .sync
-        .devices()?
+    let devices = state.sync.devices()?;
+    let name = devices
+        .list(None)
+        .ok()
+        .and_then(|list| list.into_iter().find(|d| d.id == id))
+        .map(|d| d.name);
+    let removed = devices
         .remove(id)
-        .map(drop)
-        .map_err(|e| CommandError::Failed(format!("Couldn't remove the phone: {e}")))
+        .map_err(|e| CommandError::Failed(format!("Couldn't remove the phone: {e}")))?;
+    if removed {
+        state
+            .activity
+            .record(Event::new(Kind::DeviceRemoved).who(name.as_deref().unwrap_or_default()));
+    }
+    Ok(())
 }
 
 // --- Test runs (debug builds only) --------------------------------------------------
