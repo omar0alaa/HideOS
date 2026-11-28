@@ -375,6 +375,36 @@ fn a_synced_save_keeps_the_file_from_before_it() {
 }
 
 #[test]
+fn local_keys_stay_with_the_file_and_differ_by_context() {
+    // Keys are opaque, so compare what they do.
+    let tag = |key: &hide_core::crypto::Key| hide_core::crypto::mac(key, b"probe");
+
+    let (dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    assert!(vault.local_key(b"devices").is_none());
+    let devices = tag(&vault.ensure_local_key(b"devices").unwrap());
+    assert!(vault.is_dirty());
+    vault.save().unwrap();
+
+    // The same after reopening, and after a change of master password.
+    let mut vault = Vault::open(&path, PW).unwrap();
+    assert_eq!(tag(&vault.local_key(b"devices").unwrap()), devices);
+    vault
+        .change_password(PW, "another long password", None)
+        .unwrap();
+    assert_eq!(tag(&vault.local_key(b"devices").unwrap()), devices);
+    assert_ne!(tag(&vault.local_key(b"browsers").unwrap()), devices);
+
+    // Not in what syncs, and not in an exported copy.
+    let synced = serde_json::to_string(&vault.replica()).unwrap();
+    assert!(!synced.contains("local_secret"));
+    let copy = dir.path().join("copy.hide");
+    vault.export_encrypted(&copy, PW, cheap()).unwrap();
+    let copy = Vault::open(&copy, PW).unwrap();
+    assert!(copy.local_key(b"devices").is_none());
+}
+
+#[test]
 fn backups_can_be_disabled() {
     let (_dir, path) = setup();
     let mut vault = Vault::create(&path, PW, cheap()).unwrap();

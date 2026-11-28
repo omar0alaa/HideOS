@@ -8,6 +8,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
+use hmac::{Hmac, Mac};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -185,6 +186,26 @@ pub fn fill_random(buf: &mut [u8]) -> Result<()> {
     getrandom::fill(buf).map_err(|e| Error::Random(e.to_string()))
 }
 
+pub const MAC_LEN: usize = 32;
+
+/// HMAC-SHA256 of `data`. For authenticating files kept outside the vault
+/// with a key only the open vault can produce ([`crate::Vault::local_key`]).
+pub fn mac(key: &Key, data: &[u8]) -> [u8; MAC_LEN] {
+    mac_state(key, data).finalize().into_bytes().into()
+}
+
+/// Whether `tag` is the MAC of `data`, compared in constant time.
+pub fn mac_matches(key: &Key, data: &[u8], tag: &[u8]) -> bool {
+    mac_state(key, data).verify_slice(tag).is_ok()
+}
+
+fn mac_state(key: &Key, data: &[u8]) -> Hmac<sha2::Sha256> {
+    let mut mac = <Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(key.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(data);
+    mac
+}
+
 pub fn random_array<const N: usize>() -> Result<[u8; N]> {
     let mut out = [0u8; N];
     fill_random(&mut out)?;
@@ -197,6 +218,29 @@ mod tests {
 
     fn cheap() -> KdfParams {
         KdfParams::new(1024, 1, 1).unwrap()
+    }
+
+    #[test]
+    fn mac_binds_key_and_data() {
+        let key = key_from_material(b"test", b"material");
+        let other = key_from_material(b"test", b"other material");
+        let tag = mac(&key, b"paired devices");
+        assert!(mac_matches(&key, b"paired devices", &tag));
+        assert!(!mac_matches(&key, b"paired devices!", &tag));
+        assert!(!mac_matches(&other, b"paired devices", &tag));
+        assert!(!mac_matches(&key, b"paired devices", &tag[..31]));
+        // RFC 4231 test case 2.
+        let jefe = Key::from_slice(&{
+            let mut k = [0u8; KEY_LEN];
+            k[..4].copy_from_slice(b"Jefe");
+            k
+        })
+        .unwrap();
+        // HMAC pads short keys with zeros, so the padded key gives the RFC's tag.
+        assert_eq!(
+            mac(&jefe, b"what do ya want for nothing?")[..4],
+            [0x5b, 0xdc, 0xc1, 0x46]
+        );
     }
 
     #[test]

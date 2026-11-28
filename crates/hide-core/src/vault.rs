@@ -18,6 +18,7 @@ use crate::{
     merge::{Replica, TOMBSTONE_TTL, Tombstone},
     profile::Profile,
     project::TrustedProject,
+    secret::SecretString,
 };
 
 pub const DEFAULT_BACKUP_COUNT: usize = 10;
@@ -43,6 +44,10 @@ pub(crate) struct VaultData {
     pub deleted: Vec<Tombstone>,
     #[serde(default)]
     pub deleted_profiles: Vec<Tombstone>,
+    /// 32 random bytes in hex that never leave this file: not synced, not
+    /// exported. See [`Vault::local_key`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_secret: Option<SecretString>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -375,6 +380,34 @@ impl Vault {
         self.data.vault_id = Some(id);
         self.dirty = true;
         id
+    }
+
+    /// A key for `context` that only this vault file can produce, or `None`
+    /// before [`Vault::ensure_local_key`] has made its secret.
+    ///
+    /// Files kept outside the vault (paired devices, paired browsers) are
+    /// authenticated or sealed with these, so only someone with the vault
+    /// open can write or read them: another program can't quietly add its own
+    /// device to a list. The secret behind them isn't synced or exported, and
+    /// it survives a change of master password.
+    pub fn local_key(&self, context: &[u8]) -> Option<Key> {
+        let secret = self.data.local_secret.as_ref()?;
+        Some(crypto::key_from_material(
+            context,
+            secret.expose().as_bytes(),
+        ))
+    }
+
+    /// [`Vault::local_key`], making the secret first if this vault has none
+    /// yet; save afterwards to keep it.
+    pub fn ensure_local_key(&mut self, context: &[u8]) -> Result<Key> {
+        if self.data.local_secret.is_none() {
+            let bytes = Zeroizing::new(crypto::random_array::<32>()?);
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            self.data.local_secret = Some(SecretString::new(hex));
+            self.dirty = true;
+        }
+        Ok(self.local_key(context).expect("just made"))
     }
 
     /// For a phone creating its copy of the PC's vault when pairing.
