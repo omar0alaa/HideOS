@@ -299,8 +299,7 @@ pub async fn export_backup(
     }
     blocking(move || {
         // Someone at an unlocked PC could otherwise save the whole vault under a password of their choice.
-        app.state::<AppState>()
-            .with_vault(|v| Ok(v.verify_password(&master)?))?;
+        crate::keyfile::verify_password(&app, &master)?;
         let Some(picked) = app
             .dialog()
             .file()
@@ -363,7 +362,7 @@ pub async fn export_password_csv(
         let state = app.state::<AppState>();
         // Every password in plain text is worth a second look at who's asking:
         // the master password is checked before the dialog opens.
-        state.with_vault(|v| Ok(v.verify_password(&password)?))?;
+        crate::keyfile::verify_password(&app, &password)?;
         let Some(picked) = app
             .dialog()
             .file()

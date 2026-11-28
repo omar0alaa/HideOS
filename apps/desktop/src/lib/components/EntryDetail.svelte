@@ -36,6 +36,7 @@
     templates,
     onManage,
     onChanged,
+    onDecryptFile,
   }: {
     detail: EntryDetail;
     templates: KeyTemplate[];
@@ -48,6 +49,8 @@
     onEdit: () => void;
     onDelete: () => void;
     onFavorite: () => void;
+    /** A file key: open the Files tool with this key (desktop only). */
+    onDecryptFile?: () => void;
   } = $props();
 
   const REVEAL_FOR_MS = 30_000;
@@ -433,6 +436,15 @@
       {detail.passkey ? "The passkey's key never leaves HideOS: it's used to sign in, not shown or copied." : "The key stays in HideOS and is used to open the file."}
     </p>
   {/if}
+  {#if detail.fileKey}
+    {#if onDecryptFile}
+      <button class="btn decrypt-btn" type="button" onclick={onDecryptFile}><Icon name="file-lock" size={14} /> Decrypt a file with this key…</button>
+    {/if}
+    <p class="kept-note top">
+      <Icon name="alert" size={13} />
+      This key is the only way to open its file. Delete the entry and, once it leaves the Trash, the file can't be opened by anyone.
+    </p>
+  {/if}
 
   {#if detail.hasNotes}
     <section class="card">
@@ -625,6 +637,17 @@
     margin: -4px 4px 14px;
     color: var(--muted);
     font-size: 12.5px;
+  }
+  .kept-note.top {
+    align-items: flex-start;
+  }
+  .kept-note.top :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+  .decrypt-btn {
+    width: 100%;
+    margin: 0 0 12px;
   }
   .att-head {
     display: flex;

@@ -646,6 +646,48 @@ export const api = {
   /** Asks for the master password; the new log starts with a "cleared" event. */
   activityClear: (password: string) => call<void>("activity_clear", { password }),
   // --- end Activity log ---
+  // --- Recovery code, key file, encrypted files (types: UnlockOptions below) ---
+  /** Works locked: whether the vault has a recovery code and needs a key file. */
+  unlockOptions: () => call<UnlockOptions>("unlock_options"),
+  unlockWithKeyFile: (password: string, keyFile: string) =>
+    call<void>("unlock_with_key_file", { password, keyFile }),
+  recoveryStatus: () => call<boolean>("recovery_status"),
+  /** Makes a new code (replacing any earlier one) and returns it. Asks for the master password. */
+  recoveryEnable: (password: string) => call<string>("recovery_enable", { password }),
+  recoveryShow: (password: string) => call<string>("recovery_show", { password }),
+  recoveryDisable: (password: string) => call<void>("recovery_disable", { password }),
+  /** Locked: whether the code opens the vault. Changes nothing. */
+  recoveryCheck: (code: string) => call<void>("recovery_check", { code }),
+  /** Locked: sets a new master password with the code and unlocks. */
+  recoveryUnlock: (code: string, password: string) => call<void>("recovery_unlock", { code, password }),
+  /** Opens a file picker; returns the key file's path, or null. */
+  keyFilePick: () => call<string | null>("keyfile_pick"),
+  /** Unlocked: hands the vault its key file (for a PIN or Hello unlock) and remembers where it is. */
+  keyFileUse: (keyFile: string) => call<void>("keyfile_use", { keyFile }),
+  keyFileStatus: () => call<KeyFileStatus>("keyfile_status"),
+  /** Asks for the master password, then where to save. null if cancelled. */
+  keyFileAdd: (password: string) => call<AddedKeyFile | null>("keyfile_add", { password }),
+  keyFileRemove: (password: string) => call<void>("keyfile_remove", { password }),
+  /** Something that checks the master password needs the key file and it isn't where it was. */
+  onKeyFileNeeded: (handler: () => void) => subscribe<null>("key-file-needed", handler),
+  filePickSource: (folder: boolean) => call<PickedFile | null>("file_pick_source", { folder }),
+  filePickEncrypted: () => call<PickedFile | null>("file_pick_encrypted"),
+  /** Beside the source, under a name like encrypted-1a2b3c4d.bin. */
+  fileDefaultTarget: (source: string) => call<string>("file_default_target", { source }),
+  filePickTarget: (suggested: string) => call<string | null>("file_pick_target", { suggested }),
+  filePickFolder: (start: string | null) => call<string | null>("file_pick_folder", { start }),
+  /** No password: a new key kept in the vault as a file key. null if cancelled. */
+  fileEncrypt: (source: string, dest: string, password: string | null) =>
+    call<EncryptedFile | null>("file_encrypt", { source, dest, password }),
+  /** The vault's file key that opens it, trying `prefer` first; null if none does. */
+  fileMatchKey: (source: string, prefer: string | null) => call<FileKeyMatch | null>("file_match_key", { source, prefer }),
+  fileCheckPassword: (source: string, password: string) => call<void>("file_check_password", { source, password }),
+  fileDecrypt: (source: string, destDir: string, key: string | null, password: string | null) =>
+    call<DecryptedFile | null>("file_decrypt", { source, destDir, key, password }),
+  fileCancel: () => call<void>("file_cancel"),
+  fileReveal: (path: string) => call<void>("file_reveal", { path }),
+  onFileProgress: (handler: (p: FileProgress) => void) => subscribe<FileProgress>("file-progress", handler),
+  // --- end Recovery code, key file, encrypted files ---
 
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
@@ -657,6 +699,62 @@ export const api = {
     subscribe<number>("agent-request-done", handler),
   onPaletteShown: (handler: () => void) => subscribe<null>("palette-shown", handler),
 };
+
+// --- Recovery code, key file, encrypted files ---
+export interface UnlockOptions {
+  recovery: boolean;
+  keyFile: boolean;
+  /** Where the key file was last found, if it's there now. */
+  keyFilePath: string | null;
+}
+export interface KeyFileStatus {
+  on: boolean;
+  path: string | null;
+  found: boolean;
+}
+export interface AddedKeyFile {
+  path: string;
+  /** On the same drive as the vault. */
+  sameDrive: boolean;
+}
+export interface PickedFile {
+  path: string;
+  name: string;
+  size: number;
+  folder: boolean;
+}
+export interface EncryptedFile {
+  path: string;
+  fileBytes: number;
+  entryId: string | null;
+  entryTitle: string | null;
+}
+export interface FileKeyMatch {
+  id: string;
+  title: string;
+}
+export interface DecryptedFile {
+  path: string;
+  name: string;
+  folder: boolean;
+}
+export interface FileProgress {
+  done: number;
+  total: number;
+}
+export const KEY_FILE_DEFAULT_NAME = "HideOS vault.hidekey";
+
+/** A recovery code as typed: case, spaces, dashes and look-alikes forgiven, grouped in fives. */
+export function formatRecoveryCode(input: string): string {
+  const bare = input
+    .toUpperCase()
+    .replace(/[IL]/g, "1")
+    .replace(/O/g, "0")
+    .replace(/[^0-9A-Z]/g, "")
+    .slice(0, 30);
+  return bare.match(/.{1,5}/g)?.join("-") ?? "";
+}
+// --- end Recovery code, key file, encrypted files ---
 
 // --- Trash ---
 export interface TrashItem {
@@ -948,7 +1046,8 @@ export type ActivityKind =
   | "unlocked" | "wrong_password" | "wrong_pin" | "auto_locked"
   | "password_changed" | "pin_on" | "pin_off" | "hello_on" | "hello_off" | "fingerprint_on" | "fingerprint_off"
   | "browser_paired" | "browser_removed" | "device_paired" | "device_removed"
-  | "log_cleared" | "log_unreadable";
+  | "log_cleared" | "log_unreadable"
+  | "recovery_on" | "recovery_off" | "key_file_on" | "key_file_off" | "file_encrypted" | "file_decrypted";
 
 /** One line of the activity log. Never holds a secret: names, titles, hosts and counts only. */
 export interface ActivityEvent {
@@ -962,7 +1061,7 @@ export interface ActivityEvent {
   site?: string;
   count?: number;
   sync?: { received: number; sent: number; removed: number };
-  method?: "password" | "pin" | "hello" | "fingerprint";
+  method?: "password" | "pin" | "hello" | "fingerprint" | "recovery_code";
   /** CLI: allowed once, until the vault locks, or by an earlier "until locked". */
   approval?: "once" | "session" | "remembered";
   /** The same thing this many times in a row; `at` is the last. */

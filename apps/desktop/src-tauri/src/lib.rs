@@ -12,16 +12,20 @@ mod autotype;
 mod browser;
 mod clipboard;
 mod dto;
+#[cfg(desktop)]
+mod files;
 mod fingerprint;
 #[cfg(desktop)]
 mod hello;
 mod io;
+mod keyfile;
 mod kinds;
 mod logins;
 mod palette;
 mod phone_sync;
 mod pin;
 mod profiles;
+mod recovery;
 mod security;
 mod shared;
 mod site;
@@ -261,7 +265,8 @@ async fn change_master_password(app: AppHandle, current: String, new: String) ->
     let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
     check_new_password(&new)?;
     blocking(move || {
-        let vault_key = app.state::<AppState>().with_vault(|v| {
+        // A vault opened by PIN or Hello needs its key file for this.
+        let vault_key = keyfile::with_key_file(&app, |v| {
             v.change_password(&current, &new, None)?;
             Ok(v.vault_key_bytes())
         })?;
@@ -920,6 +925,41 @@ pub fn run() {
             trash::trash_empty,
             trash::backups_list,
             trash::backups_restore,
+            recovery::recovery_status,
+            recovery::recovery_enable,
+            recovery::recovery_show,
+            recovery::recovery_disable,
+            recovery::recovery_check,
+            recovery::recovery_unlock,
+            keyfile::unlock_options,
+            keyfile::unlock_with_key_file,
+            keyfile::keyfile_pick,
+            keyfile::keyfile_use,
+            keyfile::keyfile_status,
+            keyfile::keyfile_add,
+            keyfile::keyfile_remove,
+            #[cfg(desktop)]
+            files::file_pick_source,
+            #[cfg(desktop)]
+            files::file_pick_encrypted,
+            #[cfg(desktop)]
+            files::file_default_target,
+            #[cfg(desktop)]
+            files::file_pick_target,
+            #[cfg(desktop)]
+            files::file_pick_folder,
+            #[cfg(desktop)]
+            files::file_encrypt,
+            #[cfg(desktop)]
+            files::file_match_key,
+            #[cfg(desktop)]
+            files::file_check_password,
+            #[cfg(desktop)]
+            files::file_decrypt,
+            #[cfg(desktop)]
+            files::file_cancel,
+            #[cfg(desktop)]
+            files::file_reveal,
             #[cfg(desktop)]
             sync::sync_status,
             #[cfg(desktop)]

@@ -39,6 +39,9 @@ pub struct Settings {
     pub sync_port: u16,
     /// Quick search can type a login into the window you were in (Windows).
     pub auto_type: bool,
+    /// Where the vault's key file was last found. Only the path: the file
+    /// itself stays where the user keeps it.
+    pub key_file: Option<String>,
 }
 
 impl Default for Settings {
@@ -52,6 +55,7 @@ impl Default for Settings {
             sync_enabled: false,
             sync_port: hide_sync::DEFAULT_PORT,
             auto_type: true,
+            key_file: None,
         }
     }
 }

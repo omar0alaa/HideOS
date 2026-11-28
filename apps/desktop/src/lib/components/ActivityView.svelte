@@ -17,7 +17,7 @@
     {
       id: "security",
       label: "Security",
-      kinds: ["password_changed", "pin_on", "pin_off", "hello_on", "hello_off", "fingerprint_on", "fingerprint_off", "browser_paired", "browser_removed", "log_cleared", "log_unreadable"],
+      kinds: ["password_changed", "pin_on", "pin_off", "hello_on", "hello_off", "fingerprint_on", "fingerprint_off", "browser_paired", "browser_removed", "log_cleared", "log_unreadable", "recovery_on", "recovery_off", "key_file_on", "key_file_off"],
     },
   ];
 
@@ -44,6 +44,7 @@
     pin: "your PIN",
     hello: "Windows Hello",
     fingerprint: "your fingerprint",
+    recovery_code: "the recovery code",
   };
 
   /** A plain sentence for an event, with its icon and colour. */
@@ -179,6 +180,27 @@
       case "log_cleared":
         icon = "trash";
         parts = [t("Activity log cleared")];
+        break;
+      case "recovery_on":
+        icon = "key-round";
+        parts = [t("Recovery code set up")];
+        break;
+      case "recovery_off":
+        icon = "key-round";
+        parts = [t("Recovery code turned off")];
+        break;
+      case "key_file_on":
+      case "key_file_off":
+        icon = "file-lock";
+        parts = [t(e.kind === "key_file_on" ? "Key file added" : "Key file removed")];
+        break;
+      case "file_encrypted":
+        icon = "file-lock";
+        parts = [t("Encrypted "), b(e.what, "a file")];
+        break;
+      case "file_decrypted":
+        [icon, tone] = ["file-lock", "out"];
+        parts = [t("Decrypted "), b(e.what, "a file")];
         break;
       case "log_unreadable":
         [icon, tone] = ["alert", "bad"];

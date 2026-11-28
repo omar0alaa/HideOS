@@ -27,7 +27,9 @@
   import DevicesSettings from "./settings/DevicesSettings.svelte";
   import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
   import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
+  import KeyFileSettings from "./settings/KeyFileSettings.svelte";
   import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
+  import RecoverySettings from "./settings/RecoverySettings.svelte";
   import RestoreBackups from "./settings/RestoreBackups.svelte";
   import WindowSettings from "./settings/WindowSettings.svelte";
 
@@ -418,9 +420,21 @@
       {/snippet}
       {@render card(
         "Master password",
-        `It's the only key to your vault and can't be recovered, so keep it somewhere safe. Changing it turns off ${platform.mobile ? "PIN and fingerprint" : "PIN and Windows Hello"} unlock until you set it up again.`,
+        `It's the only key to your vault, so keep it somewhere safe. Changing it turns off ${platform.mobile ? "PIN and fingerprint" : "PIN and Windows Hello"} unlock until you set it up again. Your recovery code keeps working.`,
         pwBody,
       )}
+
+      {#snippet recoveryBody()}
+        <RecoverySettings path={status.path} {onError} />
+      {/snippet}
+      {@render card("Recovery code", "A way back in if you forget your master password. Keep it on paper, away from this computer.", recoveryBody)}
+
+      {#if !platform.mobile}
+        {#snippet keyFileBody()}
+          <KeyFileSettings {onError} onChanged={() => (quickUnlockKey += 1)} />
+        {/snippet}
+        {@render card("Key file", "A file the vault needs as well as your master password.", keyFileBody)}
+      {/if}
     {:else if tab === "sync"}
       <PhoneSyncSettings {onError} />
     {:else if tab === "devices"}
