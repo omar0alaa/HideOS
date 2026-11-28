@@ -54,10 +54,7 @@ impl Default for Settings {
 }
 
 fn settings_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|d| d.join("settings.json"))
+    crate::config_dir(app).ok().map(|d| d.join("settings.json"))
 }
 
 pub fn load_settings(app: &AppHandle) -> Settings {

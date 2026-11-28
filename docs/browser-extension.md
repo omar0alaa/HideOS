@@ -163,9 +163,9 @@ a new pairing. Before the first unlock after the app starts, nothing can be veri
 says `paired` for a known token, every other op but `unpair` gets `locked`.
 
 Files from 0.9.0 have no MACs and no `version`. The first unlock adopts such a file once: every
-record gets its MAC and the file gets `"version": 2`. Records without a valid MAC in a version 2
-file are never adopted. (Someone who can write the file could strip `version` again to have it
-re-adopted at the next unlock; nothing outside the vault can remember the migration.)
+record gets its MAC and the file gets `"version": 2`. That this happened is noted inside the vault
+(`Vault::first_time`), not in the file, so stripping `version` from the file again doesn't get
+anything adopted a second time: records without a valid MAC are then simply ignored.
 
 ### Which browser is asking
 

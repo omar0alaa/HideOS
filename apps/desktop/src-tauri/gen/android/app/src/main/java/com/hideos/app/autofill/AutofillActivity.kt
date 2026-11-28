@@ -49,6 +49,8 @@ class AutofillActivity : AppCompatActivity() {
   private var form: Form<AutofillId>? = null
   private var target: JSONObject? = null
   private var token: String? = null
+  /** What Rust calls the screen being filled: `github.com` or the app's name. */
+  private var label = ""
   private lateinit var body: LinearLayout
   private var busy = false
 
@@ -73,8 +75,10 @@ class AutofillActivity : AppCompatActivity() {
     }
     setContentView(body)
     window.setLayout((resources.displayMetrics.widthPixels * 0.92).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
-    background({ VaultBridge.call(this, "state") }) { state ->
+    val args = JSONObject().apply { target?.let { put("target", it) } }
+    background({ VaultBridge.call(this, "state", args) }) { state ->
       val s = state.obj()
+      if (!s.isNull("label")) label = s.optString("label")
       when {
         !state.isOk -> showMessage("HideOS", state.message)
         !s.optBoolean("exists") -> showNoVault()
@@ -160,11 +164,11 @@ class AutofillActivity : AppCompatActivity() {
     importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
   }
 
-  private fun label(): String = target?.let { t ->
-    t.optString("webDomain").takeIf { it.isNotEmpty() && !t.isNull("webDomain") }
-      ?: t.optString("appLabel").takeIf { it.isNotEmpty() && !t.isNull("appLabel") }
-      ?: t.optString("package")
-  } ?: ""
+  /**
+   * The label Rust returned. Never the app-claimed web domain: Rust ignores
+   * it unless the app is a browser it trusts.
+   */
+  private fun place(): String = label.ifEmpty { "this app" }
 
   private fun showMessage(title: String, message: String) {
     reset(title, message)
@@ -189,7 +193,7 @@ class AutofillActivity : AppCompatActivity() {
   private fun showUnlock(state: JSONObject) {
     val why = when (mode) {
       Responses.MODE_SAVE -> "to save this login"
-      else -> "to fill into ${label()}"
+      else -> "to fill into ${place()}"
     }
     reset("Unlock HideOS", why)
     val err = error()
@@ -301,7 +305,7 @@ class AutofillActivity : AppCompatActivity() {
     val f = form ?: return finish()
     background({ VaultBridge.call(this, "fill", JSONObject().put("target", target)) }) { reply ->
       if (!reply.isOk) return@background showMessage("HideOS", reply.message)
-      val response = Responses.unlocked(this, f, reply.obj().optJSONArray("logins"))
+      val response = Responses.unlocked(this, f, reply.obj().optJSONArray("logins"), Responses.notice(reply.obj()))
       setResult(RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
       finish()
     }
@@ -310,7 +314,7 @@ class AutofillActivity : AppCompatActivity() {
   // --- Choose a login… -------------------------------------------------------------
 
   private fun showPicker() {
-    reset("Choose a login", "to fill into ${label()}")
+    reset("Choose a login", "to fill into ${place()}")
     val search = field("Search", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_FILTER)
     body.addView(search)
     val results = mutableListOf<JSONObject>()
@@ -356,17 +360,22 @@ class AutofillActivity : AppCompatActivity() {
       val login = results[position]
       val title = login.optString("title")
       when {
+        login.optBoolean("signatureChanged") -> AlertDialog.Builder(this)
+          .setTitle("App signature changed")
+          .setMessage("${place()} isn't signed the way it was when $title was linked to it. It may be a different app with the same name, so HideOS won't fill $title here. If you reinstalled it from another store, remove its androidapp:// address from the login in HideOS, then link it again.")
+          .setPositiveButton("OK", null)
+          .show()
         login.optBoolean("matches") -> pick(login, link = false, err)
         app -> AlertDialog.Builder(this)
-          .setTitle("Fill $title in ${label()}?")
-          .setMessage("HideOS can remember this, so $title is suggested in ${label()} next time. It adds androidapp://${target?.optString("package")} to the login.")
+          .setTitle("Fill $title in ${place()}?")
+          .setMessage("HideOS can remember this, so $title is suggested in ${place()} next time. It adds androidapp://${target?.optString("package")} and the app's signature to the login.")
           .setPositiveButton("Fill and remember") { _, _ -> pick(login, link = true, err) }
           .setNegativeButton("Just this once") { _, _ -> pick(login, link = false, err) }
           .setNeutralButton("Cancel", null)
           .show()
         else -> AlertDialog.Builder(this)
-          .setTitle("Use $title on ${label()}?")
-          .setMessage("$title isn't saved for ${label()}. Check the address: a page that only looks like the right site can steal your password. Filling adds ${label()} to this login.")
+          .setTitle("Use $title on ${place()}?")
+          .setMessage("$title isn't saved for ${place()}. Check the address: a page that only looks like the right site can steal your password. Filling adds ${place()} to this login.")
           .setPositiveButton("Add and fill") { _, _ -> pick(login, link = true, err) }
           .setNegativeButton("Cancel", null)
           .show()

@@ -132,8 +132,9 @@ under the vault's local key:
   (`b"hideos sync paired desktop"`); the PC's name and address change freely. A record that
   doesn't check out isn't used, and Settings says to pair again.
 
-Both 0.9.0 files are adopted once, as they are, on the first unlock of a vault that has no local
-secret yet (the unlock hook runs before anything else can make one), so nobody has to pair again.
+Both 0.9.0 files are adopted once, as they are, on the first unlock after the update, so nobody
+has to pair again. That each was adopted is noted inside the vault (`Vault::first_time`, one note
+per file).
 After that a file changed outside HideOS doesn't check out, whatever its `version` says. Limits:
 whoever can write these files before that first unlock gets adopted too, and an older copy of a
 signed file (say, with a phone that was removed since) still checks out if put back, since nothing

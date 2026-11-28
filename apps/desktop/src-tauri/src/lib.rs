@@ -636,11 +636,42 @@ fn vault_path(app: &AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(path)
 }
 
+/// Moves everything the app keeps outside the vault file into one folder of
+/// your choosing: settings, the PIN and Windows Hello wraps, the lists of
+/// paired browsers and phones, the sync key. With `$HIDE_VAULT` this gives a
+/// test run a world of its own. Those files are tied to the vault they were
+/// made for, so a run on another vault must never be let loose on the real
+/// ones.
+pub(crate) const DATA_DIR_ENV: &str = "HIDE_DATA_DIR";
+
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os(DATA_DIR_ENV)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where settings and the pairing lists live: `%APPDATA%\com.hideos.desktop`.
+pub(crate) fn config_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
+    match data_dir_override() {
+        Some(dir) => Ok(dir.join("config")),
+        None => app.path().app_config_dir(),
+    }
+}
+
+/// Where files bound to this device live (PIN and Hello wraps, the sync
+/// key): `%LOCALAPPDATA%\com.hideos.desktop`.
+pub(crate) fn local_data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
+    match data_dir_override() {
+        Some(dir) => Ok(dir.join("local")),
+        None => app.path().app_local_data_dir(),
+    }
+}
+
 /// The process-wide session. On Android both folders are the app's data
 /// folder (`Context.getDataDir()`), which is what the autofill service passes
 /// when it gets there first.
 fn shared_session(app: &AppHandle) -> Result<&'static shared::Shared, Box<dyn std::error::Error>> {
-    let data_dir = app.path().app_local_data_dir()?;
+    let data_dir = local_data_dir(app)?;
     Ok(shared::init(vault_path(app)?, data_dir))
 }
 
