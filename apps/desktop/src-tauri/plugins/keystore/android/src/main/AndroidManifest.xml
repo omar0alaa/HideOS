@@ -6,4 +6,16 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+
+    <!-- Autofill (com.hideos.app.autofill.AppFacts) needs the package
+         manager's facts about the app it fills: who signed it, who installed
+         it, whether it's a system app. Android hides other apps from us
+         unless declared; apps with a launcher icon cover every app with a
+         sign-in screen, browsers included. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 </manifest>

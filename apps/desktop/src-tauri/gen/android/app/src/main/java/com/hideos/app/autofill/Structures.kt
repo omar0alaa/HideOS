@@ -2,9 +2,9 @@ package com.hideos.app.autofill
 
 import android.app.assist.AssistStructure
 import android.content.Context
-import android.content.pm.PackageManager
 import android.view.View
 import android.view.autofill.AutofillId
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** [FormNode] over the real view structure Android hands the service. */
@@ -39,19 +39,20 @@ fun AssistStructure.packageName(): String = activityComponent.packageName
 
 /**
  * What Rust needs to decide which logins belong here (`autofill::Request`).
- * Rust believes the web domain only from known browsers.
+ * Rust believes the web domain only from known browsers that are part of the
+ * system or came from a known store, and fills an app's linked logins only
+ * when it's signed with the certificate pinned on them ([AppFacts]).
  */
 fun targetJson(context: Context, structure: AssistStructure, form: Form<*>): JSONObject {
   val pkg = structure.packageName()
-  val label = try {
-    val pm = context.packageManager
-    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-  } catch (_: PackageManager.NameNotFoundException) {
-    null
-  }
+  val facts = AppFacts.read(context.packageManager, pkg)
   return JSONObject()
     .put("package", pkg)
     .put("webDomain", form.webDomain ?: JSONObject.NULL)
     .put("webScheme", form.webScheme ?: JSONObject.NULL)
-    .put("appLabel", label ?: JSONObject.NULL)
+    .put("appLabel", facts.label ?: JSONObject.NULL)
+    .put("systemApp", facts.systemApp)
+    .put("installer", facts.installer ?: JSONObject.NULL)
+    .put("signers", JSONArray(facts.signers))
+    .put("pastSigners", JSONArray(facts.pastSigners))
 }

@@ -13,6 +13,7 @@ import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
 import com.hideos.app.R
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Builds what Android shows: one suggestion per login, plus "Choose a login…". */
@@ -64,8 +65,8 @@ object Responses {
   }
 
   /** "Choose a login…": opens the search; its result is the dataset to fill. */
-  fun chooser(context: Context, form: Form<AutofillId>): Dataset {
-    val builder = Dataset.Builder(presentation(context, "Choose a login…", "Search HideOS"))
+  fun chooser(context: Context, form: Form<AutofillId>, subtitle: String? = null): Dataset {
+    val builder = Dataset.Builder(presentation(context, "Choose a login…", subtitle ?: "Search HideOS"))
     for (id in form.ids) builder.setValue(id, null)
     builder.setAuthentication(intentSender(context, MODE_PICK))
     return builder.build()
@@ -97,8 +98,15 @@ object Responses {
     return builder.build()
   }
 
-  /** The logins from a `fill` reply, or "Choose a login…" when none match. */
-  fun unlocked(context: Context, form: Form<AutofillId>, logins: JSONArray?): FillResponse {
+  /** What the chooser says when a login linked to this app was left out (a `fill` reply). */
+  fun notice(fill: JSONObject): String? =
+    if (fill.optBoolean("signatureChanged")) "This app's signature changed" else null
+
+  /**
+   * The logins from a `fill` reply, or "Choose a login…" when none match or
+   * there's a [notice] to show.
+   */
+  fun unlocked(context: Context, form: Form<AutofillId>, logins: JSONArray?, notice: String? = null): FillResponse {
     val builder = FillResponse.Builder()
     var count = 0
     for (i in 0 until (logins?.length() ?: 0)) {
@@ -114,7 +122,7 @@ object Responses {
         count++
       }
     }
-    if (count == 0) builder.addDataset(chooser(context, form))
+    if (count == 0 || notice != null) builder.addDataset(chooser(context, form, notice))
     saveInfo(form)?.let { builder.setSaveInfo(it) }
     return builder.build()
   }

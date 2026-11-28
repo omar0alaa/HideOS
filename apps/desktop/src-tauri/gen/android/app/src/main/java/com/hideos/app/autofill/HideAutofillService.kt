@@ -25,7 +25,9 @@ class HideAutofillService : AutofillService() {
       val reply = VaultBridge.call(this, "fill", JSONObject().put("target", targetJson(this, structure, form)))
       when {
         reply.isLocked -> callback.onSuccess(Responses.locked(this, form))
-        reply.isOk -> callback.onSuccess(Responses.unlocked(this, form, reply.obj().optJSONArray("logins")))
+        reply.isOk -> callback.onSuccess(
+          Responses.unlocked(this, form, reply.obj().optJSONArray("logins"), Responses.notice(reply.obj())),
+        )
         // Not a page or app HideOS fills (e.g. an ftp page).
         else -> callback.onSuccess(null)
       }

@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::{PendingSaves, Request, Target, VAULT_FILE, fill, pick, search};
+use super::{
+    PendingSaves, Request, Target, VAULT_FILE, adopt_pins, fill, needs_pins, pick, search,
+};
 use crate::{
     dto::{CmdResult, CommandError},
     fingerprint::{self, BioError, BiometricCipher},
@@ -53,7 +55,11 @@ fn session() -> CmdResult<&'static Shared> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Op {
-    State,
+    State {
+        /// The screen being filled, for the label the prompts show.
+        #[serde(default)]
+        target: Option<Request>,
+    },
     UnlockPassword {
         password: String,
     },
@@ -104,6 +110,8 @@ struct StateReply {
     fingerprint: bool,
     pin: bool,
     pin_attempts_left: u32,
+    /// `github.com` or the app's name: what the prompts call the target.
+    label: Option<String>,
 }
 
 /// `{"ok": …}` or `{"error": {"kind", "message"}, "dead": …}`.
@@ -127,7 +135,7 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
         .map_err(|e| (CommandError::Invalid(format!("Bad request: {e}")), false))?;
     let target = |req: &Request| Target::resolve(req).map_err(|e| (e, false));
     match op {
-        Op::State => {
+        Op::State { target: req } => {
             let pin = pin::status_with(shared, &JniKeystore::new(env));
             plain(Ok(StateReply {
                 exists: shared.path.exists(),
@@ -135,6 +143,9 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
                 fingerprint: fingerprint::is_set_up(shared),
                 pin: pin.enrolled && !pin.password_due,
                 pin_attempts_left: pin.attempts_left,
+                label: req
+                    .and_then(|r| Target::resolve(&r).ok())
+                    .map(|t| t.label()),
             }))
         }
         Op::UnlockPassword { password } => {
@@ -167,10 +178,18 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
         }
         Op::Fill { target: req } => {
             let target = target(&req)?;
-            // Showing suggestions isn't user activity; tapping one is.
-            plain(shared.with_vault_quiet(|v| {
-                Ok(json!({ "label": target.label(), "logins": fill(v, &target) }))
-            }))
+            // Showing suggestions isn't user activity; tapping one is. Links
+            // made before certificates were pinned take this app's now.
+            plain((|| {
+                if shared.with_vault_quiet(|v| Ok(needs_pins(v, &target)))? {
+                    shared.mutate_quiet(|v| {
+                        adopt_pins(v, &target)?;
+                        Ok(fill(v, &target))
+                    })
+                } else {
+                    shared.with_vault_quiet(|v| Ok(fill(v, &target)))
+                }
+            })())
         }
         Op::Search { target: req, query } => {
             let target = target(&req)?;
