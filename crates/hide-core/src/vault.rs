@@ -54,6 +54,10 @@ pub(crate) struct VaultData {
     /// One-time steps already taken on this file; see [`Vault::first_time`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done_once: Vec<String>,
+    /// Small secrets that belong to this device's copy only; see
+    /// [`Vault::local_value`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_values: std::collections::BTreeMap<String, SecretString>,
     /// The recovery code, if one is set up, so it can be shown again and so a
     /// change of master password can re-wrap the new key under it. Like
     /// `local_secret`, it never leaves this file.
@@ -691,6 +695,29 @@ impl Vault {
             self.dirty = true;
         }
         Ok(self.local_key(context).expect("just made"))
+    }
+
+    /// A small secret kept with this device's copy of the vault under `name`:
+    /// say, the key of the file this PC syncs through a cloud folder. Like
+    /// the local secret it is encrypted with the vault, and never synced or
+    /// exported.
+    pub fn local_value(&self, name: &str) -> Option<&str> {
+        self.data.local_values.get(name).map(SecretString::expose)
+    }
+
+    /// Sets or (with `None`) removes a [`Vault::local_value`]; save afterwards.
+    pub fn set_local_value(&mut self, name: &str, value: Option<&str>) {
+        let changed = match value {
+            Some(value) if self.local_value(name) == Some(value) => false,
+            Some(value) => {
+                self.data
+                    .local_values
+                    .insert(name.to_owned(), SecretString::new(value));
+                true
+            }
+            None => self.data.local_values.remove(name).is_some(),
+        };
+        self.dirty |= changed;
     }
 
     /// Whether `step` is being asked about for the first time on this vault

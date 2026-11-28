@@ -655,9 +655,20 @@ fn local_keys_stay_with_the_file_and_differ_by_context() {
     assert!(!vault.first_time("adopt old pairings"));
     assert!(!vault.is_dirty(), "asking again changes nothing");
 
+    // Local values: kept across reopening, changed only when they change.
+    assert_eq!(vault.local_value("cloud key"), None);
+    vault.set_local_value("cloud key", Some("s3cret-value"));
+    assert!(vault.is_dirty());
+    vault.save().unwrap();
+    vault.set_local_value("cloud key", Some("s3cret-value"));
+    vault.set_local_value("never set", None);
+    assert!(!vault.is_dirty(), "setting the same value changes nothing");
+    assert_eq!(vault.local_value("cloud key"), Some("s3cret-value"));
+
     // Not in what syncs, and not in an exported copy.
     let synced = serde_json::to_string(&vault.replica()).unwrap();
     assert!(!synced.contains("local_secret"));
+    assert!(!synced.contains("s3cret-value"));
     assert!(!synced.contains("adopt old pairings"));
     let copy = dir.path().join("copy.hide");
     vault.export_encrypted(&copy, PW, cheap()).unwrap();
