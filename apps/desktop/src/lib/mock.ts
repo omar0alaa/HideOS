@@ -391,6 +391,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "shred_import_source":
       return;
     case "export_backup":
+      if (args.master !== master) return fail("wrongPassword", "Wrong master password.");
       await sleep(700);
       return "C:\\Users\\you\\Documents\\HideOS backup.hide";
     case "palette_hide":

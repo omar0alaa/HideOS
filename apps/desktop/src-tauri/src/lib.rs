@@ -699,6 +699,8 @@ pub fn run() {
         .setup(|app| {
             let shared = shared_session(app.handle())?;
             app.manage(app_state(shared));
+            #[cfg(mobile)]
+            io::sweep_cache(app.handle());
             shared.timing.load(&palette::load_settings(app.handle()));
             shared.set_hooks(Box::new(TauriHooks(app.handle().clone())));
             clipboard::setup(app.handle());

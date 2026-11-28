@@ -399,7 +399,7 @@ export const api = {
   importApply: (token: number) => call<ImportSummary>("import_apply", { token }),
   importCancel: () => call<void>("import_cancel"),
   shredImportSource: () => call<void>("shred_import_source"),
-  exportBackup: (password: string) => call<string | null>("export_backup", { password }),
+  exportBackup: (password: string, master: string) => call<string | null>("export_backup", { password, master }),
 
   // --- Apple & Google passwords (types: PasswordCsvFormat below) ---
   /** Save dialog, then writes the logins as a plaintext CSV. `null` if cancelled. */
