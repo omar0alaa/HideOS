@@ -214,6 +214,29 @@ mod win {
 mod tests {
     use super::*;
 
+    /// The real thing, not a made-up chain: this test's own process and
+    /// whatever started it.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_chain_starts_with_this_process_and_goes_back_in_time() {
+        let chain = chain_of(std::process::id());
+        assert!((2..=MAX_DEPTH + 1).contains(&chain.len()), "{chain:?}");
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(
+            std::path::Path::new(&chain[0].exe).file_name(),
+            me.file_name(),
+            "{chain:?}"
+        );
+        // Our ancestors are still running (they wait for us), so each
+        // started before its child.
+        assert!(chain.windows(2).all(|w| w[1].started <= w[0].started));
+        // Whatever ran the tests stands in for the browser.
+        let parent = browser_of(&chain).expect("a parent that isn't cmd.exe");
+        assert!(check(&chain, &parent));
+        let other = BrowserProgram::from_path(CHROME).unwrap();
+        assert!(!check(&chain, &other));
+    }
+
     const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
     const HOST: &str = r"C:\Program Files\HideOS\hideos-native-host.exe";
     const CMD: &str = r"C:\Windows\System32\cmd.exe";
