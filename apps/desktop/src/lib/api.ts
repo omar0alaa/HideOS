@@ -533,6 +533,12 @@ export const api = {
    */
   autotype: (id: string, handle: number) => call<void>("autotype_type", { id, handle }),
   // --- end Auto-type ---
+  // --- Activity log (types: ActivityEvent below) ---
+  /** Newest first. Needs the vault unlocked. No kinds means all kinds. */
+  activityList: (filter: ActivityFilter = {}) => call<ActivityEvent[]>("activity_list", { filter }),
+  /** Asks for the master password; the new log starts with a "cleared" event. */
+  activityClear: (password: string) => call<void>("activity_clear", { password }),
+  // --- end Activity log ---
 
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
@@ -826,6 +832,41 @@ export interface AutoTypeTarget {
 /** The palette's key for "type into the window"; Ctrl + Enter already copies the 2FA code. */
 export const AUTOTYPE_SHORTCUT = "Ctrl + Shift + Enter";
 // --- end Auto-type ---
+// --- Activity log ---
+export type ActivityKind =
+  | "browser_filled" | "browser_saved" | "browser_denied" | "browser_timed_out" | "browser_locked"
+  | "cli_read" | "cli_denied" | "cli_timed_out"
+  | "autofill_offered" | "autofill_filled" | "autofill_saved"
+  | "synced" | "export_backup" | "export_plain"
+  | "unlocked" | "wrong_password" | "wrong_pin" | "auto_locked"
+  | "password_changed" | "pin_on" | "pin_off" | "hello_on" | "hello_off" | "fingerprint_on" | "fingerprint_off"
+  | "browser_paired" | "browser_removed" | "device_paired" | "device_removed"
+  | "log_cleared" | "log_unreadable";
+
+/** One line of the activity log. Never holds a secret: names, titles, hosts and counts only. */
+export interface ActivityEvent {
+  at: string;
+  kind: ActivityKind;
+  /** A browser, a program's path, an Android app, a PC or phone. */
+  who?: string;
+  /** An entry's or profile's title, or an export's format. */
+  what?: string;
+  /** A host such as "github.com", never a full URL. */
+  site?: string;
+  count?: number;
+  sync?: { received: number; sent: number; removed: number };
+  method?: "password" | "pin" | "hello" | "fingerprint";
+  /** CLI: allowed once, until the vault locks, or by an earlier "until locked". */
+  approval?: "once" | "session" | "remembered";
+  /** The same thing this many times in a row; `at` is the last. */
+  repeats: number;
+}
+
+export interface ActivityFilter {
+  kinds?: ActivityKind[];
+  text?: string | null;
+}
+// --- end Activity log ---
 
 /** Which window this page is running in. In a plain browser, `?palette` previews the palette. */
 export async function windowLabel(): Promise<string> {

@@ -31,9 +31,11 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::{
-    PendingSaves, Request, Target, VAULT_FILE, adopt_pins, fill, needs_pins, pick, search,
+    PendingSaves, Request, SaveOutcome, Target, VAULT_FILE, adopt_pins, fill, needs_pins, pick,
+    search,
 };
 use crate::{
+    activity::{Event, Kind, Method, Opened},
     dto::{CmdResult, CommandError},
     fingerprint::{self, BioError, BiometricCipher},
     palette,
@@ -151,14 +153,18 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
         Op::UnlockPassword { password } => {
             let password = Zeroizing::new(password);
             plain((|| {
-                let vault = Vault::open(&shared.path, &password)?;
+                let vault = Vault::open(&shared.path, &password).inspect_err(|e| {
+                    if matches!(e, hide_core::Error::WrongPassword) {
+                        shared.activity.record(Event::new(Kind::WrongPassword));
+                    }
+                })?;
                 // Restarts the PIN's 3-day window, as in the app.
                 pin::password_verified_with(
                     shared,
                     &JniKeystore::new(env),
                     &vault.vault_key_bytes(),
                 );
-                shared.set_unlocked(vault);
+                shared.set_unlocked(vault, Opened::Unlocked(Method::Password));
                 Ok(())
             })())
         }
@@ -166,7 +172,7 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
             let code = Zeroizing::new(code);
             plain(
                 pin::unlock_with(shared, &JniKeystore::new(env), &code)
-                    .map(|vault| shared.set_unlocked(vault)),
+                    .map(|vault| shared.set_unlocked(vault, Opened::Unlocked(Method::Pin))),
             )
         }
         Op::FingerprintIv => fingerprint::pending_iv(shared)
@@ -180,7 +186,7 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
             let target = target(&req)?;
             // Showing suggestions isn't user activity; tapping one is. Links
             // made before certificates were pinned take this app's now.
-            plain((|| {
+            let filled = (|| {
                 if shared.with_vault_quiet(|v| Ok(needs_pins(v, &target)))? {
                     shared.mutate_quiet(|v| {
                         adopt_pins(v, &target)?;
@@ -189,7 +195,18 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
                 } else {
                     shared.with_vault_quiet(|v| Ok(fill(v, &target)))
                 }
-            })())
+            })();
+            // The suggestions carry their passwords to Android.
+            if let Ok(f) = &filled
+                && !f.logins.is_empty()
+            {
+                let event = activity(Kind::AutofillOffered, &target).count(f.logins.len());
+                shared.activity.record(match f.logins.as_slice() {
+                    [one] => event.what(&one.title),
+                    _ => event,
+                });
+            }
+            plain(filled)
         }
         Op::Search { target: req, query } => {
             let target = target(&req)?;
@@ -207,7 +224,13 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
             link,
         } => {
             let target = target(&req)?;
-            plain(shared.mutate(|v| pick(v, &target, id, link)))
+            let picked = shared.mutate(|v| pick(v, &target, id, link));
+            if let Ok(login) = &picked {
+                shared
+                    .activity
+                    .record(activity(Kind::AutofillFilled, &target).what(&login.title));
+            }
+            plain(picked)
         }
         Op::StageSave {
             target: req,
@@ -225,13 +248,35 @@ fn run(env: &mut JNIEnv<'_>, request: &str) -> Result<Value, (CommandError, bool
         Op::SaveInfo { token } => plain(shared.with_vault(|v| SAVES.info(v, &token))),
         Op::CommitSave { token, title } => plain(
             shared
-                .mutate(|v| SAVES.commit(v, &token, title.as_deref()))
-                .map(|(id, outcome)| json!({ "id": id, "outcome": outcome })),
+                .mutate(|v| {
+                    let target = SAVES.info(v, &token)?.target;
+                    let (id, outcome) = SAVES.commit(v, &token, title.as_deref())?;
+                    let saved = v.get(id).map(|e| e.title.clone()).unwrap_or_default();
+                    Ok((
+                        id,
+                        outcome,
+                        Event::new(Kind::AutofillSaved).who(&target).what(&saved),
+                    ))
+                })
+                .map(|(id, outcome, event)| {
+                    if outcome != SaveOutcome::Unchanged {
+                        shared.activity.record(event);
+                    }
+                    json!({ "id": id, "outcome": outcome })
+                }),
         ),
         Op::DiscardSave { token } => {
             SAVES.discard(&token);
             plain(Ok(()))
         }
+    }
+}
+
+/// An autofill event for `target`: a web page's host, or the app's name.
+fn activity(kind: Kind, target: &Target) -> Event {
+    match target {
+        Target::Web(site) => Event::new(kind).site(&site.display_host()),
+        Target::App { label, .. } => Event::new(kind).who(label),
     }
 }
 
@@ -340,7 +385,7 @@ pub extern "system" fn Java_com_hideos_app_autofill_VaultBridge_nativeUnlockFing
             );
             match opened {
                 Ok(vault) => {
-                    shared.set_unlocked(vault);
+                    shared.set_unlocked(vault, Opened::Unlocked(Method::Fingerprint));
                     Ok(Value::Null)
                 }
                 Err(f) => Err((f.error, f.dead)),

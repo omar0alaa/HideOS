@@ -33,6 +33,7 @@ use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 
 use crate::{
     AppState,
+    activity::{Event, Kind},
     dto::{CmdResult, CommandError},
     palette,
 };
@@ -199,6 +200,8 @@ pub(crate) trait Backend {
     /// Blocks until the user answers a first fill on a site, or the timeout.
     fn ask_fill(&self, ask: &FillAsk) -> FillAnswer;
     fn show_main(&self);
+    /// Adds to the activity log.
+    fn record(&self, event: Event);
 }
 
 /// Answers one browser op. The caller has already checked that the pipe
@@ -264,6 +267,7 @@ fn run(
                 None => false,
             };
             return if removed {
+                b.record(Event::new(Kind::BrowserRemoved));
                 Ok(BrowserResult::Done)
             } else {
                 Err(BrowserError::new(ErrorCode::Unpaired, NOT_PAIRED))
@@ -294,6 +298,10 @@ fn run(
         }));
     }
     if !b.unlocked() {
+        // Asking for a login, not just looking.
+        if matches!(op, BrowserOp::Fill { .. } | BrowserOp::Save { .. }) {
+            b.record(Event::new(Kind::BrowserLocked).who(&paired.name));
+        }
         return Err(BrowserError::new(ErrorCode::Locked, "HideOS is locked."));
     }
     match op {
@@ -310,11 +318,16 @@ fn run(
         BrowserOp::Fill { url, id } => {
             let page = ops::page(&url)?;
             let target = b.read(|v| ops::fill_target(v, &page, id))?;
+            let filled = Event::new(Kind::BrowserFilled)
+                .who(&paired.name)
+                .what(&target.title)
+                .site(&page.display_host());
             if !approved_sites(b, &paired)?.contains(&target.site) {
                 approve_fill(b, &paired, &page, target)?;
             }
-            b.write(|v| ops::fill(v, &page, id))
-                .map(BrowserResult::Fill)
+            let result = b.write(|v| ops::fill(v, &page, id))?;
+            b.record(filled);
+            Ok(BrowserResult::Fill(result))
         }
         BrowserOp::CheckSave {
             url,
@@ -333,8 +346,18 @@ fn run(
             title,
         } => {
             let page = ops::page(&url)?;
-            let (id, outcome) =
-                b.write(|v| ops::save(v, &page, &username, &password, id, title.as_deref()))?;
+            let (id, outcome, title) = b.write(|v| {
+                let (id, outcome) =
+                    ops::save(v, &page, &username, &password, id, title.as_deref())?;
+                let title = v.get(id).map(|e| e.title.clone()).unwrap_or_default();
+                Ok((id, outcome, title))
+            })?;
+            b.record(
+                Event::new(Kind::BrowserSaved)
+                    .who(&paired.name)
+                    .what(&title)
+                    .site(&page.display_host()),
+            );
             Ok(BrowserResult::Save(SaveResult { id, outcome }))
         }
         // Answered above.
@@ -404,6 +427,7 @@ fn pair(
                 .pairings()?
                 .add(&name, origin, program)
                 .map_err(BrowserError::internal)?;
+            b.record(Event::new(Kind::BrowserPaired).who(&name));
             Ok(PairResult { token })
         }
         PairAnswer::Denied => Err(BrowserError::new(
@@ -495,6 +519,14 @@ fn approve_fill(
         title: target.title,
         username: target.username,
     };
+    let refused = |kind: Kind| {
+        b.record(
+            Event::new(kind)
+                .who(&ask.browser)
+                .what(&ask.title)
+                .site(&ask.page),
+        );
+    };
     match b.ask_fill(&ask) {
         FillAnswer::Once => Ok(()),
         FillAnswer::Always => {
@@ -503,14 +535,20 @@ fn approve_fill(
                 .map_err(BrowserError::internal)?;
             Ok(())
         }
-        FillAnswer::Denied => Err(BrowserError::new(
-            ErrorCode::Denied,
-            "Filling was denied in HideOS.",
-        )),
-        FillAnswer::Timeout => Err(BrowserError::new(
-            ErrorCode::Timeout,
-            "Nobody answered in HideOS in time.",
-        )),
+        FillAnswer::Denied => {
+            refused(Kind::BrowserDenied);
+            Err(BrowserError::new(
+                ErrorCode::Denied,
+                "Filling was denied in HideOS.",
+            ))
+        }
+        FillAnswer::Timeout => {
+            refused(Kind::BrowserTimedOut);
+            Err(BrowserError::new(
+                ErrorCode::Timeout,
+                "Nobody answered in HideOS in time.",
+            ))
+        }
         FillAnswer::Busy => Err(BrowserError::new(
             ErrorCode::Denied,
             "Too many fill requests are waiting in HideOS. Answer those first.",
@@ -851,6 +889,10 @@ impl Backend for TauriBackend<'_> {
     fn show_main(&self) {
         palette::show_main_window(self.app);
     }
+
+    fn record(&self, event: Event) {
+        self.state.activity.record(event);
+    }
 }
 
 /// `Request::Browser` from the agent pipe.
@@ -972,10 +1014,21 @@ pub fn browser_paired(state: State<'_, AppState>) -> CmdResult<Vec<PairedBrowser
 #[tauri::command]
 pub fn browser_revoke(state: State<'_, AppState>, id: Uuid) -> CmdResult<()> {
     state.touch();
-    pairings_of(&state)?
+    let pairings = pairings_of(&state)?;
+    let name = pairings
+        .list()
+        .ok()
+        .and_then(|list| list.into_iter().find(|b| b.id == id))
+        .map(|b| b.name);
+    let removed = pairings
         .remove(id)
-        .map(drop)
-        .map_err(|e| CommandError::Failed(format!("Couldn't revoke the browser: {e}")))
+        .map_err(|e| CommandError::Failed(format!("Couldn't revoke the browser: {e}")))?;
+    if removed {
+        state
+            .activity
+            .record(Event::new(Kind::BrowserRemoved).who(name.as_deref().unwrap_or_default()));
+    }
+    Ok(())
 }
 
 /// Makes a paired browser ask again before filling on any site.
@@ -1106,6 +1159,7 @@ mod tests {
         writes: Cell<usize>,
         shown: Cell<bool>,
         cancelled: RefCell<Vec<(String, String)>>,
+        events: RefCell<Vec<Event>>,
     }
 
     impl TestApp {
@@ -1138,6 +1192,7 @@ mod tests {
                 writes: Cell::new(0),
                 shown: Cell::new(false),
                 cancelled: RefCell::new(Vec::new()),
+                events: RefCell::new(Vec::new()),
             }
         }
 
@@ -1281,6 +1336,17 @@ mod tests {
         }
         fn show_main(&self) {
             self.shown.set(true);
+        }
+
+        fn record(&self, event: Event) {
+            self.events.borrow_mut().push(event);
+        }
+    }
+
+    impl TestApp {
+        /// The kinds recorded so far, and forgets them.
+        fn recorded(&self) -> Vec<Kind> {
+            self.events.take().iter().map(|e| e.kind).collect()
         }
     }
 
@@ -1635,10 +1701,19 @@ mod tests {
             app.err(Some(&token), fill_op("https://github.com/", gh)),
             ErrorCode::Denied
         );
+        assert_eq!(
+            app.recorded(),
+            [
+                Kind::BrowserPaired,
+                Kind::BrowserDenied,
+                Kind::BrowserTimedOut
+            ]
+        );
 
         // Once: filled, and asked again next time.
         app.fill_answer.set(FillAnswer::Once);
         fill(&app, &token, "https://github.com/", gh);
+        assert_eq!(app.recorded(), [Kind::BrowserFilled]);
         let asked = app.fills_asked.borrow().len();
         fill(&app, &token, "https://github.com/", gh);
         assert_eq!(app.fills_asked.borrow().len(), asked + 1);

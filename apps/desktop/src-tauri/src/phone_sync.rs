@@ -250,7 +250,9 @@ mod mobile {
         sync_notice, unhex, with_local_key,
     };
     use crate::{
-        AppState, blocking,
+        AppState,
+        activity::{self, Event, Kind, Opened},
+        blocking,
         dto::{CmdResult, CommandError},
     };
 
@@ -791,6 +793,9 @@ mod mobile {
                 paired.last_error = None;
                 paired.removed = false;
                 phone.failures.store(0, Ordering::SeqCst);
+                if let Some(event) = Event::synced(&report.peer_name, &report.merge) {
+                    state.activity.record(event);
+                }
                 if report.changed {
                     let (removed, replaced) =
                         (report.merge.entries_removed, report.merge.entries_replaced);
@@ -913,6 +918,11 @@ mod mobile {
                 mac: None,
             };
             let count = replica.entries.len();
+            state.activity.record(
+                Event::new(Kind::DevicePaired)
+                    .who(&paired.desktop.name)
+                    .count(count),
+            );
             let needs_password = !has_vault;
             if needs_password {
                 *guard(&state.phone.received) = Some(Received {
@@ -996,7 +1006,7 @@ mod mobile {
             write_paired(&app, &paired)?;
             *guard(&state.phone.public_key) = Some(*keys.public());
             crate::pin::password_verified(&app, &vault.vault_key_bytes());
-            crate::set_unlocked(&app, vault);
+            crate::set_unlocked(&app, vault, Opened::Created);
             Ok(())
         })
         .await
@@ -1034,6 +1044,12 @@ mod mobile {
     #[tauri::command]
     pub async fn phone_unpair(app: AppHandle) -> CmdResult<()> {
         blocking(move || {
+            if let Some(paired) = read_paired(&app) {
+                activity::record(
+                    &app,
+                    Event::new(Kind::DeviceRemoved).who(&paired.desktop.name),
+                );
+            }
             forget_pairing(&app);
             announce(&app);
             Ok(())

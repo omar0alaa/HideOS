@@ -18,11 +18,14 @@
     onOpen,
     onError,
     onEntriesChanged,
+    onShowActivity,
   }: {
     entries: EntrySummary[];
     onOpen: (id: string) => void;
     onError: (e: unknown) => void;
     onEntriesChanged: () => void;
+    /** The activity log; on phones this is the way there. */
+    onShowActivity?: () => void;
   } = $props();
 
   let report = $state<HealthReport | null>(null);
@@ -152,6 +155,17 @@
       </div>
       <button class="btn small" onclick={load}><Icon name="refresh" size={13} /> Refresh</button>
     </div>
+
+    {#if onShowActivity}
+      <button class="glass activity-link" onclick={onShowActivity}>
+        <span class="tile raised round card-icon"><Icon name="activity" size={15} /></span>
+        <span class="link-text">
+          <strong>Activity</strong>
+          <span>What took a secret and when, and every unlock and wrong try</span>
+        </span>
+        <Icon name="chevron-right" size={16} />
+      </button>
+    {/if}
 
     {#if report}
       {#if report.expired.length}
@@ -283,8 +297,35 @@
     gap: 18px;
   }
   .head,
+  .activity-link,
   .online {
     grid-column: 1 / -1;
+  }
+  .activity-link {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 14px 18px;
+    color: var(--muted);
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--speed) var(--ease);
+  }
+  .activity-link:hover {
+    background: var(--surface-2);
+  }
+  .link-text {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 1px;
+    font-size: 12.5px;
+  }
+  .link-text strong {
+    color: var(--text);
+    font-size: 14.5px;
+    font-weight: 650;
   }
   .head {
     display: flex;

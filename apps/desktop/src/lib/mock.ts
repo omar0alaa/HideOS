@@ -10,6 +10,7 @@ import type {
   PasswordOptions,
   ProfileInput,
 } from "./api";
+import type { ActivityEvent, ActivityFilter } from "./api";
 
 interface MockEntry extends Omit<EntryDetail, "fields"> {
   secret: string;
@@ -579,6 +580,9 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "backups_list":
     case "backups_restore":
       return mockTrash(cmd, args, needUnlocked);
+    case "activity_list":
+    case "activity_clear":
+      return mockActivity(cmd, args, needUnlocked);
     default:
       throw new Error(`mock: unknown command ${cmd}`);
   }
@@ -1274,3 +1278,60 @@ async function mockAutoType(cmd: string, args: Record<string, unknown>, needUnlo
   }
 }
 // --- end Auto-type ---
+// --- Activity log ---
+// A few days of what a busy vault sees. `?noactivity` starts with an empty log.
+const minute = 60_000;
+const ago = (minutes: number) => new Date(Date.now() - minutes * minute).toISOString();
+const HIDE_EXE = "C:\\Users\\you\\.cargo\\bin\\hide.exe";
+let activityLog: ActivityEvent[] = mockParams.has("noactivity")
+  ? []
+  : (
+      [
+        { at: ago(2), kind: "browser_filled", who: "Chrome", what: "GitHub login", site: "github.com" },
+        { at: ago(9), kind: "cli_read", who: HIDE_EXE, what: "OpenAI", count: 1, approval: "session" },
+        { at: ago(9.5), kind: "cli_read", who: HIDE_EXE, what: "profile \u201cdev\u201d", count: 4, approval: "once" },
+        { at: ago(31), kind: "synced", who: "Pixel 9", sync: { received: 2, sent: 1, removed: 0 } },
+        { at: ago(48), kind: "browser_saved", who: "Edge", what: "Bank", site: "bank.example.com" },
+        { at: ago(50), kind: "cli_denied", who: HIDE_EXE, what: "AWS root 2FA", count: 1 },
+        { at: ago(52), kind: "browser_denied", who: "Chrome", what: "Work email", site: "mail.example.com" },
+        { at: ago(55), kind: "unlocked", method: "pin" },
+        { at: ago(57), kind: "wrong_pin", repeats: 3 },
+        { at: ago(140), kind: "auto_locked" },
+        { at: ago(150), kind: "cli_timed_out", who: "C:\\Program Files\\nodejs\\node.exe", what: "Claude API", count: 1 },
+        { at: ago(190), kind: "unlocked", method: "hello" },
+        { at: ago(60 * 22), kind: "export_backup", count: 15 },
+        { at: ago(60 * 23), kind: "autofill_filled", who: "Instagram", what: "Personal email" },
+        { at: ago(60 * 23.2), kind: "autofill_offered", site: "github.com", count: 2 },
+        { at: ago(60 * 24), kind: "browser_locked", repeats: 2 },
+        { at: ago(60 * 25), kind: "wrong_password" },
+        { at: ago(60 * 26), kind: "unlocked", method: "password" },
+        { at: ago(60 * 50), kind: "export_plain", what: "Google Password Manager CSV", count: 9 },
+        { at: ago(60 * 51), kind: "device_paired", who: "Pixel 9", count: 15 },
+        { at: ago(60 * 52), kind: "browser_paired", who: "Edge" },
+        { at: ago(60 * 53), kind: "pin_on" },
+        { at: ago(60 * 75), kind: "password_changed" },
+        { at: ago(60 * 76), kind: "browser_removed", who: "Firefox" },
+        { at: ago(60 * 77), kind: "unlocked", method: "password" },
+      ] as (Omit<ActivityEvent, "repeats"> & { repeats?: number })[]
+    ).map((e) => ({ repeats: 1, ...e }));
+
+async function mockActivity(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  needUnlocked();
+  switch (cmd) {
+    case "activity_list": {
+      const { kinds = [], text } = (args.filter ?? {}) as ActivityFilter;
+      const needle = (text ?? "").trim().toLowerCase();
+      return activityLog.filter(
+        (e) =>
+          (!kinds.length || kinds.includes(e.kind)) &&
+          (!needle || [e.who, e.what, e.site].some((s) => s?.toLowerCase().includes(needle))),
+      );
+    }
+    case "activity_clear":
+      await sleep(400);
+      if (args.password !== master) return fail("wrongPassword", "wrong master password");
+      activityLog = [{ at: new Date().toISOString(), kind: "log_cleared", repeats: 1 }];
+      return;
+  }
+}
+// --- end Activity log ---

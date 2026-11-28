@@ -1,6 +1,7 @@
 // Desktop only: the CLI agent and browser native host (named pipes), Windows
 // Hello, the PC's sync hub, the tray and the quick-search window. The Android
 // build has fingerprint unlock and the phone's sync client instead.
+mod activity;
 #[cfg(desktop)]
 mod agent;
 mod autofill;
@@ -36,6 +37,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::activity::{Event, Method};
 use crate::dto::CustomFieldInput;
 use hide_core::{
     CustomField, Entry, EntryKind, KdfParams, PassphraseOptions, PasswordOptions, SecretString,
@@ -134,8 +136,8 @@ impl shared::Hooks for TauriHooks {
 }
 
 /// Makes `vault` the open vault after any kind of unlock.
-pub(crate) fn set_unlocked(app: &AppHandle, vault: Vault) {
-    app.state::<AppState>().set_unlocked(vault);
+pub(crate) fn set_unlocked(app: &AppHandle, vault: Vault, how: activity::Opened) {
+    app.state::<AppState>().set_unlocked(vault, how);
 }
 
 /// Runs blocking work (Argon2 takes a few hundred ms) off the main thread.
@@ -202,12 +204,13 @@ async fn create_vault(app: AppHandle, password: String) -> CmdResult<()> {
     check_new_password(&password)?;
     blocking(move || {
         let state = app.state::<AppState>();
-        let vault = Vault::create(&state.path, &password, KdfParams::default())?;
+        let mut vault = Vault::create(&state.path, &password, KdfParams::default())?;
         // A new vault has a new key, so an old PIN wrap at this path is dropped.
         pin::password_verified(&app, &vault.vault_key_bytes());
         // A pairing made for an earlier vault can't sync this one.
         #[cfg(mobile)]
         phone_sync::forget_pairing(&app);
+        state.open_activity(&mut vault, activity::Opened::Created);
         let mut session = state.session();
         session.vault = Some(vault);
         session.last_activity = Instant::now();
@@ -221,10 +224,16 @@ async fn unlock(app: AppHandle, password: String) -> CmdResult<()> {
     let password = Zeroizing::new(password);
     blocking(move || {
         let state = app.state::<AppState>();
-        let vault = Vault::open(&state.path, &password)?;
+        let vault = Vault::open(&state.path, &password).inspect_err(|e| {
+            if matches!(e, hide_core::Error::WrongPassword) {
+                state
+                    .activity
+                    .record(Event::new(activity::Kind::WrongPassword));
+            }
+        })?;
         // Restarts the PIN's 3-day window.
         pin::password_verified(&app, &vault.vault_key_bytes());
-        set_unlocked(&app, vault);
+        set_unlocked(&app, vault, activity::Opened::Unlocked(Method::Password));
         Ok(())
     })
     .await
@@ -261,6 +270,7 @@ async fn change_master_password(app: AppHandle, current: String, new: String) ->
         hello::turn_off(&app);
         #[cfg(mobile)]
         fingerprint::turn_off(&app);
+        activity::record(&app, Event::new(activity::Kind::PasswordChanged));
         Ok(())
     })
     .await
@@ -596,6 +606,9 @@ fn lock_if_idle(app: &AppHandle) -> bool {
     if !state.is_idle() {
         return false;
     }
+    state
+        .activity
+        .record(Event::new(activity::Kind::AutoLocked));
     state.lock_all();
     let _ = app.emit("vault-locked", "idle");
     true
@@ -777,6 +790,8 @@ pub fn run() {
             generate_password,
             generate_passphrase,
             platform_info,
+            activity::activity_list,
+            activity::activity_clear,
             #[cfg(desktop)]
             agent::agent_requests,
             #[cfg(desktop)]

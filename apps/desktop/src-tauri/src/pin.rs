@@ -44,7 +44,9 @@ use windows::{
 use zeroize::Zeroizing;
 
 use crate::{
-    AppState, blocking,
+    AppState,
+    activity::{self, Event, Kind, Method, Opened},
+    blocking,
     dto::{CmdResult, CommandError},
     shared::Shared,
 };
@@ -1099,6 +1101,7 @@ pub async fn pin_enable(app: AppHandle, state: State<'_, AppState>, pin: String)
         crate::hello::turn_off(&app);
         #[cfg(mobile)]
         crate::fingerprint::turn_off(&app);
+        activity::record(&app, Event::new(Kind::PinOn));
         Ok(())
     })
     .await
@@ -1115,6 +1118,7 @@ pub(crate) fn turn_off(app: &AppHandle) {
 pub async fn pin_disable(app: AppHandle) -> CmdResult<()> {
     blocking(move || {
         turn_off(&app);
+        activity::record(&app, Event::new(Kind::PinOff));
         Ok(())
     })
     .await
@@ -1125,7 +1129,7 @@ pub async fn pin_unlock(app: AppHandle, pin: String) -> CmdResult<()> {
     let pin = Zeroizing::new(pin);
     blocking(move || {
         let vault = unlock_with(&app.state::<AppState>(), &protector(&app), &pin)?;
-        crate::set_unlocked(&app, vault);
+        crate::set_unlocked(&app, vault, Opened::Unlocked(Method::Pin));
         Ok(())
     })
     .await
@@ -1160,6 +1164,7 @@ pub(crate) fn unlock_with(
     let key = match outcome {
         Ok(Attempt::Unlocked(key)) => key,
         Ok(Attempt::Wrong { left }) => {
+            shared.activity.record(Event::new(Kind::WrongPin));
             return Err(CommandError::Invalid(if left == 1 {
                 "Wrong PIN. 1 try left before your master password is required.".into()
             } else {
@@ -1168,6 +1173,8 @@ pub(crate) fn unlock_with(
         }
         Ok(Attempt::LockedOut) => {
             remove_blob_at(&file);
+            shared.activity.record(Event::new(Kind::WrongPin));
+            shared.activity.record(Event::new(Kind::PinOff));
             return Err(CommandError::Invalid(format!(
                 "{MAX_ATTEMPTS} wrong PINs in a row, so PIN unlock was turned off. Use your master password, then set a new PIN in Settings."
             )));
