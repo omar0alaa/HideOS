@@ -143,6 +143,14 @@ pub struct MergeReport {
     pub conflicts: usize,
     /// Profiles renamed because each side had a different one with the same name.
     pub renamed_profiles: usize,
+    /// Local entries removed because the other side deleted them (`deleted`
+    /// counts profiles too). Worth telling the user about.
+    #[serde(default)]
+    pub entries_removed: usize,
+    /// Local entries whose content the other side's version replaced (an
+    /// older value may be in the entry's history). Worth telling the user about.
+    #[serde(default)]
+    pub entries_replaced: usize,
 }
 
 impl MergeReport {
@@ -168,12 +176,14 @@ pub fn merge(
         (a, b) => a.or(b),
     };
     let mut conflicts = 0;
+    let mut entries_replaced = 0;
     let (mut entries, mut deleted_entries) = merge_records(
         &local.entries,
         &local.deleted_entries,
         &remote.entries,
         &remote.deleted_entries,
         &mut conflicts,
+        &mut entries_replaced,
     );
     let (mut profiles, mut deleted_profiles) = merge_records(
         &local.profiles,
@@ -181,6 +191,7 @@ pub fn merge(
         &remote.profiles,
         &remote.deleted_profiles,
         &mut conflicts,
+        &mut 0,
     );
 
     entries.sort_by_key(|e| (e.created, e.id));
@@ -217,6 +228,8 @@ pub fn merge(
         deleted: gone(&local.entries, &merged.entries) + gone(&local.profiles, &merged.profiles),
         conflicts,
         renamed_profiles,
+        entries_removed: gone(&local.entries, &merged.entries),
+        entries_replaced,
     };
     Ok((merged, report))
 }
@@ -228,6 +241,10 @@ trait Record: Clone + PartialEq + Serialize {
     fn set_rev(&mut self, rev: u64);
     /// The winner, with whatever of the loser must survive folded in.
     fn combine(winner: &Self, loser: &Self) -> Self;
+    /// Equal but for local usage stats, which a merge only takes the later of.
+    fn same_content(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 impl Record for Entry {
@@ -242,6 +259,12 @@ impl Record for Entry {
     }
     fn set_rev(&mut self, rev: u64) {
         self.rev = rev;
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        a.last_used = other.last_used;
+        a == *other
     }
 
     fn combine(w: &Self, l: &Self) -> Self {
@@ -307,23 +330,21 @@ fn newer<T: Record>(a: &T, b: &T) -> Ordering {
         .then_with(|| record_hash(a).cmp(&record_hash(b)))
 }
 
-fn merge_pair<T: Record>(a: &T, b: &T, conflicts: &mut usize) -> T {
+/// Merges `a` (local) and `b` (remote); also returns whether `b` won.
+fn merge_pair<T: Record>(a: &T, b: &T, conflicts: &mut usize) -> (T, bool) {
     if a == b {
-        return a.clone();
+        return (a.clone(), false);
     }
     if a.rev() == b.rev() {
         *conflicts += 1;
     }
-    let (w, l) = if newer(a, b) == Ordering::Greater {
-        (a, b)
-    } else {
-        (b, a)
-    };
+    let remote_won = newer(a, b) != Ordering::Greater;
+    let (w, l) = if remote_won { (b, a) } else { (a, b) };
     let mut m = T::combine(w, l);
     if m != *w && m != *l {
         m.set_rev(w.rev().max(l.rev()).saturating_add(1));
     }
-    m
+    (m, remote_won)
 }
 
 /// The later deletion: higher rev, then later `updated`, then later `deleted_at`.
@@ -337,12 +358,14 @@ fn survives<T: Record>(record: &T, t: &Tombstone) -> bool {
     record.rev() > t.rev || (record.rev() == t.rev && record.updated() != t.updated)
 }
 
+/// `replaced` counts local records whose content the remote version replaced.
 fn merge_records<T: Record>(
     local: &[T],
     local_dead: &[Tombstone],
     remote: &[T],
     remote_dead: &[Tombstone],
     conflicts: &mut usize,
+    replaced: &mut usize,
 ) -> (Vec<T>, Vec<Tombstone>) {
     fn index<X>(items: &[X], id: impl Fn(&X) -> Uuid) -> BTreeMap<Uuid, &X> {
         // On a duplicate id the first one counts; a vault never has duplicates.
@@ -369,13 +392,23 @@ fn merge_records<T: Record>(
             (Some(a), Some(b)) => Some(later_tombstone(a, b)),
             (a, b) => a.or(b).copied(),
         };
+        let mut remote_won = false;
         let record = match (la.get(&id), ra.get(&id)) {
-            (Some(a), Some(b)) => Some(merge_pair(*a, *b, conflicts)),
+            (Some(a), Some(b)) => {
+                let (m, won) = merge_pair(*a, *b, conflicts);
+                remote_won = won;
+                Some(m)
+            }
             (a, b) => a.or(b).map(|r| (*r).clone()),
         };
         match (record, tomb) {
             (Some(r), Some(t)) if !survives(&r, t) => dead.push(t.clone()),
-            (Some(r), _) => live.push(r),
+            (Some(r), _) => {
+                if remote_won && la.get(&id).is_some_and(|l| !l.same_content(&r)) {
+                    *replaced += 1;
+                }
+                live.push(r);
+            }
             (None, Some(t)) => dead.push(t.clone()),
             (None, None) => {}
         }
@@ -447,6 +480,76 @@ mod tests {
         assert_eq!(truncate("abc", 2), "ab");
         assert_eq!(truncate("é", 1), "");
         assert_eq!(truncate("ab", 10), "ab");
+    }
+
+    fn login(secret: &str, rev: u64) -> Entry {
+        let mut e = Entry::password("Site", "me", secret);
+        e.id = Uuid::from_u128(7);
+        e.rev = rev;
+        e
+    }
+
+    #[test]
+    fn the_report_counts_what_the_other_side_removed_or_replaced() {
+        let kept = Entry::note("Kept", "1");
+        let gone = Entry::note("Gone", "2");
+        let mine = login("old", 1);
+        let local = Replica {
+            entries: vec![kept.clone(), gone.clone(), mine.clone()],
+            ..Default::default()
+        };
+        let mut theirs = mine.clone();
+        theirs.rev = 2;
+        if let crate::EntryKind::Password { password, .. } = &mut theirs.kind {
+            *password = "new".into();
+        }
+        let remote = Replica {
+            entries: vec![kept.clone(), theirs],
+            deleted_entries: vec![Tombstone::of_entry(&gone, Utc::now())],
+            ..Default::default()
+        };
+        let (_, report) = merge(&local, &remote, MergeOptions::default()).unwrap();
+        assert_eq!((report.entries_removed, report.entries_replaced), (1, 1));
+        assert_eq!(report.deleted, 1);
+
+        // Seen from the other side, nothing of its own was removed or replaced.
+        let (_, report) = merge(&remote, &local, MergeOptions::default()).unwrap();
+        assert_eq!((report.entries_removed, report.entries_replaced), (0, 0));
+
+        // Only `last_used` differs: nothing was replaced.
+        let mut used = mine.clone();
+        used.last_used = Some(Utc::now());
+        let (_, report) = merge(
+            &Replica {
+                entries: vec![mine.clone()],
+                ..Default::default()
+            },
+            &Replica {
+                entries: vec![used],
+                ..Default::default()
+            },
+            MergeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.entries_replaced, 0);
+
+        // A conflict the local side wins keeps its value: not replaced either.
+        let mut rival = mine.clone();
+        rival.rev = 0;
+        let (merged, report) = merge(
+            &Replica {
+                entries: vec![mine.clone()],
+                ..Default::default()
+            },
+            &Replica {
+                entries: vec![rival],
+                ..Default::default()
+            },
+            MergeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(merged.entries[0].primary_secret().expose(), "old");
+        assert_eq!(report.entries_replaced, 0);
     }
 
     #[test]

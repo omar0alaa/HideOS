@@ -764,7 +764,8 @@ async function mockBrowser(cmd: string, args: Record<string, unknown>): Promise<
 // --- Sync with phones ---
 // `?devicepair` shows a phone asking to pair a moment after load;
 // `__hideosMock.devicePair()` shows another and `__hideosMock.phoneSynced()`
-// fires a sync event. `?syncon` starts with sync on.
+// fires a sync event (one that removed entries). `?syncon` starts with sync
+// on; `?untrusted` adds a phone that was added outside HideOS.
 let syncEnabled = mockParams.has("syncon") || mockParams.has("devicepair");
 let syncPort = 48217;
 let pendingDevicePair: {
@@ -777,8 +778,10 @@ let pendingDevicePair: {
 let nextDevicePair = 1;
 const desktopWords = ["glade", "spout", "ivory", "mango"];
 const pairedDevices = [
-  { id: crypto.randomUUID(), name: "Pixel 9", fingerprint: "acorn frisk tulip zoom", pairedAt: iso(-20), lastSyncAt: iso(-0.01) as string | null, lastAddress: "192.168.1.41:51022" as string | null },
+  { id: crypto.randomUUID(), name: "Pixel 9", fingerprint: "acorn frisk tulip zoom", pairedAt: iso(-20), lastSyncAt: iso(-0.01) as string | null, lastAddress: "192.168.1.41:51022" as string | null, trusted: true },
 ];
+if (mockParams.has("untrusted"))
+  pairedDevices.push({ id: crypto.randomUUID(), name: "Galaxy S24", fingerprint: "quilt rover snack ember", pairedAt: iso(-1), lastSyncAt: null, lastAddress: null, trusted: false });
 
 function mockSyncStatus() {
   return {
@@ -819,7 +822,16 @@ function mockDevicePair(name = "Pixel 9") {
 }
 const mockGlobal = (globalThis as unknown as Record<string, Record<string, unknown>>).__hideosMock;
 mockGlobal.devicePair = mockDevicePair;
-mockGlobal.phoneSynced = () => emit("vault-synced", { device: "Pixel 9", changed: true, received: 1, deleted: 0 });
+mockGlobal.phoneSynced = () =>
+  emit("vault-synced", {
+    device: "Pixel 9",
+    changed: true,
+    received: 1,
+    deleted: 2,
+    removed: 2,
+    replaced: 1,
+    notice: "Sync with Pixel 9 removed 2 entries and changed 1. A copy from before the sync is kept with your backups.",
+  });
 if (mockParams.has("devicepair")) setTimeout(() => mockDevicePair(), 700);
 
 async function mockSync(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
@@ -865,6 +877,7 @@ async function mockSync(cmd: string, args: Record<string, unknown>, needUnlocked
           pairedAt: new Date().toISOString(),
           lastSyncAt: new Date().toISOString(),
           lastAddress: `${pendingDevicePair.address}:50311`,
+          trusted: true,
         });
       emit("device-pair-done", pendingDevicePair.requestId);
       pendingDevicePair = null;
@@ -875,6 +888,7 @@ async function mockSync(cmd: string, args: Record<string, unknown>, needUnlocked
     case "sync_device_rename": {
       const d = pairedDevices.find((x) => x.id === args.id);
       if (!d) return fail("invalid", "That phone is no longer paired.");
+      if (!d.trusted) return fail("invalid", "This phone isn't trusted. Remove it and pair it again.");
       d.name = String(args.name).trim();
       return;
     }
@@ -892,6 +906,7 @@ async function mockSync(cmd: string, args: Record<string, unknown>, needUnlocked
 // fingerprint enrolled), `?fpinvalid` (a fingerprint was added since it was set
 // up). Sync with the PC: `?paired` starts paired with OMAR-PC, `?syncremoved`
 // paired but removed on the PC, `?syncerror` with a failed last sync,
+// `?syncuntrusted` with a pairing record changed outside HideOS,
 // `?pairdeny` makes the PC answer Deny. `?novault` (above) has no vault yet, so
 // pairing asks for a master password. `__hideosMock.phoneSync()` fires an
 // automatic sync.
@@ -903,13 +918,18 @@ let fpSince = Date.now();
 const PC_WORDS = ["acorn", "bison", "cider", "delta"];
 const PHONE_WORDS = ["ember", "fjord", "glade", "harbor"];
 const phone = {
-  paired: mockParams.has("paired") || mockParams.has("syncremoved") || mockParams.has("syncerror"),
+  paired:
+    mockParams.has("paired") ||
+    mockParams.has("syncremoved") ||
+    mockParams.has("syncerror") ||
+    mockParams.has("syncuntrusted"),
   address: "192.168.1.23:48217" as string | null,
   lastSyncAt: iso(-2 / 1440) as string | null,
   lastError: mockParams.has("syncerror")
     ? "Couldn't reach OMAR-PC. Make sure it's on the same Wi-Fi and HideOS is running."
     : (null as string | null),
   removed: mockParams.has("syncremoved"),
+  untrusted: mockParams.has("syncuntrusted"),
   syncing: false,
 };
 /** A vault received from the PC, waiting for `phone_pair_finish`. */
@@ -926,6 +946,7 @@ function phoneStatus() {
     lastSyncAt: phone.paired ? phone.lastSyncAt : null,
     lastError: phone.paired ? phone.lastError : null,
     removed: phone.paired && phone.removed,
+    untrusted: phone.paired && phone.untrusted,
     syncing: phone.syncing,
   };
 }
@@ -940,7 +961,8 @@ async function phoneSync() {
     phone.lastError = null;
   }
   emit("phone-sync-status", phoneStatus());
-  if (!phone.removed) emit("vault-synced", { device: "OMAR-PC", changed: false, received: 0, deleted: 0 });
+  if (!phone.removed)
+    emit("vault-synced", { device: "OMAR-PC", changed: false, received: 0, deleted: 0, removed: 0, replaced: 0, notice: null });
 }
 mockGlobal.phoneSync = phoneSync;
 
@@ -1034,7 +1056,7 @@ async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnloc
         return { desktopName: p.desktopName, received, needsPassword: true, syncError: null };
       }
       needUnlocked();
-      Object.assign(phone, { paired: true, address: p.address, lastSyncAt: new Date().toISOString(), lastError: null, removed: false });
+      Object.assign(phone, { paired: true, address: p.address, lastSyncAt: new Date().toISOString(), lastError: null, removed: false, untrusted: false });
       emit("phone-sync-status", phoneStatus());
       return { desktopName: p.desktopName, received: entries.length, needsPassword: false, syncError: null };
     }
@@ -1047,7 +1069,7 @@ async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnloc
       master = String(args.password);
       mockPinPasswordVerified();
       received = null;
-      Object.assign(phone, { paired: true, lastSyncAt: new Date().toISOString(), lastError: null, removed: false });
+      Object.assign(phone, { paired: true, lastSyncAt: new Date().toISOString(), lastError: null, removed: false, untrusted: false });
       emit("phone-sync-status", phoneStatus());
       return;
     case "phone_pair_abandon":
@@ -1055,12 +1077,15 @@ async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnloc
       return;
     case "phone_sync_now":
       if (!phone.paired) return fail("invalid", "This phone isn't paired with a PC.");
+      if (phone.untrusted)
+        return fail("invalid", "The pairing with your PC was changed outside HideOS, so it isn't used. Remove the pairing and pair again.");
       await phoneSync();
       if (phone.removed) return fail("failed", "This phone was removed from HideOS on your PC. Pair again.");
       return phoneStatus();
     case "phone_unpair":
       phone.paired = false;
       phone.removed = false;
+      phone.untrusted = false;
       emit("phone-sync-status", phoneStatus());
       return;
     case "phone_set_address": {

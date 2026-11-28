@@ -7,6 +7,11 @@
 //! `S` sync), which picks the handshake. It's also the Noise prologue, so
 //! changing it breaks the handshake. Nothing else is ever sent in the clear.
 //!
+//! A PC whose vault is locked can't complete a handshake (its static key is
+//! sealed under the vault). It answers the phone's first handshake message
+//! with an empty frame instead, which no handshake message ever is, and hangs
+//! up: the phone says the PC is locked rather than that it was removed.
+//!
 //! An application message is split into chunks that each fit one transport
 //! message: `[u32 BE chunk number from 0][u8 1 = last chunk, 0 = more][data]`.
 //! The transport's nonces already reject reordered, dropped and replayed
@@ -100,15 +105,20 @@ pub(crate) fn hung_up(e: &io::Error) -> bool {
     )
 }
 
-/// Reads the server's handshake reply; a hang-up means it refused us.
+/// Reads the server's handshake reply; a hang-up means it refused us, an
+/// empty frame that its vault is locked.
 fn read_reply(stream: &mut impl Read) -> Result<Vec<u8>, SyncError> {
-    read_frame(stream).map_err(|e| {
-        if hung_up(&e) {
-            SyncError::Rejected
-        } else {
-            SyncError::Io(e)
-        }
-    })
+    match read_frame(stream) {
+        Ok(reply) if reply.is_empty() => Err(SyncError::Locked),
+        Ok(reply) => Ok(reply),
+        Err(e) if hung_up(&e) => Err(SyncError::Rejected),
+        Err(e) => Err(SyncError::Io(e)),
+    }
+}
+
+/// The PC's answer while locked, in place of its handshake reply.
+pub(crate) fn write_locked(w: &mut impl Write) -> io::Result<()> {
+    write_frame(w, &[])
 }
 
 fn builder<'a>(pattern: &str) -> snow::Builder<'a> {
@@ -142,6 +152,10 @@ impl<S: Read + Write> Channel<S> {
 
     pub fn stream(&self) -> &S {
         &self.stream
+    }
+
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
     }
 
     /// Sends one application message, in as many chunks as it needs.

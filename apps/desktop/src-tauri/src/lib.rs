@@ -103,6 +103,12 @@ struct TauriHooks(AppHandle);
 
 impl shared::Hooks for TauriHooks {
     fn unlocked(&self) {
+        // First, before anything else can give the vault a local secret:
+        // sync adopts its files from 0.9.0 on the first unlock without one.
+        #[cfg(desktop)]
+        sync::unlocked(&self.0);
+        #[cfg(mobile)]
+        phone_sync::unlocked(&self.0);
         security::remind(&self.0);
         // Opening the app on the phone syncs with the PC.
         #[cfg(mobile)]

@@ -9,18 +9,160 @@
 //! else and never need the master password on the wire.
 //!
 //! Outside the vault, in the app's private data folder: `sync-key.json`, this
-//! phone's static Noise key wrapped by an Android Keystore key, and
-//! `paired-desktop.json`, the PC's public key, name and last address.
+//! phone's static Noise key sealed under the vault's local key and then
+//! wrapped by an Android Keystore key, so it's usable only while the vault is
+//! unlocked; and `paired-desktop.json`, the PC's public key, name and last
+//! address, with an HMAC under the vault's local key over the PC's key and
+//! the pairing date, so nothing else can point this phone at another PC.
+//! Files from 0.9.0 are adopted on the first unlock of a vault that has no
+//! local secret yet ([`unlocked`]).
 //!
-//! [`adopt`] and [`describe`] are plain functions, tested on every platform.
+//! The plain functions up here are tested on every platform, and the sealing
+//! and local-key helpers are shared with the PC side (`sync.rs`).
 
 #![cfg_attr(desktop, allow(dead_code))]
 
 use hide_core::{
     Replica,
+    crypto::{self, Key},
     merge::{self, MergeOptions},
 };
-use hide_sync::SyncError;
+use hide_sync::{PairedDesktop, PublicKey, StaticKeypair, SyncError};
+
+use crate::{
+    AppState,
+    dto::{CmdResult, CommandError},
+};
+
+/// Contexts for [`hide_core::Vault::local_key`], one per use.
+pub(crate) const IDENTITY_CONTEXT: &[u8] = b"hideos sync identity";
+pub(crate) const PAIRED_DESKTOP_CONTEXT: &[u8] = b"hideos sync paired desktop";
+/// Associated data of a sealed sync key, with its public key after it.
+const IDENTITY_AAD: &[u8] = b"hideos-sync-identity-v2/";
+/// Bound into the paired PC record's HMAC.
+const PAIRED_DESKTOP_LABEL: &str = "hideos paired desktop v2";
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// This device's sync key sealed under the vault's local key: a nonce, then
+/// the ciphertext. The keystore wrap (DPAPI, Android Keystore) goes around it.
+pub(crate) fn seal_identity(local: &Key, keys: &StaticKeypair) -> CmdResult<Vec<u8>> {
+    let nonce: [u8; crypto::NONCE_LEN] = crypto::random_array()?;
+    let aad = [IDENTITY_AAD, keys.public().as_bytes()].concat();
+    let sealed = crypto::seal(local, &nonce, &aad, keys.private_bytes().as_slice())?;
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+/// The key [`seal_identity`] sealed, if `local` opens it and it's `public`'s.
+pub(crate) fn open_identity(
+    local: &Key,
+    public: &PublicKey,
+    sealed: &[u8],
+) -> Option<StaticKeypair> {
+    let (nonce, ciphertext) = sealed.split_at_checked(crypto::NONCE_LEN)?;
+    let aad = [IDENTITY_AAD, public.as_bytes()].concat();
+    let plain = crypto::open(local, nonce.try_into().ok()?, &aad, ciphertext)?;
+    let keys = StaticKeypair::from_private(plain.as_slice().try_into().ok()?);
+    (keys.public() == public).then_some(keys)
+}
+
+fn paired_desktop_input(desktop: &PairedDesktop) -> Vec<u8> {
+    serde_json::to_vec(&(PAIRED_DESKTOP_LABEL, &desktop.public_key, desktop.paired_at))
+        .expect("serializes")
+}
+
+/// The HMAC kept with the paired PC: its key and when it was paired. Its name
+/// and address may change without one.
+pub(crate) fn paired_desktop_tag(local: &Key, desktop: &PairedDesktop) -> String {
+    hex(&crypto::mac(local, &paired_desktop_input(desktop)))
+}
+
+pub(crate) fn paired_desktop_trusted(
+    local: &Key,
+    desktop: &PairedDesktop,
+    tag: Option<&str>,
+) -> bool {
+    tag.and_then(unhex)
+        .is_some_and(|tag| crypto::mac_matches(local, &paired_desktop_input(desktop), &tag))
+}
+
+/// The open vault's local key for `context`; `None` while locked or before
+/// the vault has a local secret.
+pub(crate) fn local_key(state: &AppState, context: &[u8]) -> Option<Key> {
+    state.session().vault.as_ref()?.local_key(context)
+}
+
+/// Runs `f` with the open vault's local key for `context`, making the vault's
+/// local secret first if it has none (and saving it once `f` succeeded). `f`
+/// also learns whether the secret was just made: the first unlock of this
+/// vault since 0.9.1, when sync files from before are adopted as they are.
+/// Holds the session lock throughout.
+pub(crate) fn with_local_key<T>(
+    state: &AppState,
+    context: &[u8],
+    f: impl FnOnce(&Key, bool) -> CmdResult<T>,
+) -> CmdResult<T> {
+    let mut session = state.session();
+    let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
+    vault.refresh()?;
+    let first = vault.local_key(context).is_none();
+    let key = vault.ensure_local_key(context)?;
+    let out = f(&key, first);
+    if vault.is_dirty() {
+        // A new secret is kept only if `f` worked; else the next unlock tries again.
+        let saved = match &out {
+            Ok(_) => vault.save().map_err(CommandError::from),
+            Err(_) => Ok(()),
+        };
+        if out.is_err() || saved.is_err() {
+            let _ = vault.revert();
+        }
+        saved?;
+    }
+    out
+}
+
+/// What to tell the user after a sync that removed or replaced entries on
+/// this device, e.g. "Sync with Pixel 9 removed 3 entries. A copy from before
+/// the sync is kept with your backups." `None` if it did neither.
+pub(crate) fn sync_notice(device: &str, removed: usize, replaced: usize) -> Option<String> {
+    let entries = |n: usize| match n {
+        1 => "1 entry".to_owned(),
+        n => format!("{n} entries"),
+    };
+    let what = match (removed, replaced) {
+        (0, 0) => return None,
+        (r, 0) => format!("removed {}", entries(r)),
+        (0, c) => format!("changed {}", entries(c)),
+        (r, c) => format!("removed {} and changed {c}", entries(r)),
+    };
+    Some(format!(
+        "Sync with {device} {what}. A copy from before the sync is kept with your backups."
+    ))
+}
+
+/// Shows [`sync_notice`] as a system notification, best effort.
+pub(crate) fn notify_sync(app: &tauri::AppHandle, notice: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("HideOS sync")
+        .body(notice)
+        .show();
+}
 
 /// Pairing a phone that already has its own vault: keep both. The phone's
 /// vault takes the PC's id; items only the phone has are kept (and sent to
@@ -55,6 +197,12 @@ pub(crate) fn describe(e: &SyncError) -> (String, bool) {
                 .into(),
             false,
         ),
+        // A locked PC can't complete the handshake, so it answers "locked".
+        SyncError::Locked => (
+            "Your PC is locked or can't be reached right now. Unlock HideOS there and this phone syncs again by itself."
+                .into(),
+            false,
+        ),
         other => (other.to_string(), false),
     }
 }
@@ -77,7 +225,7 @@ mod mobile {
     };
 
     use chrono::{DateTime, Utc};
-    use hide_core::{KdfParams, Replica, Vault};
+    use hide_core::{KdfParams, Replica, Vault, crypto::Key};
     use hide_sync::{
         ClientOptions, MemoryStore, PairedDesktop, PairingUri, PublicKey, SERVICE_TYPE,
         StaticKeypair, StoreError, SyncError, SyncReport, SyncStore, TXT_KEY_HASH,
@@ -87,7 +235,11 @@ mod mobile {
     use tauri_plugin_hideos_keystore::{KeystoreExt, Purpose, Sealed};
     use zeroize::Zeroizing;
 
-    use super::{adopt, describe, retry_delay};
+    use super::{
+        IDENTITY_CONTEXT, PAIRED_DESKTOP_CONTEXT, adopt, describe, hex, local_key, notify_sync,
+        open_identity, paired_desktop_tag, paired_desktop_trusted, retry_delay, seal_identity,
+        sync_notice, unhex, with_local_key,
+    };
     use crate::{
         AppState, blocking,
         dto::{CmdResult, CommandError},
@@ -97,9 +249,15 @@ mod mobile {
     const CHANGE_DELAY: Duration = Duration::from_secs(3);
     /// How long to look for the PC over mDNS when its last address fails.
     const DISCOVERY_TIME: Duration = Duration::from_secs(4);
-    const KEY_FILE_VERSION: u32 = 1;
+    /// Sealed under the vault's local key inside the Keystore wrap.
+    const KEY_FILE_VERSION: u32 = 2;
+    /// 0.9.0: the Keystore wrap only. Read once, then sealed.
+    const LEGACY_KEY_FILE_VERSION: u32 = 1;
+    /// `paired-desktop.json` with its HMAC.
+    const PAIRED_FILE_VERSION: u32 = 2;
     /// The Keystore wrap's associated data, so the PIN's blob can't stand in.
     const KEY_CONTEXT: &[u8] = b"hideos-sync-static-key-v1";
+    const UNTRUSTED: &str = "The pairing with your PC was changed outside HideOS, so it isn't used. Remove the pairing and pair again.";
 
     fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|p| p.into_inner())
@@ -109,9 +267,12 @@ mod mobile {
         CommandError::Failed(e.to_string())
     }
 
-    /// What pairing received while the phone has no vault yet.
+    /// What pairing received while the phone has no vault yet. Nothing is
+    /// written until `phone_pair_finish` makes the vault the files are
+    /// sealed and signed under.
     struct Received {
         replica: Replica,
+        paired: Paired,
     }
 
     #[derive(Default)]
@@ -126,7 +287,14 @@ mod mobile {
         due: Mutex<Option<Instant>>,
         wake: Condvar,
         received: Mutex<Option<Received>>,
-        identity: OnceLock<StaticKeypair>,
+        /// This phone's sync key while it has no vault to seal it under
+        /// (pairing into a new vault). Kept for the app's lifetime, so pairing
+        /// again after backing out uses the same key.
+        pending_identity: Mutex<Option<StaticKeypair>>,
+        /// One reader or maker of the key file at a time.
+        identity_lock: Mutex<()>,
+        /// This phone's public key once known, for the status while locked.
+        public_key: Mutex<Option<PublicKey>>,
         name: OnceLock<String>,
     }
 
@@ -193,6 +361,32 @@ mod mobile {
         });
     }
 
+    /// After any unlock. On the first unlock of a vault that has no local
+    /// secret yet (the first since 0.9.1), the paired PC on file is trusted
+    /// as it is, once, and a 0.9.0 sync key is sealed under the vault:
+    /// nobody has to pair again.
+    pub(crate) fn unlocked(app: &AppHandle) {
+        let state = app.state::<AppState>();
+        let adopted = with_local_key(
+            &state,
+            PAIRED_DESKTOP_CONTEXT,
+            |key, first| match read_paired(app) {
+                Some(mut paired) if first => {
+                    sign(&mut paired, key);
+                    write_paired(app, &paired)
+                }
+                _ => Ok(()),
+            },
+        );
+        if let Err(e) = adopted {
+            eprintln!("[sync] couldn't adopt the paired PC: {e:?}");
+        }
+        match identity(app, false) {
+            Ok(_) | Err(CommandError::Locked) => {}
+            Err(e) => eprintln!("[sync] {e:?}"),
+        }
+    }
+
     // --- Files -------------------------------------------------------------
 
     fn data_dir(app: &AppHandle) -> CmdResult<PathBuf> {
@@ -213,64 +407,111 @@ mod mobile {
     #[serde(rename_all = "camelCase")]
     struct KeyFile {
         version: u32,
+        /// Version 2: whose key it is, bound into the seal.
+        #[serde(default)]
+        public_key: Option<PublicKey>,
         iv: String,
         ciphertext: String,
     }
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    fn key_path(app: &AppHandle) -> CmdResult<PathBuf> {
+        Ok(data_dir(app)?.join("sync-key.json"))
     }
 
-    fn unhex(s: &str) -> Option<Vec<u8>> {
-        if !s.len().is_multiple_of(2) || !s.is_ascii() {
-            return None;
-        }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-            .collect()
+    fn read_key_file(path: &PathBuf) -> Option<KeyFile> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
     }
 
-    fn load_identity(app: &AppHandle) -> CmdResult<StaticKeypair> {
-        let path = data_dir(app)?.join("sync-key.json");
-        let keystore = app.keystore();
-        if let Some(file) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<KeyFile>(&t).ok())
-            .filter(|f| f.version == KEY_FILE_VERSION)
-        {
-            let sealed = unhex(&file.iv).zip(unhex(&file.ciphertext));
-            if let Some((iv, ciphertext)) = sealed
-                && let Ok(plain) =
-                    keystore.unwrap(Purpose::Sync, KEY_CONTEXT, &Sealed { iv, ciphertext })
-                && let Ok(private) = <[u8; 32]>::try_from(plain.as_slice())
-            {
-                return Ok(StaticKeypair::from_private(private));
-            }
-            // Unreadable (the Keystore key is gone): the PC won't know a new
-            // key, so the pairing goes too.
-            forget_pairing(app);
+    /// The key in `file`, and whether it's a 0.9.0 one that should be sealed.
+    fn open_key(app: &AppHandle, file: &KeyFile, local: &Key) -> Option<(StaticKeypair, bool)> {
+        let sealed = Sealed {
+            iv: unhex(&file.iv)?,
+            ciphertext: unhex(&file.ciphertext)?,
+        };
+        let plain = app
+            .keystore()
+            .unwrap(Purpose::Sync, KEY_CONTEXT, &sealed)
+            .ok()?;
+        match file.version {
+            KEY_FILE_VERSION => open_identity(local, &file.public_key?, &plain).map(|k| (k, false)),
+            LEGACY_KEY_FILE_VERSION => Some((
+                StaticKeypair::from_private(plain.as_slice().try_into().ok()?),
+                true,
+            )),
+            _ => None,
         }
-        let keys = StaticKeypair::generate().map_err(failed)?;
-        let sealed = keystore
-            .wrap(Purpose::Sync, KEY_CONTEXT, keys.private_bytes().as_slice())
+    }
+
+    fn write_key(app: &AppHandle, keys: &StaticKeypair, local: &Key) -> CmdResult<()> {
+        let inner = seal_identity(local, keys)?;
+        let sealed = app
+            .keystore()
+            .wrap(Purpose::Sync, KEY_CONTEXT, &inner)
             .map_err(|e| CommandError::Failed(format!("Android Keystore: {e}")))?;
         let file = KeyFile {
             version: KEY_FILE_VERSION,
+            public_key: Some(*keys.public()),
             iv: hex(&sealed.iv),
             ciphertext: hex(&sealed.ciphertext),
         };
-        write_atomically(&path, &serde_json::to_vec_pretty(&file).map_err(failed)?)?;
-        Ok(keys)
+        write_atomically(
+            &key_path(app)?,
+            &serde_json::to_vec_pretty(&file).map_err(failed)?,
+        )
     }
 
-    fn identity(app: &AppHandle) -> CmdResult<&StaticKeypair> {
-        let phone = &app.state::<AppState>().inner().phone;
-        if let Some(keys) = phone.identity.get() {
+    /// This phone's sync key. With a vault, it's sealed under the vault's
+    /// local key inside the Keystore wrap, so it needs the vault unlocked
+    /// ([`CommandError::Locked`] otherwise); a 0.9.0 key file gets sealed
+    /// here. Before there's a vault (pairing into a new one), a key kept in
+    /// memory until `phone_pair_finish` saves it. With `make`, a missing key
+    /// is made, and so is a new one if the file can't be opened (the
+    /// Keystore key is gone, or the file was changed), forgetting the
+    /// pairing, which the PC knows by the old key. Without `make` neither.
+    fn identity(app: &AppHandle, make: bool) -> CmdResult<StaticKeypair> {
+        let state = app.state::<AppState>();
+        let phone = &state.phone;
+        let _g = guard(&phone.identity_lock);
+        if !state.path.exists() {
+            let mut pending = guard(&phone.pending_identity);
+            let keys = match &*pending {
+                Some(keys) => keys.clone(),
+                None => pending
+                    .insert(StaticKeypair::generate().map_err(failed)?)
+                    .clone(),
+            };
+            *guard(&phone.public_key) = Some(*keys.public());
             return Ok(keys);
         }
-        let keys = load_identity(app)?;
-        Ok(phone.identity.get_or_init(|| keys))
+        let path = key_path(app)?;
+        let file = read_key_file(&path);
+        if !make && file.is_none() {
+            return Err(CommandError::Locked);
+        }
+        if make {
+            with_local_key(&state, IDENTITY_CONTEXT, |_, _| Ok(()))?;
+        }
+        let local = local_key(&state, IDENTITY_CONTEXT).ok_or(CommandError::Locked)?;
+        let keys = match file.as_ref().and_then(|f| open_key(app, f, &local)) {
+            Some((keys, legacy)) => {
+                if legacy {
+                    write_key(app, &keys, &local)?;
+                }
+                keys
+            }
+            None if !make => return Err(failed("this phone's sync key couldn't be opened")),
+            None => {
+                if path.exists() {
+                    // The PC won't know a new key, so the pairing goes too.
+                    forget_pairing(app);
+                }
+                let keys = StaticKeypair::generate().map_err(failed)?;
+                write_key(app, &keys, &local)?;
+                keys
+            }
+        };
+        *guard(&phone.public_key) = Some(*keys.public());
+        Ok(keys)
     }
 
     fn phone_name(app: &AppHandle) -> String {
@@ -297,6 +538,29 @@ mod mobile {
         last_error: Option<String>,
         /// The PC refused this phone's key: it was removed there.
         removed: bool,
+        /// 0 for a 0.9.0 file.
+        #[serde(default)]
+        version: u32,
+        /// [`paired_desktop_tag`] under the vault's local key. A record
+        /// without a matching one isn't used.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mac: Option<String>,
+    }
+
+    fn sign(paired: &mut Paired, key: &Key) {
+        paired.mac = Some(paired_desktop_tag(key, &paired.desktop));
+        paired.version = PAIRED_FILE_VERSION;
+    }
+
+    /// Whether the record checks out against the open vault; `None` while
+    /// locked.
+    fn trusted(state: &AppState, paired: &Paired) -> Option<bool> {
+        let key = local_key(state, PAIRED_DESKTOP_CONTEXT)?;
+        Some(paired_desktop_trusted(
+            &key,
+            &paired.desktop,
+            paired.mac.as_deref(),
+        ))
     }
 
     fn paired_path(app: &AppHandle) -> CmdResult<PathBuf> {
@@ -336,11 +600,20 @@ mod mobile {
         last_sync_at: Option<DateTime<Utc>>,
         last_error: Option<String>,
         removed: bool,
+        /// The pairing record doesn't check out against the open vault: it
+        /// isn't used, and should be removed.
+        untrusted: bool,
         syncing: bool,
     }
 
     fn status(app: &AppHandle) -> PhoneSyncStatus {
+        let state = app.state::<AppState>();
         let paired = read_paired(app);
+        let untrusted = paired
+            .as_ref()
+            .is_some_and(|p| trusted(&state, p) == Some(false));
+        let known = *guard(&state.phone.public_key);
+        let phone_key = known.or_else(|| identity(app, false).ok().map(|k| *k.public()));
         PhoneSyncStatus {
             paired: paired.is_some(),
             desktop_name: paired.as_ref().map(|p| p.desktop.name.clone()),
@@ -348,14 +621,16 @@ mod mobile {
                 .as_ref()
                 .map(|p| p.desktop.public_key.fingerprint_text()),
             phone_name: phone_name(app),
-            phone_fingerprint: identity(app)
-                .map(|k| k.public().fingerprint_text())
-                .unwrap_or_default(),
+            phone_fingerprint: phone_key.map(|k| k.fingerprint_text()).unwrap_or_default(),
             address: paired.as_ref().map(|p| p.desktop.address.to_string()),
             last_sync_at: paired.as_ref().and_then(|p| p.last_sync_at),
-            last_error: paired.as_ref().and_then(|p| p.last_error.clone()),
+            last_error: match untrusted {
+                true => Some(UNTRUSTED.into()),
+                false => paired.as_ref().and_then(|p| p.last_error.clone()),
+            },
             removed: paired.as_ref().is_some_and(|p| p.removed),
-            syncing: app.state::<AppState>().phone.syncing.load(Ordering::SeqCst),
+            untrusted,
+            syncing: state.phone.syncing.load(Ordering::SeqCst),
         }
     }
 
@@ -442,7 +717,7 @@ mod mobile {
         desktop: &PairedDesktop,
         store: &dyn SyncStore,
     ) -> Result<(SyncReport, SocketAddr), SyncError> {
-        let keys = identity(app).map_err(|e| {
+        let keys = identity(app, false).map_err(|e| {
             SyncError::Store(match e {
                 CommandError::Invalid(m) | CommandError::Failed(m) => m,
                 _ => "this phone's sync key is unavailable".into(),
@@ -450,7 +725,7 @@ mod mobile {
         })?;
         let name = phone_name(app);
         let attempt = |addr: SocketAddr| {
-            hide_sync::sync_with(addr, &desktop.public_key, &name, keys, store, &options())
+            hide_sync::sync_with(addr, &desktop.public_key, &name, &keys, store, &options())
                 .map(|r| (r, addr))
         };
         match attempt(desktop.address) {
@@ -469,6 +744,11 @@ mod mobile {
         changed: bool,
         received: usize,
         deleted: usize,
+        /// Entries this sync removed here, and entries whose content it replaced.
+        removed: usize,
+        replaced: usize,
+        /// For a toast when it removed or replaced any.
+        notice: Option<String>,
     }
 
     /// One sync, if paired and unlocked. Returns the error message if it failed.
@@ -478,8 +758,10 @@ mod mobile {
         let Some(mut paired) = read_paired(app) else {
             return Ok(());
         };
-        if state.session().vault.is_none() {
-            return Err(CommandError::Locked);
+        match trusted(&state, &paired) {
+            None => return Err(CommandError::Locked),
+            Some(false) => return Err(CommandError::Invalid(UNTRUSTED.into())),
+            Some(true) => {}
         }
         let _running = guard(&phone.running);
         phone.syncing.store(true, Ordering::SeqCst);
@@ -501,6 +783,12 @@ mod mobile {
                 paired.removed = false;
                 phone.failures.store(0, Ordering::SeqCst);
                 if report.changed {
+                    let (removed, replaced) =
+                        (report.merge.entries_removed, report.merge.entries_replaced);
+                    let notice = sync_notice(&report.peer_name, removed, replaced);
+                    if let Some(text) = &notice {
+                        notify_sync(app, text);
+                    }
                     let _ = app.emit(
                         "vault-synced",
                         VaultSynced {
@@ -508,6 +796,9 @@ mod mobile {
                             changed: true,
                             received: report.merge.received,
                             deleted: report.merge.deleted,
+                            removed,
+                            replaced,
+                            notice,
                         },
                     );
                 }
@@ -565,7 +856,7 @@ mod mobile {
                 desktop_name: parsed.name.clone(),
                 address: SocketAddr::from((parsed.host, parsed.port)).to_string(),
                 desktop_fingerprint: words(&parsed.key),
-                phone_fingerprint: words(identity(&app)?.public()),
+                phone_fingerprint: words(identity(&app, true)?.public()),
                 phone_name: phone_name(&app),
             })
         })
@@ -596,27 +887,35 @@ mod mobile {
                 ));
             }
             let _running = guard(&state.phone.running);
-            let keys = identity(&app)?;
+            let keys = identity(&app, true)?;
             let received = MemoryStore::default();
-            let paired = hide_sync::pair_with(&uri, &phone_name(&app), keys, &received, &options())
-                .map_err(|e| CommandError::Invalid(describe(&e).0))?;
+            let paired =
+                hide_sync::pair_with(&uri, &phone_name(&app), &keys, &received, &options())
+                    .map_err(|e| CommandError::Invalid(describe(&e).0))?;
             let replica = received.contents();
             let sync_error = paired.sync.as_ref().err().map(|e| describe(e).0);
             let synced_ok = paired.sync.is_ok();
-            write_paired(
-                &app,
-                &Paired {
-                    desktop: paired.desktop.clone(),
-                    last_sync_at: synced_ok.then(Utc::now),
-                    last_error: sync_error.clone(),
-                    removed: false,
-                },
-            )?;
+            let mut record = Paired {
+                desktop: paired.desktop.clone(),
+                last_sync_at: synced_ok.then(Utc::now),
+                last_error: sync_error.clone(),
+                removed: false,
+                version: 0,
+                mac: None,
+            };
             let count = replica.entries.len();
             let needs_password = !has_vault;
             if needs_password {
-                *guard(&state.phone.received) = Some(Received { replica });
+                *guard(&state.phone.received) = Some(Received {
+                    replica,
+                    paired: record,
+                });
             } else {
+                with_local_key(&state, PAIRED_DESKTOP_CONTEXT, |key, _| {
+                    sign(&mut record, key);
+                    Ok(())
+                })?;
+                write_paired(&app, &record)?;
                 // Keep the phone's own items; the next sync sends them to the PC.
                 let mut session = state.session();
                 let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
@@ -635,6 +934,9 @@ mod mobile {
                         changed: true,
                         received: count,
                         deleted: 0,
+                        removed: 0,
+                        replaced: 0,
+                        notice: None,
                     },
                 );
                 state.phone.soon(Duration::ZERO);
@@ -650,7 +952,9 @@ mod mobile {
         .await
     }
 
-    /// Creates this phone's vault from what the PC sent, and unlocks it.
+    /// Creates this phone's vault from what the PC sent, and unlocks it. The
+    /// sync key used for pairing and the paired PC are saved now, sealed and
+    /// signed under the new vault.
     #[tauri::command]
     pub async fn phone_pair_finish(app: AppHandle, password: String) -> CmdResult<()> {
         let password = Zeroizing::new(password);
@@ -665,9 +969,23 @@ mod mobile {
             let received = guard(&state.phone.received).take().ok_or_else(|| {
                 CommandError::Invalid("Nothing was received from the PC. Pair again.".into())
             })?;
+            let keys = guard(&state.phone.pending_identity)
+                .clone()
+                .ok_or_else(|| {
+                    CommandError::Invalid("Nothing was received from the PC. Pair again.".into())
+                })?;
             let mut vault = Vault::create(&state.path, &password, KdfParams::default())?;
             vault.apply_replica(received.replica);
+            let mut paired = received.paired;
+            sign(
+                &mut paired,
+                &vault.ensure_local_key(PAIRED_DESKTOP_CONTEXT)?,
+            );
+            let sealing = vault.ensure_local_key(IDENTITY_CONTEXT)?;
             vault.save()?;
+            write_key(&app, &keys, &sealing)?;
+            write_paired(&app, &paired)?;
+            *guard(&state.phone.public_key) = Some(*keys.public());
             crate::pin::password_verified(&app, &vault.vault_key_bytes());
             crate::set_unlocked(&app, vault);
             Ok(())
@@ -732,6 +1050,7 @@ mod mobile {
             let mut paired = read_paired(&app).ok_or_else(|| {
                 CommandError::Invalid("This phone isn't paired with a PC.".into())
             })?;
+            // The address isn't covered by the HMAC; the PC's key still is.
             paired.desktop.address = addr;
             write_paired(&app, &paired)?;
             app.state::<AppState>().phone.soon(Duration::ZERO);
@@ -805,7 +1124,75 @@ mod tests {
         let (msg, removed) = describe(&io);
         assert!(!removed && msg.contains("Couldn't reach your PC"));
         let (msg, removed) = describe(&SyncError::Locked);
-        assert!(!removed && msg.contains("Unlock HideOS on your PC"));
+        assert!(!removed && msg.contains("Your PC is locked") && msg.contains("Unlock HideOS"));
+    }
+
+    fn local(n: u8) -> Key {
+        crypto::key_from_material(b"test vault", &[n])
+    }
+
+    #[test]
+    fn a_sealed_sync_key_needs_the_vaults_local_key() {
+        let keys = StaticKeypair::generate().unwrap();
+        let sealed = seal_identity(&local(1), &keys).unwrap();
+        let secret = keys.private_bytes();
+        assert!(!sealed.windows(secret.len()).any(|w| w == secret.as_slice()));
+        let opened = open_identity(&local(1), keys.public(), &sealed).unwrap();
+        assert_eq!(opened.public(), keys.public());
+        assert!(open_identity(&local(2), keys.public(), &sealed).is_none());
+        let other = StaticKeypair::generate().unwrap();
+        assert!(open_identity(&local(1), other.public(), &sealed).is_none());
+        let mut flipped = sealed.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(open_identity(&local(1), keys.public(), &flipped).is_none());
+        assert!(open_identity(&local(1), keys.public(), &sealed[..10]).is_none());
+    }
+
+    #[test]
+    fn the_paired_pc_record_is_signed() {
+        let desktop = PairedDesktop {
+            name: "OMAR-PC".into(),
+            public_key: PublicKey::from_bytes([5; 32]),
+            address: "192.168.1.20:48217".parse().unwrap(),
+            vault_id: None,
+            paired_at: chrono::Utc::now(),
+        };
+        let tag = paired_desktop_tag(&local(1), &desktop);
+        assert!(paired_desktop_trusted(&local(1), &desktop, Some(&tag)));
+        assert!(!paired_desktop_trusted(&local(1), &desktop, None), "0.9.0");
+        assert!(!paired_desktop_trusted(&local(2), &desktop, Some(&tag)));
+
+        // Its address, name and vault id change in normal use.
+        let mut moved = desktop.clone();
+        moved.address = "10.0.0.9:5000".parse().unwrap();
+        moved.name = "Renamed".into();
+        moved.vault_id = Some(Uuid::new_v4());
+        assert!(paired_desktop_trusted(&local(1), &moved, Some(&tag)));
+
+        // Another PC's key doesn't.
+        let mut swapped = desktop.clone();
+        swapped.public_key = PublicKey::from_bytes([6; 32]);
+        assert!(!paired_desktop_trusted(&local(1), &swapped, Some(&tag)));
+        assert!(!paired_desktop_trusted(&local(1), &desktop, Some("zz")));
+    }
+
+    #[test]
+    fn sync_notices_say_what_was_removed_or_changed() {
+        assert_eq!(sync_notice("Pixel 9", 0, 0), None);
+        assert_eq!(
+            sync_notice("Pixel 9", 3, 0).unwrap(),
+            "Sync with Pixel 9 removed 3 entries. A copy from before the sync is kept with your backups."
+        );
+        assert!(
+            sync_notice("OMAR-PC", 0, 1)
+                .unwrap()
+                .starts_with("Sync with OMAR-PC changed 1 entry. ")
+        );
+        assert!(
+            sync_notice("OMAR-PC", 1, 2)
+                .unwrap()
+                .starts_with("Sync with OMAR-PC removed 1 entry and changed 2. ")
+        );
     }
 
     #[test]

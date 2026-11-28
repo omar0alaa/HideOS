@@ -253,7 +253,7 @@ fn run(
         Message::Records(r) => r,
         other => return Err(unexpected(other, "records")),
     };
-    let remote = session::reconstruct(&base, theirs, records, Some(vault_id))?;
+    let remote = session::reconstruct(&base, theirs, records, Some(vault_id), time)?;
     let (merged, report) = session::merge(&base, &remote, time)?;
     let (pc_hash, settled) = match ch.recv()? {
         Message::Done {

@@ -151,7 +151,7 @@
     try {
       await api.syncDeviceRevoke(d.id);
       devices = devices.filter((x) => x.id !== d.id);
-      toast(`${d.name} can no longer sync with this PC`);
+      toast(d.trusted ? `${d.name} can no longer sync with this PC` : `Removed ${d.name}`);
     } catch (err) {
       fail(err);
     } finally {
@@ -249,13 +249,24 @@
                 </form>
               {:else}
                 <span class="row-text">
-                  <strong>{d.name}</strong>
-                  <span>
-                    Paired {fmtDate(d.pairedAt)} · {d.lastSyncAt ? `last synced ${relativeTime(d.lastSyncAt)}` : "not synced yet"}
-                  </span>
+                  <strong>
+                    {d.name}
+                    {#if !d.trusted}<span class="chip danger">Not trusted</span>{/if}
+                  </strong>
+                  {#if d.trusted}
+                    <span>
+                      Paired {fmtDate(d.pairedAt)} · {d.lastSyncAt ? `last synced ${relativeTime(d.lastSyncAt)}` : "not synced yet"}
+                    </span>
+                  {:else}
+                    <span class="untrusted">
+                      Added or changed outside HideOS, so it can't sync. Remove it, then pair the phone again if it's yours.
+                    </span>
+                  {/if}
                   <span class="mono small">{d.fingerprint}</span>
                 </span>
-                <button class="btn small pill" onclick={() => startRename(d)} disabled={busy === d.id}>Rename</button>
+                {#if d.trusted}
+                  <button class="btn small pill" onclick={() => startRename(d)} disabled={busy === d.id}>Rename</button>
+                {/if}
                 <button class="btn danger small pill" onclick={() => remove(d)} disabled={busy === d.id}>Remove</button>
               {/if}
             </li>
@@ -389,6 +400,13 @@
   }
   .row-text .small {
     font-size: 11.5px;
+  }
+  .row-text strong .chip {
+    margin-left: 6px;
+    vertical-align: 1px;
+  }
+  .untrusted {
+    color: var(--danger);
   }
   .rename {
     flex: 1;

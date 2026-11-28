@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hide_core::{
-    Entry, MergeOptions, MergeReport, Profile, Replica, Uuid,
+    Entry, EntryKind, MergeOptions, MergeReport, Profile, Replica, TotpConfig, Uuid,
     merge::{self, MergeError, TOMBSTONE_TTL, record_hash},
     profile::{is_valid_env_var, is_valid_profile_name},
 };
@@ -17,6 +17,16 @@ use crate::{
 
 /// More records than any real vault has; anything above is refused.
 const MAX_RECORDS: usize = 200_000;
+/// The longest text (a title, a note, a secret) accepted in a received record.
+const MAX_TEXT: usize = 1024 * 1024;
+/// The most items in one list of a record: tags, URLs, scopes, history,
+/// profile variables.
+const MAX_LIST: usize = 1_000;
+/// All the text in a received replica together.
+const MAX_TOTAL_TEXT: usize = 64 * 1024 * 1024;
+/// How far past the PC's clock a deletion may be dated. Pruning goes by that
+/// clock, so a deletion dated years ahead would never be pruned.
+const MAX_FUTURE: TimeDelta = TimeDelta::days(1);
 
 /// The records `local` should send: those the other side lacks or has in
 /// another version.
@@ -40,12 +50,14 @@ pub(crate) fn needed(local: &Replica, theirs: &Manifest) -> Records {
 
 /// Rebuilds the other side's full replica from its manifest, the records it
 /// sent, and our own copies of the records that are the same on both sides.
-/// Every record must match its hash in the manifest.
+/// Every record must match its hash in the manifest. `pc_time` is the clock
+/// the merge prunes by.
 pub(crate) fn reconstruct(
     local: &Replica,
     theirs: Manifest,
     records: Records,
     vault_id: Option<Uuid>,
+    pc_time: DateTime<Utc>,
 ) -> Result<Replica, SyncError> {
     fn build<T: Clone + Serialize>(
         summaries: &[Summary],
@@ -90,6 +102,15 @@ pub(crate) fn reconstruct(
     if tombstones > MAX_RECORDS {
         return Err(SyncError::protocol("too many deletion records"));
     }
+    let latest = pc_time + MAX_FUTURE;
+    if (theirs.deleted_entries.iter())
+        .chain(&theirs.deleted_profiles)
+        .any(|t| t.deleted_at > latest)
+    {
+        return Err(SyncError::protocol(
+            "invalid data: a deletion dated in the future",
+        ));
+    }
     let remote = Replica {
         vault_id,
         entries: build(&theirs.entries, records.entries, &local.entries, |e| e.id)?,
@@ -132,9 +153,14 @@ fn check_revs(local: &Replica, remote: &Replica) -> Result<(), SyncError> {
     Ok(())
 }
 
+fn invalid(what: &str) -> SyncError {
+    SyncError::protocol(format!("invalid data: {what}"))
+}
+
 /// What the other side sent must look like a vault this code would write.
 fn validate(r: &Replica) -> Result<(), SyncError> {
-    let bad = |what: &str| Err(SyncError::protocol(format!("invalid data: {what}")));
+    let bad = |what: &str| Err(invalid(what));
+    let mut size = TextSize::default();
     let mut ids = HashSet::new();
     for e in &r.entries {
         if !ids.insert(e.id) {
@@ -143,6 +169,7 @@ fn validate(r: &Replica) -> Result<(), SyncError> {
         if e.fields.len() > hide_core::entry::MAX_CUSTOM_FIELDS {
             return bad("too many fields");
         }
+        size.entry(e)?;
     }
     let mut names = HashSet::new();
     for p in &r.profiles {
@@ -152,8 +179,98 @@ fn validate(r: &Replica) -> Result<(), SyncError> {
         if !is_valid_profile_name(&p.name) || !p.vars.iter().all(|v| is_valid_env_var(&v.env_var)) {
             return bad("profile names");
         }
+        size.profile(p)?;
     }
     Ok(())
+}
+
+/// Adds up the text in received records, refusing any one text over
+/// [`MAX_TEXT`], any list over [`MAX_LIST`] and a total over [`MAX_TOTAL_TEXT`].
+#[derive(Default)]
+struct TextSize {
+    total: usize,
+}
+
+impl TextSize {
+    fn text(&mut self, s: &str) -> Result<(), SyncError> {
+        if s.len() > MAX_TEXT {
+            return Err(invalid("text too long"));
+        }
+        self.total += s.len();
+        if self.total > MAX_TOTAL_TEXT {
+            return Err(invalid("too much text"));
+        }
+        Ok(())
+    }
+
+    fn texts<'a>(&mut self, list: impl ExactSizeIterator<Item = &'a str>) -> Result<(), SyncError> {
+        if list.len() > MAX_LIST {
+            return Err(invalid("list too long"));
+        }
+        list.into_iter().try_for_each(|s| self.text(s))
+    }
+
+    fn totp(&mut self, t: &TotpConfig) -> Result<(), SyncError> {
+        self.text(&t.issuer)?;
+        self.text(&t.account)?;
+        self.text(t.secret.expose())
+    }
+
+    fn entry(&mut self, e: &Entry) -> Result<(), SyncError> {
+        self.text(&e.title)?;
+        self.texts(e.tags.iter().map(String::as_str))?;
+        self.text(e.notes.expose())?;
+        for f in &e.fields {
+            self.text(&f.name)?;
+            self.text(f.value.expose())?;
+        }
+        self.texts(e.history.iter().map(|h| h.value.expose()))?;
+        match &e.kind {
+            EntryKind::Password {
+                username,
+                password,
+                urls,
+                totp,
+            } => {
+                self.text(username)?;
+                self.text(password.expose())?;
+                self.texts(urls.iter().map(String::as_str))?;
+                totp.as_ref().map_or(Ok(()), |t| self.totp(t))
+            }
+            EntryKind::ApiKey {
+                provider,
+                key: secret,
+                env_var,
+                scopes,
+            }
+            | EntryKind::Token {
+                provider,
+                token: secret,
+                env_var,
+                scopes,
+            } => {
+                self.text(provider)?;
+                self.text(secret.expose())?;
+                self.text(env_var.as_deref().unwrap_or_default())?;
+                self.texts(scopes.iter().map(String::as_str))
+            }
+            EntryKind::Totp(t) => self.totp(t),
+            EntryKind::Note { body } => self.text(body.expose()),
+        }
+    }
+
+    fn profile(&mut self, p: &Profile) -> Result<(), SyncError> {
+        self.text(&p.name)?;
+        self.text(&p.description)?;
+        if p.vars.len() > MAX_LIST {
+            return Err(invalid("list too long"));
+        }
+        for v in &p.vars {
+            self.text(&v.env_var)?;
+            self.text(v.field.as_deref().unwrap_or_default())?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn options(pc_time: DateTime<Utc>) -> MergeOptions {
@@ -227,7 +344,7 @@ mod tests {
         let to_here = needed(&there, &Manifest::of(&here));
         let titles: Vec<&str> = to_here.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["Changed", "Only there"]);
-        let rebuilt = reconstruct(&here, Manifest::of(&there), to_here, None).unwrap();
+        let rebuilt = reconstruct(&here, Manifest::of(&there), to_here, None, Utc::now()).unwrap();
         assert_eq!(rebuilt, there);
     }
 
@@ -245,6 +362,7 @@ mod tests {
                 Manifest::of(there),
                 needed(there, &Manifest::of(&here)),
                 None,
+                Utc::now(),
             )
         };
 
@@ -278,6 +396,81 @@ mod tests {
         assert!(matches!(rebuild(&wiping), Err(SyncError::Protocol(_))));
     }
 
+    fn rebuild_new(there: &Replica, now: DateTime<Utc>) -> Result<Replica, SyncError> {
+        let here = Replica::default();
+        reconstruct(
+            &here,
+            Manifest::of(there),
+            needed(there, &Manifest::of(&here)),
+            None,
+            now,
+        )
+    }
+
+    #[test]
+    fn deletions_dated_far_ahead_are_refused() {
+        let now = Utc::now();
+        let e = Entry::note("N", "1");
+        let at = |deleted_at| Replica {
+            deleted_entries: vec![hide_core::Tombstone::of_entry(&e, deleted_at)],
+            ..Default::default()
+        };
+        // A phone whose clock runs a few hours fast is fine.
+        assert!(rebuild_new(&at(now + TimeDelta::hours(5)), now).is_ok());
+        let err = rebuild_new(&at(now + TimeDelta::days(400)), now).unwrap_err();
+        assert!(err.to_string().contains("future"), "{err}");
+        // The same for profiles.
+        let p = Profile::new("dev");
+        let profiles = Replica {
+            deleted_profiles: vec![hide_core::Tombstone::of_profile(
+                &p,
+                now + MAX_FUTURE + TimeDelta::minutes(1),
+            )],
+            ..Default::default()
+        };
+        assert!(rebuild_new(&profiles, now).is_err());
+    }
+
+    #[test]
+    fn oversized_text_is_refused() {
+        let now = Utc::now();
+        let one = |e: Entry| Replica {
+            entries: vec![e],
+            ..Default::default()
+        };
+        // A big note is fine...
+        assert!(rebuild_new(&one(Entry::note("Cert", "x".repeat(MAX_TEXT))), now).is_ok());
+        // ...one over the limit isn't, wherever the text is.
+        let huge = "x".repeat(MAX_TEXT + 1);
+        assert!(rebuild_new(&one(Entry::note("Cert", huge.as_str())), now).is_err());
+        assert!(rebuild_new(&one(Entry::note(huge.as_str(), "1")), now).is_err());
+        let mut tagged = Entry::note("Tags", "1");
+        tagged.tags = vec!["t".into(); MAX_LIST + 1];
+        assert!(rebuild_new(&one(tagged), now).is_err());
+        let mut login = Entry::password("Site", "me", "pw");
+        if let EntryKind::Password { urls, .. } = &mut login.kind {
+            urls.push(huge.clone());
+        }
+        assert!(rebuild_new(&one(login), now).is_err());
+        let mut p = Profile::new("dev");
+        p.description = huge.clone();
+        let profiles = Replica {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        assert!(rebuild_new(&profiles, now).is_err());
+
+        // Many texts each within the limit, adding up to too much.
+        let many = Replica {
+            entries: (0..=MAX_TOTAL_TEXT / MAX_TEXT)
+                .map(|i| Entry::note(format!("N{i}"), "x".repeat(MAX_TEXT)))
+                .collect(),
+            ..Default::default()
+        };
+        let err = rebuild_new(&many, now).unwrap_err();
+        assert!(err.to_string().contains("too much text"), "{err}");
+    }
+
     #[test]
     fn tampered_or_missing_records_are_refused() {
         let e = Entry::note("N", "1");
@@ -287,7 +480,13 @@ mod tests {
         };
         let here = Replica::default();
         let manifest = Manifest::of(&there);
-        let missing = reconstruct(&here, manifest.clone(), Records::default(), None);
+        let missing = reconstruct(
+            &here,
+            manifest.clone(),
+            Records::default(),
+            None,
+            Utc::now(),
+        );
         assert!(matches!(missing, Err(SyncError::Protocol(_))));
         let mut forged = e.clone();
         forged.title = "Forged".into();
@@ -295,11 +494,11 @@ mod tests {
             entries: vec![forged],
             profiles: vec![],
         };
-        assert!(reconstruct(&here, manifest.clone(), records, None).is_err());
+        assert!(reconstruct(&here, manifest.clone(), records, None, Utc::now()).is_err());
         let twice = Records {
             entries: vec![e.clone(), e],
             profiles: vec![],
         };
-        assert!(reconstruct(&here, manifest, twice, None).is_err());
+        assert!(reconstruct(&here, manifest, twice, None, Utc::now()).is_err());
     }
 }

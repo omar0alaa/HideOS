@@ -453,7 +453,7 @@ export const api = {
   onDevicePairDone: (handler: (requestId: number) => void) => subscribe<number>("device-pair-done", handler),
   /** A phone connected with the QR code on screen; it no longer works. */
   onDevicePairCodeUsed: (handler: () => void) => subscribe<null>("device-pair-code-used", handler),
-  /** A phone synced; reload anything showing vault contents. */
+  /** A sync changed the vault (on the PC: any phone's sync); reload anything showing vault contents. */
   onVaultSynced: (handler: (e: VaultSynced) => void) => subscribe<VaultSynced>("vault-synced", handler),
   // --- end Sync with phones ---
 
@@ -635,14 +635,24 @@ export interface PairedDevice {
   pairedAt: string;
   lastSyncAt: string | null;
   lastAddress: string | null;
+  /**
+   * Its record checks out against the open vault. If not, it was added or changed outside HideOS:
+   * it can't sync, and the user should remove it.
+   */
+  trusted: boolean;
 }
 
 export interface VaultSynced {
   device: string;
-  /** This PC's vault changed. */
+  /** This device's vault changed. */
   changed: boolean;
   received: number;
   deleted: number;
+  /** Entries the sync removed here, and entries whose content it replaced with the other side's version. */
+  removed: number;
+  replaced: number;
+  /** When it removed or replaced any: a sentence for a toast (the app also shows a system notification). */
+  notice: string | null;
 }
 // --- end Sync with phones ---
 
@@ -686,6 +696,8 @@ export interface PhoneSyncStatus {
   lastError: string | null;
   /** The PC no longer knows this phone ("removed on your PC"): pair again. */
   removed: boolean;
+  /** The pairing record was changed outside HideOS, so it isn't used: pair again. */
+  untrusted: boolean;
   syncing: boolean;
 }
 
