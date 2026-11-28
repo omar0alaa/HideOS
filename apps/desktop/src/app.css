@@ -120,6 +120,11 @@
   --kind-token: #0e7c73;
   --kind-totp: #b45309;
   --kind-note: #51607a;
+  --kind-card: #c0266d;
+  --kind-identity: #0b7bb0;
+  --kind-ssh_key: #4f7a12;
+  --kind-passkey: #b8410e;
+  --kind-file_key: #5b5bd6;
 
   --shadow: 0 1px 2px rgb(18 24 44 / 0.05), 0 8px 20px -8px rgb(18 24 44 / 0.12), 0 28px 56px -22px rgb(18 24 44 / 0.16);
   --shadow-sm: 0 1px 2px rgb(18 24 44 / 0.05), 0 4px 12px -6px rgb(18 24 44 / 0.10);
@@ -157,6 +162,11 @@
   --kind-token: #0c7f78;
   --kind-totp: #ab5a08;
   --kind-note: #4c6676;
+  --kind-card: #c0266d;
+  --kind-identity: #0b7bb0;
+  --kind-ssh_key: #4f7a12;
+  --kind-passkey: #b8410e;
+  --kind-file_key: #5b5bd6;
 
   --shadow: 0 1px 2px rgb(10 38 52 / 0.05), 0 8px 20px -8px rgb(10 38 52 / 0.14), 0 28px 56px -22px rgb(10 38 52 / 0.18);
   --shadow-sm: 0 1px 2px rgb(10 38 52 / 0.05), 0 4px 12px -6px rgb(10 38 52 / 0.11);
@@ -194,6 +204,11 @@
   --kind-token: #0d7769;
   --kind-totp: #a85708;
   --kind-note: #6a6050;
+  --kind-card: #c0266d;
+  --kind-identity: #0b7bb0;
+  --kind-ssh_key: #4f7a12;
+  --kind-passkey: #b8410e;
+  --kind-file_key: #5b5bd6;
 
   --shadow: 0 1px 2px rgb(60 44 22 / 0.06), 0 8px 20px -8px rgb(60 44 22 / 0.14), 0 28px 56px -22px rgb(60 44 22 / 0.18);
   --shadow-sm: 0 1px 2px rgb(60 44 22 / 0.06), 0 4px 12px -6px rgb(60 44 22 / 0.11);
@@ -231,6 +246,11 @@
   --kind-token: #0b7a6f;
   --kind-totp: #a35708;
   --kind-note: #566a5c;
+  --kind-card: #c0266d;
+  --kind-identity: #0b7bb0;
+  --kind-ssh_key: #4f7a12;
+  --kind-passkey: #b8410e;
+  --kind-file_key: #5b5bd6;
 
   --shadow: 0 1px 2px rgb(18 42 26 / 0.05), 0 8px 20px -8px rgb(18 42 26 / 0.13), 0 28px 56px -22px rgb(18 42 26 / 0.17);
   --shadow-sm: 0 1px 2px rgb(18 42 26 / 0.05), 0 4px 12px -6px rgb(18 42 26 / 0.10);
@@ -268,6 +288,11 @@
   --kind-token: #0d776c;
   --kind-totp: #a75608;
   --kind-note: #6b5a62;
+  --kind-card: #c0266d;
+  --kind-identity: #0b7bb0;
+  --kind-ssh_key: #4f7a12;
+  --kind-passkey: #b8410e;
+  --kind-file_key: #5b5bd6;
 
   --shadow: 0 1px 2px rgb(56 22 34 / 0.06), 0 8px 20px -8px rgb(56 22 34 / 0.13), 0 28px 56px -22px rgb(56 22 34 / 0.17);
   --shadow-sm: 0 1px 2px rgb(56 22 34 / 0.06), 0 4px 12px -6px rgb(56 22 34 / 0.10);
@@ -305,6 +330,11 @@
   --kind-token: #3fcbbb;
   --kind-totp: #f2ad52;
   --kind-note: #93a0bd;
+  --kind-card: #f07aa8;
+  --kind-identity: #5cc0ec;
+  --kind-ssh_key: #9fd35a;
+  --kind-passkey: #f39062;
+  --kind-file_key: #a3a3f5;
 
   --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.65), 0 32px 64px -24px rgb(0 0 0 / 0.7);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);
@@ -343,6 +373,11 @@
     --kind-token: #3fcbbb;
     --kind-totp: #f2ad52;
     --kind-note: #93a0bd;
+    --kind-card: #f07aa8;
+    --kind-identity: #5cc0ec;
+    --kind-ssh_key: #9fd35a;
+    --kind-passkey: #f39062;
+    --kind-file_key: #a3a3f5;
 
     --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.65), 0 32px 64px -24px rgb(0 0 0 / 0.7);
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);
@@ -381,6 +416,11 @@
   --kind-token: #33ccc4;
   --kind-totp: #f1ab57;
   --kind-note: #88a3b2;
+  --kind-card: #f07aa8;
+  --kind-identity: #5cc0ec;
+  --kind-ssh_key: #9fd35a;
+  --kind-passkey: #f39062;
+  --kind-file_key: #a3a3f5;
 
   --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.65), 0 32px 64px -24px rgb(0 0 0 / 0.72);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);
@@ -418,6 +458,11 @@
   --kind-token: #35cbbc;
   --kind-totp: #f0ad57;
   --kind-note: #8ba394;
+  --kind-card: #f07aa8;
+  --kind-identity: #5cc0ec;
+  --kind-ssh_key: #9fd35a;
+  --kind-passkey: #f39062;
+  --kind-file_key: #a3a3f5;
 
   --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.62), 0 32px 64px -24px rgb(0 0 0 / 0.7);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);
@@ -455,6 +500,11 @@
   --kind-token: #3ecabd;
   --kind-totp: #f1ac5c;
   --kind-note: #a295ae;
+  --kind-card: #f07aa8;
+  --kind-identity: #5cc0ec;
+  --kind-ssh_key: #9fd35a;
+  --kind-passkey: #f39062;
+  --kind-file_key: #a3a3f5;
 
   --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.64), 0 32px 64px -24px rgb(0 0 0 / 0.72);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);
@@ -492,6 +542,11 @@
   --kind-token: #3ec9bd;
   --kind-totp: #f0ad58;
   --kind-note: #9a9da4;
+  --kind-card: #f07aa8;
+  --kind-identity: #5cc0ec;
+  --kind-ssh_key: #9fd35a;
+  --kind-passkey: #f39062;
+  --kind-file_key: #a3a3f5;
 
   --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 10px 26px -10px rgb(0 0 0 / 0.62), 0 32px 64px -24px rgb(0 0 0 / 0.7);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45), 0 6px 14px -8px rgb(0 0 0 / 0.55);

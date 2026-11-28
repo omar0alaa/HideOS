@@ -134,6 +134,7 @@
 {#snippet row(e: EntrySummary)}
       {@const st = expiryStatus(e.expiresAt)}
       {@const info = kindInfo(e.kind)}
+      {@const main = primaryCopy(e.kind)}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div
         class="tr"
@@ -152,6 +153,9 @@
               {e.title}
               {#if e.favorite}<span class="fav" title="Favorite"><Icon name="star" size={11} /></span>{/if}
               {#if e.hasTotp && e.kind !== "totp"}<span class="mini" title="Has 2FA">2FA</span>{/if}
+              {#if e.attachmentCount}
+                <span class="clip" title="{e.attachmentCount} attachment{e.attachmentCount === 1 ? '' : 's'}"><Icon name="paperclip" size={11} /></span>
+              {/if}
             </span>
             <span class="sub">{e.subtitle || info.label}</span>
           </span>
@@ -166,17 +170,19 @@
         <span class="c-status" class:ok={st.tone === "ok"} role="cell"><span class="chip status {st.tone}">{st.label}</span></span>
         <!-- Phones: copying is one tap, without opening the menu. -->
         <span class="c-copy" role="cell">
-          <button
-            class="round-btn sm"
-            onclick={(ev) => {
-              ev.stopPropagation();
-              menuFor = null;
-              onCopy(e);
-            }}
-            aria-label="Copy {inSentence(primaryCopy(e.kind).label)} for {e.title}"
-          >
-            <Icon name="copy" size={17} />
-          </button>
+          {#if main}
+            <button
+              class="round-btn sm"
+              onclick={(ev) => {
+                ev.stopPropagation();
+                menuFor = null;
+                onCopy(e);
+              }}
+              aria-label="Copy {inSentence(main.label)} for {e.title}"
+            >
+              <Icon name="copy" size={17} />
+            </button>
+          {/if}
         </span>
         <span class="c-act" role="cell">
           <button
@@ -190,9 +196,11 @@
           </button>
           {#if menuFor === e.id}
             <div class="menu" class:up={menuUp} role="menu">
-              <button role="menuitem" onclick={(ev) => act(ev, () => onCopy(e))}>
-                <Icon name="copy" size={14} /> Copy {inSentence(primaryCopy(e.kind).label)}
-              </button>
+              {#if main}
+                <button role="menuitem" onclick={(ev) => act(ev, () => onCopy(e))}>
+                  <Icon name="copy" size={14} /> Copy {inSentence(main.label)}
+                </button>
+              {/if}
               <button role="menuitem" onclick={(ev) => act(ev, () => onEdit(e.id))}>
                 <Icon name="pencil" size={14} /> Edit
               </button>
@@ -492,6 +500,10 @@
   }
   .fav :global(svg) {
     fill: currentColor;
+  }
+  .clip {
+    display: inline-flex;
+    color: var(--muted);
   }
   .mini {
     padding: 0 5px;

@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import {
     api,
+    brandName,
     detectTemplate,
     KINDS,
     inSentence,
@@ -12,6 +13,7 @@
     type EntryDetail,
     type EntryInput,
     type EntryRef,
+    type IdentityInfo,
     type KeyTemplate,
     type Kind,
     type SecretField,
@@ -69,6 +71,74 @@
   let saving = $state(false);
   let error = $state<string | null>(null);
 
+  // A card's parts beside its number (which is `secret`).
+  let holder = $state(init.entry?.card?.holder ?? "");
+  let cardExpiry = $state(init.entry?.card?.expiry ?? "");
+  let cvv = $state("");
+  let pin = $state("");
+  // An identity: nothing in it is secret.
+  const blankIdentity: IdentityInfo = {
+    fullName: "", email: "", phone: "", company: "", address1: "", address2: "",
+    city: "", region: "", postalCode: "", country: "",
+  };
+  let identity = $state<IdentityInfo>({ ...blankIdentity, ...init.entry?.identity });
+  const IDENTITY_FIELDS: { key: keyof IdentityInfo; label: string; type?: string; wide?: boolean }[] = [
+    { key: "fullName", label: "Full name" },
+    { key: "company", label: "Company" },
+    { key: "email", label: "Email", type: "email" },
+    { key: "phone", label: "Phone", type: "tel" },
+    { key: "address1", label: "Address", wide: true },
+    { key: "address2", label: "Address line 2", wide: true },
+    { key: "city", label: "City" },
+    { key: "region", label: "State or region" },
+    { key: "postalCode", label: "Postal code" },
+    { key: "country", label: "Country" },
+  ];
+  // An SSH key's public half; the private key is `secret`.
+  const initialPublicKey = init.entry?.sshKey?.publicKey ?? "";
+  let publicKey = $state(initialPublicKey);
+  /** Passkeys and file keys are made by HideOS: only their title, tags, notes and fields change. */
+  const madeByHideos = $derived(kind === "passkey" || kind === "file_key");
+
+  const cardDigits = $derived(secret.replace(/[\s-]/g, ""));
+  const typedBrand = $derived(kind === "card" && /^\d{4,}$/.test(cardDigits) ? brandOf(cardDigits) : "");
+  const checksumMiss = $derived(
+    kind === "card" && /^\d{12,19}$/.test(cardDigits) && !luhn(cardDigits),
+  );
+
+  /** The card network from the first digits, as hide-core works it out. */
+  function brandOf(d: string): string {
+    const n = (len: number) => Number(d.slice(0, len));
+    const within = (len: number, lo: number, hi: number) => n(len) >= lo && n(len) <= hi;
+    if (within(2, 34, 34) || within(2, 37, 37)) return "amex";
+    if (within(4, 2200, 2204)) return "mir";
+    if (within(2, 51, 55) || within(4, 2221, 2720)) return "mastercard";
+    if (d[0] === "4") return "visa";
+    if (within(4, 6011, 6011) || within(3, 644, 649) || within(2, 65, 65)) return "discover";
+    if (within(4, 3528, 3589)) return "jcb";
+    if (within(3, 300, 305) || within(2, 36, 36) || within(2, 38, 39)) return "diners";
+    if (within(2, 62, 62)) return "unionpay";
+    if (within(2, 50, 50) || within(2, 56, 58) || within(2, 63, 63) || within(2, 67, 67)) return "maestro";
+    return "";
+  }
+
+  /** The checksum real card numbers pass; a miss is usually a typo. */
+  function luhn(d: string): boolean {
+    let sum = 0;
+    for (let i = 0; i < d.length; i++) {
+      let digit = Number(d[d.length - 1 - i]);
+      if (i % 2 === 1) digit = digit * 2 > 9 ? digit * 2 - 9 : digit * 2;
+      sum += digit;
+    }
+    return sum % 10 === 0;
+  }
+
+  /** "0827" → "08/27" while typing an expiry. */
+  function onExpiryInput() {
+    const d = cardExpiry.replace(/\D/g, "");
+    if (/^\d{3,4}$/.test(d) && !cardExpiry.includes("/")) cardExpiry = `${d.slice(0, 2)}/${d.slice(2)}`;
+  }
+
   /** One extra named value. `existing` rows keep their stored secret if left blank. */
   interface FieldRow {
     name: string;
@@ -94,9 +164,19 @@
 
   const taken = (name: string) => fields.some((f) => f.name.trim().toLowerCase() === name.toLowerCase());
 
-  const secretLabel = $derived(
-    { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[kind],
-  );
+  const SECRET_LABELS: Record<Kind, string> = {
+    password: "Password",
+    api_key: "API key",
+    token: "Token",
+    totp: "Secret key",
+    note: "Note",
+    card: "Card number",
+    ssh_key: "Private key",
+    identity: "",
+    passkey: "",
+    file_key: "",
+  };
+  const secretLabel = $derived(SECRET_LABELS[kind]);
   const isKey = $derived(kind === "api_key" || kind === "token");
 
   // Warn when this key is already saved in another entry. Only titles come back.
@@ -226,8 +306,8 @@
       error = "Give it a title.";
       return;
     }
-    if (!editing && !secret) {
-      error = `Enter the ${secretLabel.toLowerCase()}.`;
+    if (!editing && !secret && secretLabel) {
+      error = kind === "ssh_key" ? "Paste the private key." : `Enter the ${secretLabel.toLowerCase()}.`;
       return;
     }
     const named = fields.map((f) => f.name.trim());
@@ -276,7 +356,13 @@
           : totpMode === "remove"
             ? ""
             : totp.trim() || (editing ? "" : null),
+      // Blank CVV or PIN keeps what's stored when editing.
+      card: kind === "card" ? { holder, expiry: cardExpiry, cvv: cvv || (editing ? null : ""), pin: pin || (editing ? null : "") } : null,
+      identity: kind === "identity" ? identity : null,
+      // A new private key with the old public key left as it was: work the new one out.
+      publicKey: kind === "ssh_key" ? (editing && secret && publicKey === initialPublicKey ? "" : publicKey) : null,
     };
+    if (madeByHideos) input.secret = null;
     saving = true;
     error = await onSave(input);
     saving = false;
@@ -287,7 +373,7 @@
   <form id="entry-form" class="form" onsubmit={submit}>
     {#if !editing}
       <div class="kinds" role="radiogroup" aria-label="Type">
-        {#each KINDS as k (k.kind)}
+        {#each KINDS.filter((k) => k.byHand) as k (k.kind)}
           <button
             type="button"
             role="radio"
@@ -309,7 +395,9 @@
       <input
         class="input"
         bind:value={title}
-        placeholder={isKey ? "e.g. Claude API" : kind === "password" ? "e.g. GitHub" : ""}
+        placeholder={isKey
+          ? "e.g. Claude API"
+          : ({ password: "e.g. GitHub", card: "e.g. Travel card", identity: "e.g. Personal", ssh_key: "e.g. Laptop key" } as Partial<Record<Kind, string>>)[kind] ?? ""}
         autofocus
       />
     </label>
@@ -330,6 +418,112 @@
           <textarea class="input mono" rows="7" bind:value={secret} spellcheck="false"></textarea>
         {/if}
       </label>
+    {:else if kind === "card"}
+      <label class="field">
+        <span>Name on card</span>
+        <input class="input" bind:value={holder} autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="field">
+        <span>Card number</span>
+        <div class="secret">
+          <input
+            class="input mono"
+            type={showSecret ? "text" : "password"}
+            inputmode="numeric"
+            bind:value={secret}
+            placeholder={editing ? "Leave blank to keep the current number" : "1234 5678 9012 3456"}
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="icon-btn" onclick={() => (showSecret = !showSecret)} title={showSecret ? "Hide" : "Show"}>
+            <Icon name={showSecret ? "eye-off" : "eye"} />
+          </button>
+        </div>
+        {#if checksumMiss}
+          <small class="duplicate" role="status">
+            <Icon name="alert" size={12} /> This number doesn't pass the card checksum. Check it for typos.
+          </small>
+        {:else if typedBrand}
+          <small class="detected"><Icon name="check" size={12} /> {brandName(typedBrand)}</small>
+        {:else if editing}
+          <small>The previous number is kept in the entry's history.</small>
+        {/if}
+      </label>
+      <div class="three">
+        <label class="field">
+          <span>Expiry</span>
+          <input class="input mono" bind:value={cardExpiry} oninput={onExpiryInput} placeholder="MM/YY" inputmode="numeric" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Security code</span>
+          <input
+            class="input mono"
+            type="password"
+            inputmode="numeric"
+            maxlength="4"
+            bind:value={cvv}
+            placeholder={editing && init.entry?.card?.hasCvv ? "Unchanged" : "CVV"}
+            autocomplete="off"
+          />
+        </label>
+        <label class="field">
+          <span>PIN</span>
+          <input
+            class="input mono"
+            type="password"
+            inputmode="numeric"
+            maxlength="12"
+            bind:value={pin}
+            placeholder={editing && init.entry?.card?.hasPin ? "Unchanged" : "Optional"}
+            autocomplete="off"
+          />
+        </label>
+      </div>
+    {:else if kind === "identity"}
+      <div class="identity">
+        {#each IDENTITY_FIELDS as f (f.key)}
+          <label class="field" class:wide={f.wide}>
+            <span>{f.label}</span>
+            <input class="input" type={f.type ?? "text"} bind:value={identity[f.key]} autocomplete="off" />
+          </label>
+        {/each}
+      </div>
+    {:else if kind === "ssh_key"}
+      <label class="field">
+        <span>Private key</span>
+        <textarea
+          class="input mono key"
+          rows="6"
+          bind:value={secret}
+          placeholder={editing
+            ? "Leave blank to keep the current key"
+            : "-----BEGIN OPENSSH PRIVATE KEY-----"}
+          spellcheck="false"
+          autocomplete="off"
+        ></textarea>
+        <small>
+          {editing
+            ? "The previous key is kept in the entry's history."
+            : "Paste the key file, e.g. id_ed25519. A key with a passphrase needs it removed first (ssh-keygen -p)."}
+        </small>
+      </label>
+      <label class="field">
+        <span>Public key</span>
+        <textarea
+          class="input mono key"
+          rows="3"
+          bind:value={publicKey}
+          placeholder="ssh-ed25519 AAAA… you@laptop"
+          spellcheck="false"
+          autocomplete="off"
+        ></textarea>
+        <small>Optional for OpenSSH keys: HideOS works it out, and the fingerprint, from the private key.</small>
+      </label>
+    {:else if madeByHideos}
+      <p class="made-by">
+        <Icon name="lock" size={13} /> HideOS made this {inSentence(kindInfo(kind).label)}. You can change its title, tags,
+        notes and extra fields.
+      </p>
     {:else}
       <label class="field">
         <span>{secretLabel}</span>
@@ -549,15 +743,18 @@
       </small>
     </div>
 
-    <div class="two">
+    <div class:two={kind !== "card"}>
       <label class="field">
         <span>Tags</span>
         <input class="input" bind:value={tags} placeholder="work, dev" spellcheck="false" />
       </label>
-      <label class="field">
-        <span>Expires</span>
-        <input class="input" type="date" bind:value={expires} />
-      </label>
+      <!-- A card expires with its expiry month. -->
+      {#if kind !== "card"}
+        <label class="field">
+          <span>Expires</span>
+          <input class="input" type="date" bind:value={expires} />
+        </label>
+      {/if}
     </div>
 
     <label class="field">
@@ -592,8 +789,33 @@
   }
   .kinds {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 6px;
+  }
+  .three {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 12px;
+  }
+  .identity {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 12px;
+  }
+  .identity .wide {
+    grid-column: 1 / -1;
+  }
+  textarea.key {
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .made-by {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    color: var(--text-2);
+    font-size: 13px;
   }
   .kinds button {
     display: grid;
@@ -694,8 +916,13 @@
       min-width: 0;
     }
     .two,
-    .field-row {
+    .field-row,
+    .identity {
       grid-template-columns: minmax(0, 1fr);
+    }
+    .three {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
     }
     .totp-state {
       flex-wrap: wrap;

@@ -167,10 +167,17 @@ message: `[u32 BE chunk number from 0][u8 1 = last, 0 = more][data]`. A message 
 64 MiB. The transport's nonces reject tampered, reordered, dropped and replayed messages; a recorded
 session can't be replayed either, since keys depend on fresh ephemerals.
 
-1. Phone → `Hello { protocol: 1, device_name, vault_id }` (`vault_id: null` only from an empty store
+1. Phone → `Hello { protocol: 2, device_name, vault_id }` (`vault_id: null` only from an empty store
    while pairing). PC → `Hello { protocol, device_name, vault_id, time }`, or `Locked` if its vault
    locked since the handshake (the phone says the PC is locked and retries later), or `Error { code: different_vault | unsupported_protocol | … }`. Syncing never needs the
    master password on the wire.
+
+   Protocol 2 (0.10) adds cards, identities, SSH keys, passkeys, file keys and attachments, which a
+   version 1 device (0.9) can't read. Both sides refuse any other version at this hello, before a
+   record travels, so the user sees "update HideOS on the other device" rather than a parse error. A
+   refusal from 2 on carries `protocol` (the sender's version) so the message names the device to
+   update; one without it comes from 1. Attachments are capped by count (10 per entry) and size
+   (a full 1 MiB file in base64) rather than by the 1 MiB text limit, and count toward the 64 MiB.
 2. Both send a `Manifest { entries: [{ id, rev, updated, hash }], profiles: [...], deleted_entries,
    deleted_profiles }` (deletion records travel whole: they're small and hold nothing secret).
    Phone first, then PC.

@@ -2,18 +2,26 @@
   import { untrack } from "svelte";
   import {
     api,
+    ApiError,
+    brandName,
     daysUntil,
     EXPIRING_SOON_DAYS,
     fieldKey,
+    formatSize,
     kindInfo,
+    MAX_ATTACHMENTS_PER_ENTRY,
     relativeTime,
     templateFor,
+    type Attachment,
     type CustomField,
     type EntryDetail,
+    type IdentityInfo,
     type KeyCheck,
     type KeyTemplate,
+    type Kind,
     type SecretField,
   } from "$lib/api";
+  import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
   import TotpCode from "./TotpCode.svelte";
 
@@ -69,10 +77,97 @@
   }
 
   const info = $derived(kindInfo(detail.kind));
-  const secretLabel = $derived(
-    { password: "Password", api_key: "API key", token: "Token", totp: "Secret key", note: "Note" }[detail.kind],
-  );
-  const days = $derived(daysUntil(detail.expiresAt));
+  const SECRET_LABELS: Record<Kind, string> = {
+    password: "Password",
+    api_key: "API key",
+    token: "Token",
+    totp: "Secret key",
+    note: "Note",
+    card: "Card number",
+    ssh_key: "Private key",
+    identity: "",
+    passkey: "",
+    file_key: "",
+  };
+  const secretLabel = $derived(SECRET_LABELS[detail.kind]);
+  // A card counts as expired after its expiry month, whatever the entry's own date.
+  const expiry = $derived(detail.validUntil ?? detail.expiresAt);
+  const days = $derived(daysUntil(expiry));
+
+  const IDENTITY_ROWS: { key: keyof IdentityInfo; label: string }[] = [
+    { key: "fullName", label: "Name" },
+    { key: "email", label: "Email" },
+    { key: "phone", label: "Phone" },
+    { key: "company", label: "Company" },
+    { key: "address1", label: "Address" },
+    { key: "address2", label: "Address line 2" },
+    { key: "city", label: "City" },
+    { key: "region", label: "State or region" },
+    { key: "postalCode", label: "Postal code" },
+    { key: "country", label: "Country" },
+  ];
+
+  /** "4242 4242 4242 4242": a revealed card number, in groups of four. */
+  const groupDigits = (n: string) => n.replace(/(\d{4})(?=\d)/g, "$1 ");
+
+  /** "Ed25519", "RSA", "ECDSA" for an SSH key type. */
+  function keyTypeName(t: string): string {
+    if (t.includes("ed25519")) return t.startsWith("sk-") ? "Ed25519 (security key)" : "Ed25519";
+    if (t.includes("ecdsa")) return t.startsWith("sk-") ? "ECDSA (security key)" : "ECDSA";
+    if (t === "ssh-rsa") return "RSA";
+    if (t === "ssh-dss") return "DSA";
+    return t;
+  }
+
+  // Attachments: Rust reads and writes the files; only names and sizes come here.
+  const attachments = $derived(detail.attachments ?? []);
+  let attachBusy = $state(false);
+  let confirmRemove = $state<string | null>(null);
+  $effect(() => {
+    void id;
+    confirmRemove = null;
+  });
+
+  function failed(e: unknown) {
+    // A locked vault is noticed by the next load, which goes back to the unlock screen.
+    if (e instanceof ApiError && e.kind === "locked") onChanged();
+    else toast((e as Error).message, "error");
+  }
+
+  async function addAttachment() {
+    attachBusy = true;
+    try {
+      const added = await api.attachmentAdd(detail.id);
+      if (added) {
+        toast(`Attached “${added.name}”`);
+        onChanged();
+      }
+    } catch (e) {
+      failed(e);
+    } finally {
+      attachBusy = false;
+    }
+  }
+
+  async function saveAttachment(a: Attachment) {
+    try {
+      const name = await api.attachmentSave(detail.id, a.id);
+      if (name) toast(`Saved a copy as “${name}”`);
+    } catch (e) {
+      failed(e);
+    }
+  }
+
+  async function removeAttachment(a: Attachment) {
+    confirmRemove = null;
+    try {
+      await api.attachmentRemove(detail.id, a.id);
+      toast(`Removed “${a.name}”`);
+      onChanged();
+    } catch (e) {
+      failed(e);
+    }
+  }
   const template = $derived(templateFor(templates, detail.provider));
 
   // Key validity check, offered for providers HideOS knows how to ask.
@@ -147,6 +242,27 @@
   </div>
 {/snippet}
 
+{#snippet cardNumberRow(brand: string, last4: string)}
+  {@const shown = revealed[fieldKey("primary")]}
+  <div class="row">
+    <div class="label">Card number</div>
+    <div class="value">
+      {#if brand}<span class="brand">{brandName(brand)}</span>{/if}
+      {#if shown !== undefined}
+        <span class="mono revealed">{groupDigits(shown)}</span>
+      {:else}
+        <span class="mono"><span class="dots" aria-label="Hidden">•••• •••• ••••</span> {last4}</span>
+      {/if}
+    </div>
+    <div class="actions">
+      <button class="icon-btn" onclick={() => toggle("primary")} title={shown !== undefined ? "Hide" : "Reveal"}>
+        <Icon name={shown !== undefined ? "eye-off" : "eye"} />
+      </button>
+      <button class="icon-btn" onclick={() => onCopy("primary", "Card number")} title="Copy"><Icon name="copy" /></button>
+    </div>
+  </div>
+{/snippet}
+
 {#snippet customRow(f: CustomField)}
   {#if f.secret}
     {@render secretRow(f.name, { custom: f.name })}
@@ -183,13 +299,14 @@
       <h1>{detail.title}</h1>
       <div class="meta-line">
         <span class="chip">{info.label}</span>
-        {#if days !== null}
+        {#if days !== null && expiry}
           {#if days < 0}
-            <span class="chip danger"><Icon name="alert" size={11} /> Expired {fmtDate(detail.expiresAt!)}</span>
+            <span class="chip danger"><Icon name="alert" size={11} /> Expired {detail.card?.expiry && expiry !== detail.expiresAt ? detail.card.expiry : fmtDate(expiry)}</span>
           {:else if days <= EXPIRING_SOON_DAYS}
             <span class="chip warn"><Icon name="clock" size={11} /> Expires {days === 0 ? "today" : `in ${days} day${days === 1 ? "" : "s"}`}</span>
-          {:else}
-            <span class="chip"><Icon name="clock" size={11} /> Expires {fmtDate(detail.expiresAt!)}</span>
+          {:else if !detail.card}
+            <!-- A card's expiry month is in its details already. -->
+            <span class="chip"><Icon name="clock" size={11} /> Expires {fmtDate(expiry)}</span>
           {/if}
         {/if}
         {#each detail.tags as tag (tag)}<span class="chip">#{tag}</span>{/each}
@@ -258,6 +375,42 @@
       {#if detail.issuer}{@render textRow("Issuer", detail.issuer)}{/if}
       {#if detail.account}{@render textRow("Account", detail.account)}{/if}
       {@render textRow("Settings", `${detail.digits} digits · every ${detail.period} s`)}
+    {:else if detail.card}
+      {@const c = detail.card}
+      {#if c.holder}{@render textRow("Name on card", c.holder, () => onCopyText(c.holder, "Name"))}{/if}
+      {@render cardNumberRow(c.brand, c.last4)}
+      {#if c.expiry}{@render textRow("Expiry", c.expiry, () => onCopyText(c.expiry, "Expiry"), true)}{/if}
+      {#if c.hasCvv}{@render secretRow("Security code", "cvv")}{/if}
+      {#if c.hasPin}{@render secretRow("PIN", "pin")}{/if}
+    {:else if detail.identity}
+      {@const person = detail.identity}
+      {#each IDENTITY_ROWS.filter((r) => person[r.key]) as r (r.key)}
+        {@render textRow(r.label, person[r.key], () => onCopyText(person[r.key], r.label))}
+      {:else}
+        {@render textRow("Details", "Nothing filled in yet")}
+      {/each}
+    {:else if detail.sshKey}
+      {@const k = detail.sshKey}
+      {@render textRow("Type", keyTypeName(k.keyType))}
+      {@render textRow("Fingerprint", k.fingerprint, () => onCopyText(k.fingerprint, "Fingerprint"), true)}
+      <div class="row">
+        <div class="label">Public key</div>
+        <div class="value mono key">{k.publicKey}</div>
+        <div class="actions">
+          <button class="icon-btn" onclick={() => onCopyText(k.publicKey, "Public key")} title="Copy"><Icon name="copy" /></button>
+        </div>
+      </div>
+      {@render secretRow(secretLabel, "primary", true)}
+    {:else if detail.passkey}
+      {@const p = detail.passkey}
+      {@render textRow("Website", p.rpName && p.rpName !== p.rpId ? `${p.rpName} (${p.rpId})` : p.rpId)}
+      {@render textRow("User name", p.userName, () => onCopyText(p.userName, "User name"))}
+      {#if p.userDisplayName && p.userDisplayName !== p.userName}{@render textRow("Display name", p.userDisplayName)}{/if}
+      {@render textRow("Created", fmtDate(detail.created))}
+    {:else if detail.fileKey}
+      {@const f = detail.fileKey}
+      {@render textRow("File", f.fileName)}
+      {@render textRow("Size", formatSize(f.fileSize))}
     {:else}
       {@render secretRow(secretLabel, "primary", true)}
     {/if}
@@ -265,13 +418,60 @@
     {#each detail.fields as f (f.name)}
       {@render customRow(f)}
     {/each}
+
+    {#each detail.warnings ?? [] as w (w)}
+      <div class="row warning" role="status">
+        <div class="label"><Icon name="alert" size={14} /></div>
+        <div class="value wide">{w}</div>
+      </div>
+    {/each}
   </section>
+
+  {#if detail.passkey || detail.fileKey}
+    <p class="kept-note">
+      <Icon name="lock" size={13} />
+      {detail.passkey ? "The passkey's key never leaves HideOS: it's used to sign in, not shown or copied." : "The key stays in HideOS and is used to open the file."}
+    </p>
+  {/if}
 
   {#if detail.hasNotes}
     <section class="card">
       {@render secretRow("Notes", "notes", true)}
     </section>
   {/if}
+
+  <section class="card attachments" aria-label="Attachments">
+    <div class="att-head">
+      <span class="att-title"><Icon name="paperclip" size={14} /> Attachments</span>
+      <button
+        class="btn small"
+        onclick={addAttachment}
+        disabled={attachBusy || attachments.length >= MAX_ATTACHMENTS_PER_ENTRY}
+        title={attachments.length >= MAX_ATTACHMENTS_PER_ENTRY ? `An entry can hold ${MAX_ATTACHMENTS_PER_ENTRY} files` : "Attach a file up to 1 MB"}
+      >
+        <Icon name="plus" size={13} /> {attachBusy ? "Adding…" : "Add file"}
+      </button>
+    </div>
+    {#each attachments as a (a.id)}
+      <div class="row att">
+        <div class="att-name">
+          <span class="att-file">{a.name}</span>
+          <span class="att-meta">{formatSize(a.size)} · added {fmtDate(a.added)}</span>
+        </div>
+        <div class="actions">
+          {#if confirmRemove === a.id}
+            <button class="btn small danger" onclick={() => removeAttachment(a)}>Remove</button>
+            <button class="btn small ghost" onclick={() => (confirmRemove = null)}>Keep</button>
+          {:else}
+            <button class="icon-btn" onclick={() => saveAttachment(a)} title="Save a copy"><Icon name="download" /></button>
+            <button class="icon-btn danger" onclick={() => (confirmRemove = a.id)} title="Remove"><Icon name="trash" /></button>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <p class="att-empty">Keep small files with this entry, like a scan or a recovery sheet. Up to 1 MB each.</p>
+    {/each}
+  </section>
 
   <section class="facts">
     <div><span>Created</span>{fmtDate(detail.created)}</div>
@@ -401,6 +601,72 @@
   .row:hover .actions {
     opacity: 1;
   }
+  .brand {
+    margin-right: 8px;
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .value.key {
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .warning,
+  .warning .label {
+    color: var(--warn);
+  }
+  .warning .label {
+    display: flex;
+  }
+  .kept-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: -4px 4px 14px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .att-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 10px 10px 18px;
+  }
+  .att-head + .row {
+    border-top: 1px solid var(--border);
+  }
+  .att-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+  .row.att {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .att-name {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+  .att-file {
+    font-weight: 550;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  .att-meta {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .att-empty {
+    margin: 0;
+    padding: 0 18px 14px;
+    color: var(--muted);
+    font-size: 13px;
+  }
   .facts {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -457,6 +723,15 @@
       grid-column: 2;
       grid-row: 1 / 3;
       opacity: 1;
+    }
+    .row.att {
+      min-height: 56px;
+    }
+    .att-head {
+      padding: 10px 6px 10px 16px;
+    }
+    .att-empty {
+      padding: 0 16px 14px;
     }
     .facts {
       grid-template-columns: repeat(2, minmax(0, 1fr));

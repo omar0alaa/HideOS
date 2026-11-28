@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, ApiError, kindInfo, type EntrySummary, type SecretField } from "$lib/api";
+  import { api, ApiError, kindInfo, primaryCopy, type EntrySummary, type SecretField } from "$lib/api";
   import Icon from "./Icon.svelte";
 
   let unlocked = $state<boolean | null>(null);
@@ -30,7 +30,15 @@
       .slice(0, MAX);
   });
   const selected = $derived(results[Math.min(index, results.length - 1)] ?? null);
-  const SECRET_LABEL = { password: "Password", api_key: "API key", token: "Token", totp: "2FA code", note: "Note" };
+
+  /** The selected entry's main secret, or its current code for a 2FA entry. */
+  function copyMain() {
+    if (!selected) return;
+    if (selected.kind === "totp") return copy("code", "2FA code");
+    const main = primaryCopy(selected.kind);
+    if (main) copy(main.field, main.label);
+    else error = "Nothing to copy here. Open it in HideOS to see it.";
+  }
 
   async function reset() {
     query = "";
@@ -78,10 +86,8 @@
         if (selected.kind === "password") copy("username", "Username");
       } else if (e.ctrlKey) {
         if (selected.hasTotp) copy("code", "2FA code");
-      } else if (selected.kind === "totp") {
-        copy("code", "2FA code");
       } else {
-        copy("primary", SECRET_LABEL[selected.kind]);
+        copyMain();
       }
     }
   }
@@ -124,7 +130,7 @@
           onmousemove={() => (index = i)}
           onclick={() => {
             index = i;
-            copy(e.kind === "totp" ? "code" : "primary", SECRET_LABEL[e.kind]);
+            copyMain();
           }}
         >
           <span class="avatar" style:--c="var(--kind-{e.kind})"><Icon name={kindInfo(e.kind).icon} size={15} /></span>

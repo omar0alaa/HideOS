@@ -68,22 +68,27 @@ pub(crate) fn prepare(
     secret: Option<&str>,
 ) -> CmdResult<Edit> {
     let kind = match &existing.kind {
+        // Without the card's parts (e.g. a favorite toggle) they stay as they are.
         EntryKind::Card {
-            number, cvv, pin, ..
+            holder,
+            number,
+            expiry,
+            cvv,
+            pin,
+            ..
         } => {
             let c = input.card.as_ref();
-            let keep = |new: Option<&String>, old: &hide_core::SecretString| {
-                new.map_or_else(|| old.expose().to_owned(), |s| s.clone())
-            };
+            let keep =
+                |new: Option<&String>, old: &str| new.map_or_else(|| old.to_owned(), String::clone);
             Some(EntryKind::card(
-                c.map_or("", |c| c.holder.as_str()),
+                &keep(c.map(|c| &c.holder), holder),
                 secret.unwrap_or(number.expose()),
-                c.map_or("", |c| c.expiry.as_str()),
-                &keep(c.and_then(|c| c.cvv.as_ref()), cvv),
-                &keep(c.and_then(|c| c.pin.as_ref()), pin),
+                &keep(c.map(|c| &c.expiry), expiry),
+                &keep(c.and_then(|c| c.cvv.as_ref()), cvv.expose()),
+                &keep(c.and_then(|c| c.pin.as_ref()), pin.expose()),
             )?)
         }
-        EntryKind::Identity { .. } => Some(identity(input.identity.as_ref())),
+        EntryKind::Identity { .. } => input.identity.as_ref().map(|i| identity(Some(i))),
         EntryKind::SshKey {
             private_key,
             public_key,

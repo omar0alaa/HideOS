@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Kind = "password" | "api_key" | "token" | "totp" | "note";
+export type Kind =
+  | "password"
+  | "api_key"
+  | "token"
+  | "totp"
+  | "note"
+  | "card"
+  | "identity"
+  | "ssh_key"
+  | "passkey"
+  | "file_key";
 /** A copyable piece of an entry. `{ custom }` addresses an extra named field. */
 export type SecretField =
   | "primary"
@@ -9,6 +19,8 @@ export type SecretField =
   | "url"
   | "totp"
   | "code"
+  | "cvv"
+  | "pin"
   | { custom: string };
 
 /** An extra named value, e.g. an OAuth client ID beside its client secret. */
@@ -54,9 +66,72 @@ export interface EntrySummary {
   fieldNames: string[];
   tags: string[];
   favorite: boolean;
+  /** The expiry date, or a card's expiry month if that comes first. */
   expiresAt: string | null;
   updated: string;
+  /** A card's network, e.g. "visa". */
+  brand?: string | null;
+  attachmentCount?: number;
 }
+
+/** A card without its secrets: the number, CVV and PIN need `revealSecret`. */
+export interface CardInfo {
+  holder: string;
+  /** "MM/YY", or empty. */
+  expiry: string;
+  brand: string;
+  last4: string;
+  hasCvv: boolean;
+  hasPin: boolean;
+}
+
+/** Nothing in an identity is secret. */
+export interface IdentityInfo {
+  fullName: string;
+  email: string;
+  phone: string;
+  company: string;
+  address1: string;
+  address2: string;
+  city: string;
+  region: string;
+  postalCode: string;
+  country: string;
+}
+
+export interface SshKeyInfo {
+  publicKey: string;
+  /** "SHA256:…" */
+  fingerprint: string;
+  /** "ssh-ed25519", "ssh-rsa", … */
+  keyType: string;
+}
+
+/** What a passkey shows; its keys stay in Rust. */
+export interface PasskeyInfo {
+  rpId: string;
+  rpName: string;
+  userName: string;
+  userDisplayName: string;
+  signCount: number;
+}
+
+export interface FileKeyInfo {
+  fileName: string;
+  fileSize: number;
+}
+
+/** An attachment's name and size; its bytes never reach the webview. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  added: string;
+}
+
+/** Per-file and per-entry limits, as hide-core enforces them. */
+export const MAX_ATTACHMENT_SIZE = 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_ENTRY = 10;
 
 export interface EntryDetail {
   id: string;
@@ -81,6 +156,24 @@ export interface EntryDetail {
   account: string | null;
   digits: number | null;
   period: number | null;
+  /** What the expiry badge shows: `expiresAt`, or a card's expiry month if sooner. */
+  validUntil?: string | null;
+  card?: CardInfo | null;
+  identity?: IdentityInfo | null;
+  sshKey?: SshKeyInfo | null;
+  passkey?: PasskeyInfo | null;
+  fileKey?: FileKeyInfo | null;
+  attachments?: Attachment[];
+  /** Worth a second look, e.g. a card number that fails its checksum. */
+  warnings?: string[];
+}
+
+/** For `cvv` and `pin`, null keeps the stored value when updating and "" clears it. */
+export interface CardInput {
+  holder: string;
+  expiry: string;
+  cvv: string | null;
+  pin: string | null;
 }
 
 /** `secret`/`notes` left null keep the stored value when updating. */
@@ -104,6 +197,12 @@ export interface EntryInput {
   totp: string | null;
   /** The complete list; anything left out is removed from the entry. */
   fields: CustomFieldInput[];
+  /** A card's other parts (its number is `secret`). Left out keeps them. */
+  card?: CardInput | null;
+  /** Left out keeps what's stored. */
+  identity?: IdentityInfo | null;
+  /** An SSH key's public key (its private key is `secret`). "" works it out from an OpenSSH private key. */
+  publicKey?: string | null;
 }
 
 export interface TotpCode {
@@ -351,6 +450,14 @@ export const api = {
     call<Generated>("generate_password", { options }),
   generatePassphrase: (options: PassphraseOptions) =>
     call<Generated>("generate_passphrase", { options }),
+
+  // --- Attachments (types: Attachment above) ---
+  /** Opens the file picker and attaches the file (1 MB at most). `null` if cancelled. */
+  attachmentAdd: (id: string) => call<Attachment | null>("attachment_add", { id }),
+  /** Opens a save dialog and writes a copy there. Returns the file's name, `null` if cancelled. */
+  attachmentSave: (id: string, attachment: string) => call<string | null>("attachment_save", { id, attachment }),
+  attachmentRemove: (id: string, attachment: string) => call<void>("attachment_remove", { id, attachment }),
+  // --- end Attachments ---
 
   listProfiles: () => call<Profile[]>("list_profiles"),
   saveProfile: (input: ProfileInput) => call<string>("save_profile", { input }),
@@ -811,12 +918,18 @@ function subscribe<T>(event: string, handler: (payload: T) => void): () => void 
   };
 }
 
-export const KINDS: { kind: Kind; label: string; plural: string; icon: IconName }[] = [
-  { kind: "password", label: "Login", plural: "Logins", icon: "globe" },
-  { kind: "api_key", label: "API key", plural: "API keys", icon: "key" },
-  { kind: "token", label: "Token", plural: "Tokens", icon: "ticket" },
-  { kind: "totp", label: "2FA secret", plural: "2FA secrets", icon: "smartphone" },
-  { kind: "note", label: "Secure note", plural: "Secure notes", icon: "file" },
+/** `byHand`: offered under "New entry". Passkeys and file keys are made by HideOS itself. */
+export const KINDS: { kind: Kind; label: string; plural: string; icon: IconName; byHand: boolean }[] = [
+  { kind: "password", label: "Login", plural: "Logins", icon: "globe", byHand: true },
+  { kind: "api_key", label: "API key", plural: "API keys", icon: "key", byHand: true },
+  { kind: "token", label: "Token", plural: "Tokens", icon: "ticket", byHand: true },
+  { kind: "totp", label: "2FA secret", plural: "2FA secrets", icon: "smartphone", byHand: true },
+  { kind: "note", label: "Secure note", plural: "Secure notes", icon: "file", byHand: true },
+  { kind: "card", label: "Card", plural: "Cards", icon: "credit-card", byHand: true },
+  { kind: "identity", label: "Identity", plural: "Identities", icon: "id-card", byHand: true },
+  { kind: "ssh_key", label: "SSH key", plural: "SSH keys", icon: "terminal-square", byHand: true },
+  { kind: "passkey", label: "Passkey", plural: "Passkeys", icon: "key-round", byHand: false },
+  { kind: "file_key", label: "File key", plural: "File keys", icon: "file-lock", byHand: false },
 ];
 
 export function kindInfo(kind: Kind) {
@@ -829,7 +942,8 @@ export type IconName =
   | "terminal" | "globe" | "smartphone" | "tag" | "layers" | "ticket" | "alert"
   | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard" | "grid" | "bell"
   | "help" | "chevron-right" | "chevron-down" | "more" | "arrow-up" | "arrow-right" | "trending"
-  | "download" | "archive" | "sparkles" | "crown" | "activity" | "monitor";
+  | "download" | "archive" | "sparkles" | "crown" | "activity" | "monitor"
+  | "credit-card" | "id-card" | "terminal-square" | "key-round" | "file-lock" | "paperclip";
 
 /** Days until `iso` (negative when past), or null. */
 export function daysUntil(iso: string | null): number | null {
@@ -854,8 +968,12 @@ export function relativeTime(iso: string): string {
   return fmtShortDate(iso);
 }
 
-/** What "copy" means for a kind of entry, for row menus and shortcuts. */
-export function primaryCopy(kind: Kind): { field: SecretField; label: string } {
+/**
+ * What "copy" means for a kind of entry, for row menus and shortcuts. Null when
+ * there's nothing to copy at once: an identity has no secret, and a passkey's or
+ * file key's key is only for HideOS to use.
+ */
+export function primaryCopy(kind: Kind): { field: SecretField; label: string } | null {
   switch (kind) {
     case "password":
       return { field: "primary", label: "Password" };
@@ -867,7 +985,38 @@ export function primaryCopy(kind: Kind): { field: SecretField; label: string } {
       return { field: "code", label: "Code" };
     case "note":
       return { field: "primary", label: "Note" };
+    case "card":
+      return { field: "primary", label: "Card number" };
+    case "ssh_key":
+      return { field: "primary", label: "Private key" };
+    case "identity":
+    case "passkey":
+    case "file_key":
+      return null;
   }
+}
+
+/** "Visa", "Mastercard", … for a card brand as hide-core names it. */
+export function brandName(brand: string): string {
+  const names: Record<string, string> = {
+    visa: "Visa",
+    mastercard: "Mastercard",
+    amex: "American Express",
+    discover: "Discover",
+    diners: "Diners Club",
+    jcb: "JCB",
+    unionpay: "UnionPay",
+    maestro: "Maestro",
+    mir: "Mir",
+  };
+  return names[brand] ?? brand;
+}
+
+/** "512 B", "12 KB", "1.0 MB". */
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** Where an entry stands on expiry, for status badges. */

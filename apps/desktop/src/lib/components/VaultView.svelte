@@ -116,8 +116,12 @@
     return { text: `Paired with ${pc}`, tone: "ok" as const };
   });
 
-  /** Types listed under "All items"; 2FA has its own tab. */
-  const NAV_KINDS = KINDS.filter((k) => k.kind !== "totp");
+  /** Types listed under "All items"; 2FA has its own tab, and file keys show once there are some. */
+  const NAV_KINDS = $derived(
+    KINDS.filter((k) => k.kind !== "totp" && (k.kind !== "file_key" || kindCount("file_key") > 0)),
+  );
+  /** What "New entry" offers. */
+  const NEW_KINDS = KINDS.filter((k) => k.byHand);
 
   const modalOpen = $derived(
     !!form || showGenerator || showImport || showHelp || !!confirmDelete,
@@ -225,7 +229,9 @@
   }
 
   async function copyRow(e: EntrySummary) {
-    const { field, label } = primaryCopy(e.kind);
+    const main = primaryCopy(e.kind);
+    if (!main) return;
+    const { field, label } = main;
     try {
       await api.copySecret(e.id, field);
       toast(`${label} copied · clears in ${status.clipboardClearSecs} s`);
@@ -295,6 +301,9 @@
       totp: null,
       // Resend the field list unchanged; a null value keeps the stored secret.
       fields: d.fields.map((f) => ({ name: f.name, secret: f.secret, value: f.value })),
+      card: d.card ? { holder: d.card.holder, expiry: d.card.expiry, cvv: null, pin: null } : null,
+      identity: d.identity ?? null,
+      publicKey: d.sshKey?.publicKey ?? null,
     };
   }
 
@@ -397,8 +406,8 @@
       move(e.key === "ArrowDown" ? 1 : -1);
     } else if (e.key === "Enter" && detail) {
       e.preventDefault();
-      const { field, label } = primaryCopy(detail.kind);
-      copy(field, label);
+      const main = primaryCopy(detail.kind);
+      if (main) copy(main.field, main.label);
     } else if (e.key === "Escape" && query) {
       query = "";
     }
@@ -419,7 +428,7 @@
       searchEl?.select();
     } else if (key === "n") {
       e.preventDefault();
-      startNew(kindTab === "all" ? "password" : kindTab);
+      startNew(kindTab !== "all" && kindInfo(kindTab).byHand ? kindTab : "password");
     } else if (key === "g") {
       e.preventDefault();
       showGenerator = true;
@@ -670,7 +679,7 @@
         </button>
         {#if newMenuOpen}
           <div class="popover menu" role="menu">
-            {#each KINDS as k (k.kind)}
+            {#each NEW_KINDS as k (k.kind)}
               <button role="menuitem" onclick={() => startNew(k.kind)}>
                 <span class="tile raised round sm" style:--c="var(--kind-{k.kind})"><Icon name={k.icon} size={13} /></span>
                 {k.label}
