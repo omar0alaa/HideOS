@@ -7,6 +7,7 @@
 use std::sync::OnceLock;
 
 const RAW: &str = include_str!("eff_large_wordlist.txt");
+#[cfg(test)]
 pub(crate) const COUNT: usize = 7776;
 
 pub(crate) fn list() -> &'static [&'static str] {
