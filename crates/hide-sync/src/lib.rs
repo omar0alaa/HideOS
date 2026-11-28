@@ -33,6 +33,7 @@ pub use error::SyncError;
 pub use keys::{PublicKey, StaticKeypair};
 pub use pairing::{PairingSecret, PairingUri};
 pub use server::{PairingRequest, Server, ServerConfig, SyncHost};
+pub use session::check_replica;
 pub use store::{MemoryStore, StoreError, SyncStore, VaultStore};
 
 /// Bumped on incompatible protocol changes; sent in `Hello`.

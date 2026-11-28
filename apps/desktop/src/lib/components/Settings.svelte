@@ -23,6 +23,7 @@
   import Icon from "./Icon.svelte";
   import ThemePicker from "./ThemePicker.svelte";
   import BrowserSettings from "./settings/BrowserSettings.svelte";
+  import CloudSyncSettings from "./settings/CloudSyncSettings.svelte";
   import DevicesSettings from "./settings/DevicesSettings.svelte";
   import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
   import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
@@ -57,7 +58,7 @@
     { id: "appearance", label: "Appearance", icon: "sparkles", hint: "Light or dark, and a colour preset for each." },
     { id: "security", label: "Security", icon: "shield", hint: "How you unlock, when it locks, and your master password." },
     { id: "sync", label: "Sync with PC", icon: "refresh", hint: "Pair with HideOS on your PC and keep both in step over Wi-Fi." },
-    { id: "devices", label: "Devices", icon: "smartphone", hint: "Pair your phone with a QR code and keep it in sync over Wi-Fi." },
+    { id: "devices", label: "Devices", icon: "smartphone", hint: "Pair your phone over Wi-Fi, and keep your PCs in step through a cloud folder." },
     { id: "browser", label: "Browser", icon: "globe", hint: "The extension that fills and saves logins in Chrome, Opera, Edge and Firefox." },
     { id: "backup", label: "Backup & import", icon: "archive", hint: "Encrypted backups and moving in from other apps." },
     { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI and trusted project files." },
@@ -426,6 +427,10 @@
         <DevicesSettings {onError} />
       {/snippet}
       {@render card("", "", devicesBody)}
+      {#snippet cloudBody()}
+        <CloudSyncSettings {onError} />
+      {/snippet}
+      {@render card("", "", cloudBody)}
     {:else if tab === "browser"}
       {#snippet browserBody()}
         <BrowserSettings {onError} />
