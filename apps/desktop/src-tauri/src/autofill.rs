@@ -963,10 +963,11 @@ mod tests {
         login(&mut v, "A", "omar", "pw4", &["https://a.example.com"]);
 
         assert_eq!(titles(&fill(&v, &chrome("github.com")).logins), ["GitHub"]);
-        // Exact matches first, then the registrable domain's subdomain match.
+        // A login saved for one host isn't offered on another host of the
+        // same site (site.rs): GitHub's is for github.com only.
         assert_eq!(
             titles(&fill(&v, &chrome("gist.github.com")).logins),
-            ["Gist", "GitHub"]
+            ["Gist"]
         );
         assert_eq!(
             titles(&fill(&v, &chrome("www.github.com")).logins),
