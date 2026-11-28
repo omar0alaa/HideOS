@@ -123,8 +123,14 @@
   });
 
   /** Types listed under "All items"; 2FA has its own tab, and file keys show once there are some. */
+  /** Always in the sidebar; the other kinds show up once the vault has one (or while it's open). */
+  const CORE_KINDS: Kind[] = ["password", "api_key", "token", "note"];
   const NAV_KINDS = $derived(
-    KINDS.filter((k) => k.kind !== "totp" && (k.kind !== "file_key" || kindCount("file_key") > 0)),
+    KINDS.filter(
+      (k) =>
+        k.kind !== "totp" &&
+        (CORE_KINDS.includes(k.kind) || kindCount(k.kind) > 0 || isNav("items", "all", k.kind)),
+    ),
   );
   /** What "New entry" offers. */
   const NEW_KINDS = KINDS.filter((k) => k.byHand);
