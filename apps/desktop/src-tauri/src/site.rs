@@ -110,6 +110,7 @@ impl Site {
     }
 
     /// Whether the page is `https:`, the only kind cards are filled on.
+    #[cfg_attr(mobile, allow(dead_code))] // The browser extension is PC only.
     pub(crate) fn is_https(&self) -> bool {
         self.https
     }
