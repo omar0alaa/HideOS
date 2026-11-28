@@ -427,7 +427,7 @@ pub async fn activity_clear(app: AppHandle, password: String) -> CmdResult<()> {
     let password = Zeroizing::new(password);
     blocking(move || {
         let state = app.state::<AppState>();
-        state.with_vault(|v| Ok(v.verify_password(&password)?))?;
+        crate::keyfile::verify_password(&app, &password)?;
         if state.activity.clear() {
             Ok(())
         } else {

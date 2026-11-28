@@ -11,6 +11,7 @@ import type {
   ProfileInput,
 } from "./api";
 import type { ActivityEvent, ActivityFilter } from "./api";
+import { MOCK_PROTECT_COMMANDS, mockProtect, type ProtectCtx } from "./mock-protect";
 
 interface MockEntry extends Omit<EntryDetail, "fields" | "card"> {
   secret: string;
@@ -397,6 +398,31 @@ function randomInt(n: number) {
 }
 
 const WORDS = ["acorn", "bamboo", "canyon", "drizzle", "ember", "fjord", "glacier", "harbor", "ivory", "jasmine", "kayak", "lantern", "meadow", "nectar", "orbit", "pebble", "quartz", "ripple", "saffron", "timber", "umbra", "velvet", "willow", "zephyr"];
+
+const protectCtx: ProtectCtx = {
+  needUnlocked: () => {
+    if (!unlocked) throw { kind: "locked" };
+  },
+  isUnlocked: () => unlocked,
+  master: () => master,
+  setMaster: (password) => (master = password),
+  unlocked: () => {
+    unlocked = true;
+    mockPinPasswordVerified();
+  },
+  quickUnlockOff: () => {
+    pinEnrolled = false;
+    helloEnrolled = false;
+  },
+  emit,
+  addFileKey: (title, fileName, fileSize) => {
+    const e = make({ title, kind: "file_key", secret: "0".repeat(64), fileKey: { fileName, fileSize }, created: iso(0), updated: iso(0) });
+    entries.push(e);
+    return e.id;
+  },
+  fileKeys: () => entries.filter((e) => e.kind === "file_key").map((e) => ({ id: e.id, title: e.title })),
+  titleTaken: (title) => entries.some((e) => e.title.toLowerCase() === title.toLowerCase()),
+};
 
 export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
   const needUnlocked = () => {
@@ -786,6 +812,8 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "activity_clear":
       return mockActivity(cmd, args, needUnlocked);
     default:
+      // Recovery code, key file and encrypted files (mock-protect.ts).
+      if (MOCK_PROTECT_COMMANDS.has(cmd)) return mockProtect(cmd, args, protectCtx);
       throw new Error(`mock: unknown command ${cmd}`);
   }
 }

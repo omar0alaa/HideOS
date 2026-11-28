@@ -28,6 +28,7 @@
     onShowItems,
     onShowSecurity,
     onShowProfiles,
+    onFiles,
     devMode,
     syncNote = null,
     onShowSync = () => {},
@@ -46,6 +47,8 @@
     onShowItems: (scope: "all" | "expiring") => void;
     onShowSecurity: () => void;
     onShowProfiles: () => void;
+    /** Desktop: the Files tool, as a quick action. */
+    onFiles?: () => void;
     /** Shows the CLI-facing bits (profiles, the terminal tip). */
     devMode: boolean;
     /** Phone only: how the last sync with the PC went. */
@@ -146,12 +149,15 @@
 
   const recent = $derived([...entries].sort((a, b) => b.updated.localeCompare(a.updated)).slice(0, 4));
 
-  const quick: { icon: IconName; color: string; title: string; hint: string; run: () => void }[] = [
+  const quick = $derived<{ icon: IconName; color: string; title: string; hint: string; run: () => void }[]>([
     { icon: "key", color: "var(--kind-api_key)", title: "Add an API key", hint: "Paste it; the provider is detected", run: () => onNew("api_key") },
     { icon: "globe", color: "var(--kind-password)", title: "Add a login", hint: "Website, username and password", run: () => onNew("password") },
     { icon: "download", color: "var(--kind-token)", title: "Import", hint: "Browsers, Bitwarden, KeePass, .env", run: () => onImport() },
     { icon: "dice", color: "var(--kind-totp)", title: "Generate a password", hint: "Strong passwords and passphrases", run: () => onGenerator() },
-  ];
+    ...(onFiles
+      ? [{ icon: "file-lock" as IconName, color: "var(--kind-file_key)", title: "Encrypt a file", hint: "A file or folder nobody else can open", run: () => onFiles() }]
+      : []),
+  ]);
 </script>
 
 {#snippet stat(icon: IconName, label: string, value: string, note: string, tone: string, onclick: () => void)}

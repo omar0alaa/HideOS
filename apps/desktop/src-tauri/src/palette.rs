@@ -41,6 +41,9 @@ pub struct Settings {
     pub auto_type: bool,
     /// Serve the SSH agent pipes (Windows). Off until turned on.
     pub ssh_agent: bool,
+    /// Where the vault's key file was last found. Only the path: the file
+    /// itself stays where the user keeps it.
+    pub key_file: Option<String>,
 }
 
 impl Default for Settings {
@@ -55,6 +58,7 @@ impl Default for Settings {
             sync_port: hide_sync::DEFAULT_PORT,
             auto_type: true,
             ssh_agent: false,
+            key_file: None,
         }
     }
 }

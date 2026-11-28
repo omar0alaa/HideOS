@@ -69,6 +69,14 @@ pub(crate) enum Kind {
     /// The sealed file didn't open under the vault's key (changed outside
     /// HideOS, or damaged), so a new log was started.
     LogUnreadable,
+    RecoveryOn,
+    RecoveryOff,
+    KeyFileOn,
+    KeyFileOff,
+    /// A file or folder was encrypted (`what` its name, never its contents).
+    FileEncrypted,
+    /// An encrypted file was opened (`what` the name it came back under).
+    FileDecrypted,
 }
 
 /// How the vault was unlocked.
@@ -79,6 +87,8 @@ pub(crate) enum Method {
     Pin,
     Hello,
     Fingerprint,
+    /// The recovery code, followed by a new master password.
+    RecoveryCode,
 }
 
 /// How a CLI request was allowed.

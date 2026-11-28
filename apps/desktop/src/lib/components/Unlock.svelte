@@ -1,12 +1,21 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, ApiError, PIN_OFFER_DISMISSED_KEY, type FingerprintStatus, type PinStatus, type Status } from "$lib/api";
+  import {
+    api,
+    ApiError,
+    PIN_OFFER_DISMISSED_KEY,
+    type FingerprintStatus,
+    type PinStatus,
+    type Status,
+    type UnlockOptions,
+  } from "$lib/api";
   import { biometric, biometricName, platform } from "$lib/platform.svelte";
   import { toast } from "$lib/toast.svelte";
   import Icon from "./Icon.svelte";
   import PhonePair from "./PhonePair.svelte";
   import PinPad from "./PinPad.svelte";
   import PinSetup from "./PinSetup.svelte";
+  import RecoveryUnlock from "./RecoveryUnlock.svelte";
 
   let {
     status,
@@ -38,6 +47,11 @@
   let offer = $state<"ask" | "setup" | null>(null);
   /** The phone's offer is the fingerprint, if it has one enrolled. */
   let offerFingerprint = $state(false);
+  /** A recovery code to fall back on, and a key file the vault needs. */
+  let options = $state<UnlockOptions | null>(null);
+  let keyFile = $state<string | null>(null);
+  let recovering = $state(false);
+  const needsKeyFile = $derived(!creating && !!options?.keyFile);
 
   const canHello = $derived(!creating && !!hello?.enrolled && !hello.expired);
   const canPin = $derived(!creating && !!pin?.enrolled && !pin.passwordDue);
@@ -50,12 +64,27 @@
     Promise.all([
       biometric.status().catch(() => null),
       api.pinStatus().catch(() => null),
-    ]).then(([h, p]) => {
+      api.unlockOptions().catch(() => null),
+    ]).then(([h, p, o]) => {
       hello = h;
       pin = p;
+      options = o;
+      keyFile = o?.keyFilePath ?? null;
       ready = true;
     });
   });
+
+  async function chooseKeyFile() {
+    error = null;
+    try {
+      const picked = await api.keyFilePick();
+      if (picked) keyFile = picked;
+    } catch (err) {
+      error = (err as Error).message;
+    }
+  }
+
+  const fileName = (path: string) => path.split(/[\\/]/).pop() || path;
 
   async function focusPassword() {
     await tick();
@@ -146,7 +175,10 @@
   const tooShort = $derived(creating && password.length > 0 && password.length < 8);
   const mismatch = $derived(creating && confirm.length > 0 && confirm !== password);
   const canSubmit = $derived(
-    !busy && password.length > 0 && (!creating || (password.length >= 8 && confirm === password)),
+    !busy &&
+      password.length > 0 &&
+      (!creating || (password.length >= 8 && confirm === password)) &&
+      (!needsKeyFile || !!keyFile),
   );
 
   async function submit(e: SubmitEvent) {
@@ -156,6 +188,7 @@
     error = null;
     try {
       if (creating) await api.createVault(password);
+      else if (needsKeyFile && keyFile) await api.unlockWithKeyFile(password, keyFile);
       else await api.unlock(password);
       password = confirm = "";
       if (await shouldOffer()) {
@@ -166,7 +199,9 @@
     } catch (err) {
       error =
         err instanceof ApiError && err.kind === "wrongPassword"
-          ? "That's not the master password."
+          ? needsKeyFile
+            ? "That's not the master password, or not this vault's key file."
+            : "That's not the master password."
           : (err as Error).message;
       password = creating ? password : "";
       busy = false;
@@ -190,6 +225,15 @@
       <h1>Set up from your PC</h1>
       <p class="lead">Copy your vault from HideOS on your PC to this phone. They keep syncing afterwards.</p>
       <PhonePair setup onCancel={() => (fromPc = false)} onFinished={() => onUnlocked()} />
+    {:else if recovering}
+      <RecoveryUnlock
+        onCancel={() => {
+          recovering = false;
+          usePassword = true;
+          focusPassword();
+        }}
+        onUnlocked={() => onUnlocked()}
+      />
     {:else if view === "ask" && offerFingerprint}
       <h1>Unlock faster with your fingerprint</h1>
       <p class="lead">Next time, touch the sensor instead of typing your master password. You'll still enter it every 14 days.</p>
@@ -294,6 +338,22 @@
           {#if tooShort}<small class="error-text">Use at least 8 characters.</small>{/if}
         </label>
 
+        {#if needsKeyFile}
+          <div class="field">
+            <span>Key file</span>
+            <div class="keyfile" class:missing={!keyFile}>
+              <Icon name="file-lock" size={15} />
+              {#if keyFile}
+                <span class="kf-text mono" title={keyFile}>{fileName(keyFile)}</span>
+                <button type="button" class="btn small" onclick={chooseKeyFile} disabled={busy}>Change</button>
+              {:else}
+                <span class="kf-text">Connect the drive it's on, then choose it.</span>
+                <button type="button" class="btn small" onclick={chooseKeyFile} disabled={busy}>Choose…</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
         {#if creating}
           <label class="field">
             <span>Confirm password</span>
@@ -322,6 +382,12 @@
           {/if}
         </button>
       </form>
+
+      {#if !creating && options?.recovery}
+        <button class="link center quiet" type="button" onclick={() => ((recovering = true), (error = null))} disabled={busy}>
+          Forgot your master password?
+        </button>
+      {/if}
 
       {#if creating && platform.mobile}
         <div class="or" aria-hidden="true"><span>or</span></div>
@@ -430,6 +496,40 @@
   }
   .error-text {
     margin: 0;
+  }
+  .keyfile {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 40px;
+    padding: 4px 4px 4px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .keyfile.missing {
+    border-style: dashed;
+  }
+  .kf-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .missing .kf-text {
+    color: var(--muted);
+    font-size: 12.5px;
+    white-space: normal;
+  }
+  .quiet {
+    margin-top: -4px;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
   }
   .center {
     justify-self: center;

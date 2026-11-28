@@ -84,7 +84,7 @@ pub async fn backups_restore(
         let state = app.state::<AppState>();
         // This can take entries out of the vault on every device: someone at
         // an unlocked PC has to know the master password too.
-        state.with_vault(|v| Ok(v.verify_password(&password)?))?;
+        crate::keyfile::verify_password(&app, &password)?;
         let mode = if replace {
             RestoreMode::Replace
         } else {

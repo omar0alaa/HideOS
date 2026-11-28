@@ -41,6 +41,8 @@
   import SecurityView from "./SecurityView.svelte";
   import Settings, { type SettingsTab } from "./Settings.svelte";
   import TrashView from "./TrashView.svelte";
+  import FilesView from "./FilesView.svelte";
+  import KeyFileNeeded from "./KeyFileNeeded.svelte";
 
   let {
     status,
@@ -53,7 +55,7 @@
     onStatusChanged: () => void;
   } = $props();
 
-  type View = "home" | "items" | "codes" | "profiles" | "security" | "activity" | "settings" | "trash";
+  type View = "home" | "items" | "codes" | "profiles" | "security" | "activity" | "settings" | "trash" | "files";
   type Scope = "all" | "favorites" | "expiring";
 
   let entries = $state<EntrySummary[]>([]);
@@ -63,6 +65,13 @@
   let trashLoaded = $state(false);
   let loaded = $state(false);
   let view = $state<View>("home");
+  /** Files was opened from a file key's "Decrypt a file with this key…". */
+  let decryptWith = $state<{ id: string; title: string } | null>(null);
+  function showFiles(key: { id: string; title: string } | null = null) {
+    decryptWith = key;
+    drawerOpen = false;
+    go("files");
+  }
   let scope = $state<Scope>("all");
   let kindTab = $state<Kind | "all">("all");
   let tagTab = $state("");
@@ -604,6 +613,9 @@
       {@render navItem("trash", "Trash", isNav("trash"), () => go("trash"), trash.length)}
       <div class="sep"></div>
       {@render navItem("dice", "Generator", false, () => (showGenerator = true), 0, "Ctrl+G")}
+      {#if !platform.mobile}
+        {@render navItem("file-lock", "Files", isNav("files"), () => showFiles())}
+      {/if}
       {@render navItem("settings", "Settings", isNav("settings"), () => go("settings"))}
     </nav>
 
@@ -726,6 +738,7 @@
           onShowItems={(s) => go("items", s)}
           onShowSecurity={() => go("security")}
           onShowProfiles={() => go("profiles")}
+          onFiles={platform.mobile ? undefined : () => showFiles()}
           {devMode}
           {syncNote}
           onShowSync={() => {
@@ -771,6 +784,10 @@
         <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
       {:else if view === "activity"}
         <ActivityView onError={handle} />
+      {:else if view === "files"}
+        {#key decryptWith}
+          <FilesView {decryptWith} onError={handle} onOpenEntry={open} onEntriesChanged={load} />
+        {/key}
       {:else}
         <SecurityView {entries} onError={handle} onEntriesChanged={load} onOpen={open} onShowActivity={() => go("activity")} />
       {/if}
@@ -800,9 +817,12 @@
       {templates}
       onManage={manage}
       onChanged={load}
+      onDecryptFile={platform.mobile ? undefined : () => detail && showFiles({ id: detail.id, title: detail.title })}
     />
   </Drawer>
 {/if}
+
+<KeyFileNeeded />
 
 {#if form}
   {#key form}
@@ -846,7 +866,8 @@
   <Modal title="Delete entry?" onClose={() => (confirmDelete = null)} width={400}>
     <p class="confirm">
       <strong>{confirmDelete.title}</strong> goes to the Trash, where you can restore it for 30 days. It's deleted on
-      your other devices too.
+      your other devices too.{#if confirmDelete.kind === "file_key"}
+        Once it leaves the Trash, the file this key opens can't be opened by anyone, ever.{/if}
     </p>
     {#snippet footer()}
       <button class="btn" onclick={() => (confirmDelete = null)}>Cancel</button>
