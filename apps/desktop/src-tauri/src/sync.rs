@@ -7,8 +7,12 @@
 //! so a phone syncing doesn't keep the PC unlocked). A locked vault answers
 //! `Locked`; the master password never crosses the network.
 //!
-//! The PC's static Noise key is made once and kept DPAPI-protected in
-//! `sync-key.json`; paired phones are in `devices.json`.
+//! The PC's static Noise key is made once and kept in `sync-key.json`, sealed
+//! under the vault's local key and then DPAPI-protected, so it can only be
+//! used while the vault is unlocked: a locked PC answers phones "locked" and
+//! closes. Paired phones are in `devices.json`, each with an HMAC under the
+//! vault's local key; only those that check out may connect. Both files from
+//! 0.9.0 are adopted on the first unlock since ([`unlocked`]).
 
 mod devices;
 
@@ -26,7 +30,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use hide_core::{Replica, Uuid};
+use hide_core::{Replica, Uuid, crypto::Key};
 use hide_sync::{
     PairingRequest, PairingSecret, PairingUri, PublicKey, SERVICE_TYPE, Server, ServerConfig,
     StaticKeypair, StoreError, SyncHost, SyncReport, SyncStore, TXT_KEY_HASH, pairing::PAIRING_TTL,
@@ -35,20 +39,31 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
 use windows::core::w;
 
+use devices::Renamed;
 pub(crate) use devices::{Devices, PairedDevice};
 
 use crate::{
     AppState,
     dto::{CmdResult, CommandError},
-    palette, pin,
+    palette,
+    phone_sync::{
+        IDENTITY_CONTEXT, hex, local_key, notify_sync, open_identity, seal_identity, sync_notice,
+        unhex, with_local_key,
+    },
+    pin,
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ports a user may pick; below 1024 are system ports.
 const PORT_RANGE: RangeInclusive<u16> = 1024..=65535;
-const KEY_FILE_VERSION: u32 = 1;
+/// Sealed under the vault's local key inside DPAPI.
+const KEY_FILE_VERSION: u32 = 2;
+/// 0.9.0: DPAPI only. Read once, then sealed.
+const LEGACY_KEY_FILE_VERSION: u32 = 1;
 /// Extra DPAPI entropy, so the PIN's blob and this one can't be swapped.
 const DPAPI_ENTROPY: &[u8] = b"hideos-sync-static-key-v1";
+/// For [`hide_core::Vault::local_key`]: the paired phones' HMACs.
+const DEVICES_CONTEXT: &[u8] = b"hideos sync devices";
 
 struct Runtime {
     server: Option<Server>,
@@ -84,7 +99,11 @@ pub(crate) struct SyncState {
     enabled: AtomicBool,
     port: AtomicU16,
     runtime: Mutex<Runtime>,
-    identity: OnceLock<StaticKeypair>,
+    /// This PC's public key once known, for mDNS and Settings. The private
+    /// key is never kept: it's opened from the sealed file when needed.
+    public_key: Mutex<Option<PublicKey>>,
+    /// One reader or maker of the key file at a time.
+    identity_lock: Mutex<()>,
     devices: OnceLock<Devices>,
     pairing: Mutex<Option<ActivePairing>>,
     pending: Mutex<Option<PendingPair>>,
@@ -101,7 +120,8 @@ impl Default for SyncState {
                 mdns: None,
                 error: None,
             }),
-            identity: OnceLock::new(),
+            public_key: Mutex::new(None),
+            identity_lock: Mutex::new(()),
             devices: OnceLock::new(),
             pairing: Mutex::new(None),
             pending: Mutex::new(None),
@@ -161,29 +181,18 @@ fn key_path(app: &AppHandle) -> CmdResult<PathBuf> {
 struct KeyFile {
     version: u32,
     public_key: PublicKey,
-    /// Hex of the DPAPI-protected private key.
+    /// Hex of the DPAPI-protected private key, sealed under the vault's
+    /// local key first (version 2) or not (version 1).
     private_key: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn read_key_file(path: &Path) -> Option<KeyFile> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
-}
-
-fn read_key(path: &Path) -> Option<StaticKeypair> {
-    let file: KeyFile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    if file.version != KEY_FILE_VERSION {
-        return None;
-    }
+/// The key in `file`, and whether it's a 0.9.0 one that should be sealed.
+/// `None` if it can't be opened: another Windows account or vault, or tampered.
+fn open_key(file: &KeyFile, local: &Key) -> Option<(StaticKeypair, bool)> {
     let plain = pin::dpapi_with(
         &unhex(&file.private_key)?,
         false,
@@ -191,14 +200,17 @@ fn read_key(path: &Path) -> Option<StaticKeypair> {
         w!("HideOS sync key"),
     )
     .ok()?;
-    let private: [u8; 32] = plain.as_slice().try_into().ok()?;
-    let keys = StaticKeypair::from_private(private);
-    (*keys.public() == file.public_key).then_some(keys)
+    let keys = match file.version {
+        KEY_FILE_VERSION => open_identity(local, &file.public_key, &plain)?,
+        LEGACY_KEY_FILE_VERSION => StaticKeypair::from_private(plain.as_slice().try_into().ok()?),
+        _ => return None,
+    };
+    (*keys.public() == file.public_key).then_some((keys, file.version == LEGACY_KEY_FILE_VERSION))
 }
 
-fn write_key(path: &Path, keys: &StaticKeypair) -> CmdResult<()> {
+fn write_key(path: &Path, keys: &StaticKeypair, local: &Key) -> CmdResult<()> {
     let protected = pin::dpapi_with(
-        keys.private_bytes().as_slice(),
+        &seal_identity(local, keys)?,
         true,
         DPAPI_ENTROPY,
         w!("HideOS sync key"),
@@ -219,34 +231,94 @@ fn write_key(path: &Path, keys: &StaticKeypair) -> CmdResult<()> {
     fs::rename(&tmp, path).map_err(fail)
 }
 
-/// The PC's static key, made on first use. If the file can't be read (e.g.
-/// copied from another Windows account), a new key is made and the paired
-/// phones are forgotten: they'd be pinned to the old key anyway.
-fn identity(app: &AppHandle) -> CmdResult<StaticKeypair> {
+/// The PC's static key. It's sealed under the vault, so this needs the vault
+/// unlocked ([`CommandError::Locked`] otherwise); a 0.9.0 key file gets sealed
+/// here. With `make`, a missing key is made (and the vault's local secret if
+/// need be), and so is a new one if the file can't be opened (copied from
+/// another Windows account or vault, or tampered with), forgetting the paired
+/// phones, which are pinned to the old key anyway. Without `make` (a phone
+/// connecting) a missing or unreadable key is just unavailable.
+fn identity(app: &AppHandle, make: bool) -> CmdResult<StaticKeypair> {
     let state = app.state::<AppState>();
-    if let Some(keys) = state.sync.identity.get() {
-        return Ok(keys.clone());
-    }
+    let _g = guard(&state.sync.identity_lock);
     let path = key_path(app)?;
-    let keys = match read_key(&path) {
-        Some(keys) => keys,
+    let file = read_key_file(&path);
+    if !make && file.is_none() {
+        return Err(CommandError::Locked);
+    }
+    let local = if make {
+        with_local_key(&state, IDENTITY_CONTEXT, |_, _| Ok(()))?;
+        local_key(&state, IDENTITY_CONTEXT)
+    } else {
+        local_key(&state, IDENTITY_CONTEXT)
+    }
+    .ok_or(CommandError::Locked)?;
+    let keys = match file.as_ref().and_then(|f| open_key(f, &local)) {
+        Some((keys, legacy)) => {
+            if legacy {
+                write_key(&path, &keys, &local)?;
+            }
+            keys
+        }
+        None if !make => {
+            return Err(CommandError::Failed(
+                "the sync key couldn't be opened".into(),
+            ));
+        }
         None => {
             if path.exists() {
-                eprintln!("[sync] the sync key couldn't be read; making a new one");
+                eprintln!("[sync] the sync key couldn't be opened; making a new one");
                 if let Ok(devices) = state.sync.devices() {
-                    for d in devices.list().unwrap_or_default() {
-                        let _ = devices.remove(d.id);
-                    }
+                    let _ = devices.clear();
                 }
             }
             let keys =
                 StaticKeypair::generate().map_err(|e| CommandError::Failed(e.to_string()))?;
-            write_key(&path, &keys)?;
+            write_key(&path, &keys, &local)?;
             keys
         }
     };
-    let _ = state.sync.identity.set(keys);
-    Ok(state.sync.identity.get().expect("just set").clone())
+    *guard(&state.sync.public_key) = Some(*keys.public());
+    Ok(keys)
+}
+
+/// This PC's public key if known: from memory, else from the key file (not
+/// checked until the vault opens it; only for mDNS).
+fn known_public_key(app: &AppHandle) -> Option<PublicKey> {
+    let state = app.state::<AppState>();
+    let known = *guard(&state.sync.public_key);
+    known.or_else(|| Some(read_key_file(&key_path(app).ok()?)?.public_key))
+}
+
+/// After any unlock. On the first unlock of a vault that has no local secret
+/// yet (the first since 0.9.1), the paired phones in `devices.json` are
+/// trusted as they are, once, and a 0.9.0 sync key is sealed under the vault:
+/// nobody has to pair again. Later a list changed outside HideOS doesn't
+/// check out, whatever its version says.
+pub(crate) fn unlocked(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let adopted = with_local_key(&state, DEVICES_CONTEXT, |key, first| {
+        match state.sync.devices() {
+            Ok(devices) if first => devices
+                .adopt(key)
+                .map_err(|e| CommandError::Failed(format!("couldn't adopt paired phones: {e}"))),
+            _ => Ok(0),
+        }
+    });
+    match adopted {
+        Ok(0) => {}
+        Ok(n) => eprintln!("[sync] kept {n} paired phone(s) from before"),
+        Err(e) => eprintln!("[sync] {}", describe(e)),
+    }
+    match identity(app, false) {
+        Ok(_) | Err(CommandError::Locked) => {}
+        Err(e) => eprintln!("[sync] {}", describe(e)),
+    }
+}
+
+/// The open vault's key for the paired phones' HMACs.
+fn devices_key(state: &AppState) -> Option<Key> {
+    local_key(state, DEVICES_CONTEXT)
 }
 
 fn save_settings(app: &AppHandle, edit: impl FnOnce(&mut palette::Settings)) -> CmdResult<()> {
@@ -350,16 +422,13 @@ fn host_label(name: &str) -> String {
 }
 
 /// Best effort: a network without multicast still syncs by address.
-fn advertise(keys: &StaticKeypair, port: u16, bind: IpAddr) -> Option<mdns_sd::ServiceDaemon> {
+fn advertise(key: &PublicKey, port: u16, bind: IpAddr) -> Option<mdns_sd::ServiceDaemon> {
     if bind.is_loopback() {
         return None;
     }
     let daemon = mdns_sd::ServiceDaemon::new().ok()?;
     let name = pc_name();
-    let props = [
-        (TXT_KEY_HASH, keys.public().key_hash()),
-        ("v", "1".to_owned()),
-    ];
+    let props = [(TXT_KEY_HASH, key.key_hash()), ("v", "1".to_owned())];
     let info = mdns_sd::ServiceInfo::new(
         SERVICE_TYPE,
         &name,
@@ -383,7 +452,6 @@ fn start_listener(app: &AppHandle) -> Result<(), String> {
     if rt.server.is_some() {
         return Ok(());
     }
-    let keys = identity(app).map_err(describe)?;
     let port = state.sync.port.load(Ordering::Relaxed);
     let bind = bind_ip();
     let listener = TcpListener::bind((bind, port)).map_err(|e| {
@@ -395,15 +463,26 @@ fn start_listener(app: &AppHandle) -> Result<(), String> {
     })?;
     let host = Arc::new(DesktopHost {
         app: app.clone(),
-        keys: keys.clone(),
         name: pc_name(),
     });
     let server =
         Server::start(listener, host, ServerConfig::default()).map_err(|e| e.to_string())?;
-    rt.mdns = advertise(&keys, port, bind);
+    // Without a key yet there's nothing to find; pairing makes one.
+    rt.mdns = known_public_key(app).and_then(|key| advertise(&key, port, bind));
     rt.server = Some(server);
     rt.error = None;
     Ok(())
+}
+
+/// Starts advertising once the PC has a key, if the listener runs without.
+fn advertise_if_needed(app: &AppHandle, key: &PublicKey) {
+    let state = app.state::<AppState>();
+    let mut rt = guard(&state.sync.runtime);
+    if rt.mdns.is_none()
+        && let Some(port) = rt.server.as_ref().map(|s| s.local_addr().port())
+    {
+        rt.mdns = advertise(key, port, bind_ip());
+    }
 }
 
 fn stop_listener(state: &AppState) {
@@ -473,7 +552,6 @@ pub(crate) fn shutdown(state: &AppState) {
 
 struct DesktopHost {
     app: AppHandle,
-    keys: StaticKeypair,
     name: String,
 }
 
@@ -519,11 +597,23 @@ struct Synced {
     changed: bool,
     received: usize,
     deleted: usize,
+    /// Entries this sync removed here, and entries whose content it replaced.
+    removed: usize,
+    replaced: usize,
+    /// For a toast when it removed or replaced any.
+    notice: Option<String>,
 }
 
 impl SyncHost for DesktopHost {
-    fn identity(&self) -> &StaticKeypair {
-        &self.keys
+    fn identity(&self) -> Option<StaticKeypair> {
+        match identity(&self.app, false) {
+            Ok(keys) => Some(keys),
+            Err(CommandError::Locked) => None,
+            Err(e) => {
+                self.log(&describe(e));
+                None
+            }
+        }
     }
 
     fn device_name(&self) -> String {
@@ -532,7 +622,10 @@ impl SyncHost for DesktopHost {
 
     fn paired_devices(&self) -> Vec<PublicKey> {
         let state = self.state();
-        match state.sync.devices().map(|d| d.keys()) {
+        let Some(key) = devices_key(&state) else {
+            return Vec::new();
+        };
+        match state.sync.devices().map(|d| d.trusted_keys(&key)) {
             Ok(Ok(keys)) => keys,
             Ok(Err(e)) => {
                 self.log(&format!("couldn't read paired phones: {e}"));
@@ -572,11 +665,14 @@ impl SyncHost for DesktopHost {
         let sync = &state.sync;
         let id = sync.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let words = |w: [&str; 4]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let desktop_fingerprint = guard(&sync.public_key)
+            .map(|k| words(k.fingerprint()))
+            .unwrap_or_default();
         let dto = DevicePairRequest {
             request_id: id,
             name: request.device_name.clone(),
             fingerprint: words(request.device_fingerprint()),
-            desktop_fingerprint: words(self.keys.public().fingerprint()),
+            desktop_fingerprint,
             address: request.address.ip().to_string(),
         };
         let (tx, rx) = mpsc::channel();
@@ -611,12 +707,16 @@ impl SyncHost for DesktopHost {
 
     fn add_device(&self, request: &PairingRequest) -> Result<(), StoreError> {
         let state = self.state();
-        let devices = state.sync.devices().map_err(|e| StoreError(describe(e)))?;
+        let fail = |e| StoreError(describe(e));
+        let devices = state.sync.devices().map_err(fail)?;
+        with_local_key(&state, DEVICES_CONTEXT, |_, _| Ok(())).map_err(fail)?;
+        let key = devices_key(&state).ok_or_else(|| fail(CommandError::Locked))?;
         devices
             .add(
                 request.device_key,
                 &request.device_name,
                 Some(request.address.to_string()),
+                &key,
             )
             .map(drop)
             .map_err(StoreError::new)
@@ -624,26 +724,40 @@ impl SyncHost for DesktopHost {
 
     fn synced(&self, device: &PublicKey, address: SocketAddr, report: &SyncReport) {
         let state = self.state();
+        let key = devices_key(&state);
         let name = state
             .sync
             .devices()
             .ok()
             .and_then(|d| {
-                d.touch(device, address.to_string(), Utc::now())
+                d.touch(device, address.to_string(), Utc::now(), key.as_ref())
                     .ok()
                     .flatten()
             })
             .unwrap_or_else(|| report.peer_name.clone());
+        let (removed, replaced) = (report.merge.entries_removed, report.merge.entries_replaced);
+        let notice = sync_notice(&name, removed, replaced);
+        if let Some(text) = &notice {
+            notify_sync(&self.app, text);
+        }
         let event = Synced {
             device: name,
             changed: report.changed,
             received: report.merge.received,
             deleted: report.merge.deleted,
+            removed,
+            replaced,
+            notice,
         };
         #[cfg(debug_assertions)]
         e2e::note(&format!(
-            "synced device={} changed={} received={} deleted={}",
-            event.device, event.changed, event.received, event.deleted
+            "synced device={} changed={} received={} deleted={} removed={} replaced={}",
+            event.device,
+            event.changed,
+            event.received,
+            event.deleted,
+            event.removed,
+            event.replaced
         ));
         let _ = self.app.emit("vault-synced", event);
     }
@@ -704,11 +818,7 @@ fn status(state: &AppState) -> SyncStatus {
         listening: listening.is_some(),
         error: rt.error.clone(),
         address: listening.and_then(|a| lan_ipv4().map(|ip| format!("{ip}:{}", a.port()))),
-        fingerprint: state
-            .sync
-            .identity
-            .get()
-            .map(|k| k.public().fingerprint_text()),
+        fingerprint: guard(&state.sync.public_key).map(|k| k.fingerprint_text()),
     }
 }
 
@@ -728,8 +838,10 @@ fn set_enabled(app: &AppHandle, enabled: bool) -> CmdResult<()> {
 
 #[tauri::command]
 pub fn sync_status(app: AppHandle, state: State<'_, AppState>) -> SyncStatus {
-    // Make the key now, so Settings can show its fingerprint.
-    let _ = identity(&app);
+    // Make the key now (unlocked), so Settings can show its fingerprint.
+    if let Ok(keys) = identity(&app, true) {
+        advertise_if_needed(&app, keys.public());
+    }
     status(&state)
 }
 
@@ -822,7 +934,8 @@ fn start_pairing(app: &AppHandle) -> CmdResult<(PairingCode, zeroize::Zeroizing<
     let host = lan_ipv4().ok_or_else(|| {
         CommandError::Invalid("Connect this PC to Wi-Fi or a local network first.".into())
     })?;
-    let keys = identity(app)?;
+    let keys = identity(app, true)?;
+    advertise_if_needed(app, keys.public());
     let secret = PairingSecret::generate().map_err(|e| CommandError::Failed(e.to_string()))?;
     let name = pc_name();
     let uri = PairingUri {
@@ -879,12 +992,15 @@ pub fn sync_pair_decision(state: State<'_, AppState>, request_id: u64, approve: 
     }
 }
 
+/// The paired phones, each marked trusted or not (checked against the open
+/// vault; while locked, none is).
 #[tauri::command]
 pub fn sync_devices(state: State<'_, AppState>) -> CmdResult<Vec<PairedDevice>> {
+    let key = devices_key(&state);
     state
         .sync
         .devices()?
-        .list()
+        .list(key.as_ref())
         .map_err(|e| CommandError::Failed(format!("Couldn't read paired phones: {e}")))
 }
 
@@ -894,10 +1010,14 @@ pub fn sync_device_rename(state: State<'_, AppState>, id: Uuid, name: String) ->
     if name.trim().is_empty() {
         return Err(CommandError::Invalid("Give it a name.".into()));
     }
-    match state.sync.devices()?.rename(id, &name) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(CommandError::Invalid(
+    let key = devices_key(&state).ok_or(CommandError::Locked)?;
+    match state.sync.devices()?.rename(id, &name, &key) {
+        Ok(Renamed::Done) => Ok(()),
+        Ok(Renamed::NotFound) => Err(CommandError::Invalid(
             "That phone is no longer paired.".into(),
+        )),
+        Ok(Renamed::Untrusted) => Err(CommandError::Invalid(
+            "This phone isn't trusted. Remove it and pair it again.".into(),
         )),
         Err(e) => Err(CommandError::Failed(format!(
             "Couldn't rename the phone: {e}"
@@ -1036,26 +1156,71 @@ mod tests {
         assert!(!wait_for_answer(&rx, Duration::from_secs(30), &|| false));
     }
 
+    fn local(n: u8) -> Key {
+        hide_core::crypto::key_from_material(b"test vault", &[n])
+    }
+
+    fn open(path: &Path, local: &Key) -> Option<(StaticKeypair, bool)> {
+        open_key(&read_key_file(path)?, local)
+    }
+
     #[test]
-    fn the_key_file_round_trips_through_dpapi() {
+    fn the_key_file_is_sealed_under_the_vault_and_dpapi() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sync-key.json");
         let keys = StaticKeypair::generate().unwrap();
-        write_key(&path, &keys).unwrap();
+        write_key(&path, &keys, &local(1)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains(&hex(keys.private_bytes().as_slice())),
             "stored protected"
         );
-        assert_eq!(read_key(&path).unwrap().public(), keys.public());
+        let (opened, legacy) = open(&path, &local(1)).unwrap();
+        assert_eq!(opened.public(), keys.public());
+        assert!(!legacy);
+        // DPAPI alone (code running as the user, the vault locked) isn't enough.
+        assert!(open(&path, &local(2)).is_none(), "another vault's key");
 
         // A file whose public key doesn't match its private key is refused.
         let mut file: KeyFile = serde_json::from_str(&text).unwrap();
         file.public_key = PublicKey::from_bytes([1; 32]);
         fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        assert!(read_key(&path).is_none());
+        assert!(open(&path, &local(1)).is_none());
         fs::write(&path, b"{}").unwrap();
-        assert!(read_key(&path).is_none());
+        assert!(read_key_file(&path).is_none());
+    }
+
+    #[test]
+    fn a_090_key_file_opens_and_is_sealed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync-key.json");
+        let keys = StaticKeypair::generate().unwrap();
+        // What 0.9.0 wrote: DPAPI only.
+        let protected = pin::dpapi_with(
+            keys.private_bytes().as_slice(),
+            true,
+            DPAPI_ENTROPY,
+            w!("HideOS sync key"),
+        )
+        .unwrap();
+        let old = KeyFile {
+            version: LEGACY_KEY_FILE_VERSION,
+            public_key: *keys.public(),
+            private_key: hex(&protected),
+        };
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (opened, legacy) = open(&path, &local(1)).unwrap();
+        assert!(legacy);
+        assert_eq!(
+            opened.public(),
+            keys.public(),
+            "the same key: no re-pairing"
+        );
+        write_key(&path, &opened, &local(1)).unwrap();
+        assert_eq!(read_key_file(&path).unwrap().version, KEY_FILE_VERSION);
+        let (again, legacy) = open(&path, &local(1)).unwrap();
+        assert!(!legacy);
+        assert_eq!(again.public(), keys.public());
     }
 
     #[test]
@@ -1099,6 +1264,7 @@ mod tests {
     #[test]
     fn small_helpers() {
         assert_eq!(unhex(&hex(&[0, 1, 254, 255])).unwrap(), [0, 1, 254, 255]);
+        assert!(unhex("é0").is_none());
         assert!(unhex("abc").is_none());
         assert!(unhex("zz").is_none());
         assert_eq!(host_label("OMAR's PC"), "omar-s-pc");

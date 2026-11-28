@@ -128,11 +128,13 @@
       <span class="tile raised round xl"><Icon name="monitor" size={18} /></span>
       <div class="head-text">
         <h3 class="card-title">{status.desktopName ?? "Your PC"}</h3>
-        <p class="state" class:bad={!!status.lastError || status.removed} role="status">
+        <p class="state" class:bad={!!status.lastError || status.removed || status.untrusted} role="status">
           {#if status.syncing}
             <span class="spinner" aria-hidden="true"></span> Syncing…
           {:else if status.removed}
             <Icon name="alert" size={14} /> Removed on your PC
+          {:else if status.untrusted}
+            <Icon name="alert" size={14} /> Pairing not trusted
           {:else if status.lastError}
             <Icon name="alert" size={14} /> The last sync didn't work
           {:else if lastSynced}
@@ -146,6 +148,11 @@
 
     {#if status.removed}
       <p class="warn-box">This phone was removed from HideOS on your PC. Pair again.</p>
+      <button class="btn primary big wide" onclick={pairAgain}><Icon name="qr" size={17} /> Pair again</button>
+    {:else if status.untrusted}
+      <p class="warn-box">
+        The pairing with your PC was changed outside HideOS, so this phone doesn't sync with it. Pair again to fix it.
+      </p>
       <button class="btn primary big wide" onclick={pairAgain}><Icon name="qr" size={17} /> Pair again</button>
     {:else}
       {#if status.lastError}

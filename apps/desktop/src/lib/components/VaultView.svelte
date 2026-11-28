@@ -454,8 +454,11 @@
     window.addEventListener("keydown", activity);
     window.addEventListener("focus", onFocus);
     window.addEventListener("click", closeMenus);
-    // A phone synced: show what it brought.
-    const offSynced = api.onVaultSynced(() => load());
+    // A phone synced: show what it brought, and say so if it removed or replaced entries.
+    const offSynced = api.onVaultSynced((e) => {
+      load();
+      if (e.notice) toast(e.notice);
+    });
     let offPhone = () => {};
     if (platform.mobile) {
       api.phoneSyncStatus().then((s) => (phoneSync = s)).catch(() => {});

@@ -59,7 +59,10 @@ deleted what they had to). Output is sorted (records by `created`, then id).
 
 `merge(local, remote, options) -> (merged, report)` is commutative in result (both sides end up
 identical), idempotent (syncing twice changes nothing), and different `vault_id`s are an error; a
-side without one (a phone pairing with an empty vault) takes the other's. The tests include
+side without one (a phone pairing with an empty vault) takes the other's. The report, seen from
+`local`, also counts `entries_removed` (local entries the other side deleted) and
+`entries_replaced` (local entries whose content the other side's version replaced; a different
+`last_used` alone doesn't count). The tests include
 property tests over random edits on three devices (PC + two phones) checking convergence, and with
 no deletes, that every secret ever set survives.
 
@@ -79,13 +82,15 @@ no deletes, that every secret ever set survives.
 3. Phone → `PairRequest { protocol, device_name }`. Desktop: shows "Pair {phone name}?" with the
    4-word fingerprint of the phone's key (which the phone also shows) and this PC's fingerprint.
    Deny is the default; unanswered requests, or a phone that hangs up, are denied after 2 minutes.
-   On approval it stores the phone's static public key, name and dates in `devices.json`, answers
-   `PairAnswer { approved }`, and runs a normal sync in the same session, which sends the phone the
-   whole vault.
+   On approval it stores the phone's static public key, name and dates in `devices.json` (see
+   "Paired devices" below), answers `PairAnswer { approved }`, and runs a normal sync in the same
+   session, which sends the phone the whole vault.
 4. The phone pairs into an empty store (`hide_sync::MemoryStore`), then creates its vault from that
    snapshot, protected by a master password chosen on the phone (it suggests using the same one),
    and stores the desktop's static key, last address and `vault_id` (`PairedDesktop`). If the first
-   sync fails (e.g. the PC locked meanwhile) the pairing still stands; the phone syncs later.
+   sync fails (e.g. the PC locked meanwhile) the pairing still stands; the phone syncs later. A
+   phone without a vault yet pairs with a key it keeps in memory; that key and the paired PC are
+   written (sealed and signed, below) only once the vault exists, so backing out leaves nothing.
 
 Fingerprints are 4 words from the EFF short word list #1 (1296 words, about 41 bits) over
 `SHA-256("hideos-sync-fingerprint-v1" || key)`. The list is embedded unchanged from eff.org and is
@@ -95,9 +100,44 @@ AGPL-3.0 as packaged; hide-sync doesn't use it.)
 After pairing, every connection uses `Noise_KK_25519_ChaChaPoly_BLAKE2s`: both sides already know
 each other's static keys, so an unknown device simply can't complete the handshake. The phone
 doesn't name itself in the clear; the PC tries each paired key on the first handshake message and
-only the right one decrypts. Each side's static key lives in its own keystore-protected settings,
-never in the vault: desktop `sync-key.json` in the app's local data folder, the private key
-DPAPI-wrapped (current user, with its own entropy); Android: Keystore-wrapped.
+only the right one decrypts.
+
+Each side's static key lives outside the vault, in `sync-key.json` (desktop: the app's local data
+folder; Android: the app's private folder), sealed twice: XChaCha20-Poly1305 under the vault's
+local key (`Vault::local_key(b"hideos sync identity")`, a per-vault secret that isn't synced or
+exported and survives a master-password change), then DPAPI (current user, its own entropy) or the
+Android Keystore. So code running as the user can't use it while the vault is locked, and it's
+only in memory while a handshake needs it. File version 2; 0.9.0's version 1 (DPAPI or Keystore
+only) is sealed on the first unlock, keeping the same key. A key file the vault can't open
+(another vault, tampered with) is replaced by a new key the next time Settings or pairing needs
+one, and the pairings go with it.
+
+While the PC's vault is locked it has no usable key, so it can't complete a handshake. It reads the
+phone's first handshake message, answers with an empty frame (no handshake message is ever empty)
+and hangs up; the phone reports `SyncError::Locked` ("Your PC is locked or can't be reached right
+now…") and retries later. A locked PC gives every connection this answer, paired or not. A 0.9.0 phone doesn't know
+the empty frame and shows "The encrypted connection failed" until the PC is unlocked; it isn't told
+it was removed.
+
+### Paired devices
+
+Who may receive the vault is decided by two small files outside it, so both carry an HMAC-SHA256
+under the vault's local key:
+
+- PC: `devices.json` (version 2). Each phone's record has a `mac` over its id, public key, name
+  and pairing date (`b"hideos sync devices"`); when it last synced and from where aren't covered.
+  Only records that check out against the open vault may connect. Others (added by another
+  program, or changed) can't sync; Settings → Devices shows them as "Not trusted" with Remove.
+- Phone: `paired-desktop.json` (version 2) has a `mac` over the PC's key and pairing date
+  (`b"hideos sync paired desktop"`); the PC's name and address change freely. A record that
+  doesn't check out isn't used, and Settings says to pair again.
+
+Both 0.9.0 files are adopted once, as they are, on the first unlock of a vault that has no local
+secret yet (the unlock hook runs before anything else can make one), so nobody has to pair again.
+After that a file changed outside HideOS doesn't check out, whatever its `version` says. Limits:
+whoever can write these files before that first unlock gets adopted too, and an older copy of a
+signed file (say, with a phone that was removed since) still checks out if put back, since nothing
+outside the vault can tell old from new.
 
 Revoking a device on the desktop deletes its key; the phone then gets a handshake failure
 (`SyncError::Rejected`) and says "This phone was removed from HideOS on your PC".
@@ -118,7 +158,7 @@ Revoking a device on the desktop deletes its key; the phone then gets a handshak
 On the wire: the phone first sends an 8-byte preamble, `hideos` + version byte `1` + mode (`P`
 pairing, `S` sync), which selects the handshake and is also the Noise prologue (so altering it
 breaks the handshake). Then every Noise message is a frame: 2-byte big-endian length + message (at
-most 65535 bytes). Nothing else is ever sent in the clear.
+most 65535 bytes). Nothing else is ever sent in the clear, except a locked PC's empty frame.
 
 Each application message is one JSON object (JSON rather than CBOR: the vault is JSON already and
 record hashes are over it) with a `type` field, split into chunks that each fit one transport
@@ -127,17 +167,19 @@ message: `[u32 BE chunk number from 0][u8 1 = last, 0 = more][data]`. A message 
 session can't be replayed either, since keys depend on fresh ephemerals.
 
 1. Phone → `Hello { protocol: 1, device_name, vault_id }` (`vault_id: null` only from an empty store
-   while pairing). PC → `Hello { protocol, device_name, vault_id, time }`, or `Locked` if its vault is
-   locked (the phone shows "Unlock HideOS on your PC to sync" and retries later), or
-   `Error { code: different_vault | unsupported_protocol | … }`. Syncing never needs the master
-   password on the wire.
+   while pairing). PC → `Hello { protocol, device_name, vault_id, time }`, or `Locked` if its vault
+   locked since the handshake (the phone says the PC is locked and retries later), or `Error { code: different_vault | unsupported_protocol | … }`. Syncing never needs the
+   master password on the wire.
 2. Both send a `Manifest { entries: [{ id, rev, updated, hash }], profiles: [...], deleted_entries,
    deleted_profiles }` (deletion records travel whole: they're small and hold nothing secret).
    Phone first, then PC.
 3. Each sends `Records { entries, profiles }`: the full records the other lacks or has in another
    version (by hash). Phone first, then PC. Each side rebuilds the other's full replica from its
    manifest, the records received and its own copies of the identical ones, refusing anything that
-   doesn't match its hash, isn't listed, or doesn't look like a valid vault.
+   doesn't match its hash, isn't listed, or doesn't look like a valid vault: more than 200,000
+   records or deletion records, a text over 1 MiB, a list (tags, URLs, scopes, history, profile
+   variables) over 1,000 items, over 64 MiB of text in all, a deletion record dated more than a day
+   past the PC's `time` (it would never be pruned), or a `rev` far beyond ours.
 4. Both run the same `merge`, pruning deletion records older than the PC's `time` minus 180 days, so
    they prune the same ones.
 5. The PC saves first and sends `Done { vault_hash, settled }`; the phone saves and answers
@@ -152,6 +194,12 @@ On the desktop, syncs read and write the vault through the same session lock and
 refresh-from-disk-then-save path as every other change, without counting as user activity (a phone
 syncing doesn't keep the PC unlocked). After a sync the app emits `vault-synced` and the open UI
 reloads its entries.
+
+A save that writes what a sync merged in also keeps the file it replaces as that day's "before
+sync" copy in the backups folder (`Vault::apply_replica`). When a sync removed entries on this
+device or replaced their content with the other side's version, both apps say so in a toast and a
+system notification, e.g. "Sync with Pixel 9 removed 3 entries. A copy from before the sync is
+kept with your backups." (`vault-synced` carries `removed`, `replaced` and that `notice`).
 
 ## When it syncs
 
@@ -192,9 +240,17 @@ The PC side is `hide_sync::Server::start(listener, Arc<impl SyncHost>, ServerCon
 - One-time pairing secret + key pinning from the QR = no trust-on-first-use over the network.
 - The desktop never sends anything to an unpaired key, and a paired phone gets data only while the
   desktop vault is unlocked.
-- Failed handshakes are rate-limited per source IP: after 10 in a minute, its connections are closed
-  unread until the oldest failure is a minute old. At most 8 connections are served at once.
-- Records from a phone are checked against their manifest hashes and for basic validity (unique
-  ids and profile names, valid names) before merging.
+- Failures are rate-limited per source IP: after 10 in a minute, its connections are closed unread
+  until the oldest failure is a minute old. A failed handshake counts, and so does a connection
+  that fails after it: a replayed first KK message still decrypts, so the PC answers it, but the
+  next message doesn't.
+- The whole handshake, up to the phone's first encrypted message, must finish within 10 seconds
+  however slowly it trickles in (then 20 seconds per read). At most 8 connections are served at
+  once, and 3 from one address.
+- Records from a phone are checked against their manifest hashes, for basic validity (unique ids
+  and profile names, valid names) and against the size limits above before merging.
+- The paired-device files are authenticated and the sync keys sealed under the vault (above): code
+  running as the user can't add a phone or point a phone at another PC, and can't use either
+  device's key while its vault is locked.
 - Debug builds have a test hook (`HIDE_SYNC_E2E_DIR`, see `sync.rs`) that unlocks from a file and can
   auto-approve pairing; it isn't compiled into release builds.

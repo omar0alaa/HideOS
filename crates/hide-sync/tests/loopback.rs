@@ -32,6 +32,8 @@ struct TestPc {
     logs: Mutex<Vec<String>>,
     /// Edits the vault the first time it's saved, as if the user did during a sync.
     edit_during_sync: AtomicBool,
+    /// The PC's key is sealed under its vault: unavailable while locked.
+    key_locked: AtomicBool,
 }
 
 impl TestPc {
@@ -46,6 +48,7 @@ impl TestPc {
             synced: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             edit_during_sync: AtomicBool::new(false),
+            key_locked: AtomicBool::new(false),
         })
     }
 
@@ -103,8 +106,8 @@ impl SyncStore for TestPc {
 }
 
 impl SyncHost for TestPc {
-    fn identity(&self) -> &StaticKeypair {
-        &self.keys
+    fn identity(&self) -> Option<StaticKeypair> {
+        (!self.key_locked.load(Ordering::SeqCst)).then(|| self.keys.clone())
     }
     fn device_name(&self) -> String {
         "Test PC".into()
@@ -485,6 +488,151 @@ fn a_locked_pc_says_so_and_sends_nothing() {
     pc.store.set_locked(false);
     phone.sync(&pc, &server).unwrap();
     assert_eq!(phone.store.contents().entries.len(), 2);
+}
+
+#[test]
+fn a_pc_without_its_key_says_its_locked_and_closes() {
+    let pc = TestPc::with_entries(2);
+    let server = start_with(
+        &pc,
+        ServerConfig {
+            max_failures: 2,
+            ..ServerConfig::default()
+        },
+    );
+    let phone = Phone::new();
+    let uri = pc.show_qr(&server);
+    pc.key_locked.store(true, Ordering::SeqCst);
+
+    // Not "removed": locked, which is worth retrying.
+    let err = phone.pair(&uri).unwrap_err();
+    assert!(matches!(err, SyncError::Locked), "{err:?}");
+    assert!(pc.asked.lock().unwrap().is_empty());
+    pc.key_locked.store(false, Ordering::SeqCst);
+    phone.pair(&uri).unwrap().sync.unwrap();
+
+    pc.key_locked.store(true, Ordering::SeqCst);
+    let saves = pc.store.saves();
+    for _ in 0..4 {
+        let err = phone.sync(&pc, &server).unwrap_err();
+        assert!(matches!(err, SyncError::Locked), "{err:?}");
+        assert!(err.is_transient());
+    }
+    assert_eq!(pc.store.saves(), saves);
+    assert_eq!(pc.synced.lock().unwrap().len(), 1);
+
+    // An unknown device gets the same answer: a locked PC can't tell.
+    assert!(matches!(
+        Phone::new().sync(&pc, &server),
+        Err(SyncError::Locked)
+    ));
+
+    // Those weren't failures: once unlocked, it syncs straight away.
+    pc.key_locked.store(false, Ordering::SeqCst);
+    phone.sync(&pc, &server).unwrap();
+}
+
+#[test]
+fn a_slow_handshake_is_cut_off() {
+    let pc = TestPc::with_entries(1);
+    let server = start_with(
+        &pc,
+        ServerConfig {
+            handshake_timeout: Duration::from_millis(600),
+            ..ServerConfig::default()
+        },
+    );
+    let mut slow = TcpStream::connect(server.local_addr()).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    slow.write_all(b"hideos\x01S").unwrap();
+    // A byte every 150 ms: no single read waits long, but the whole does.
+    let mut writer = slow.try_clone().unwrap();
+    let trickle = thread::spawn(move || {
+        let started = std::time::Instant::now();
+        for _ in 0..40 {
+            if writer.write_all(&[0]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        started.elapsed()
+    });
+    let started = std::time::Instant::now();
+    let mut sink = Vec::new();
+    let _ = slow.read_to_end(&mut sink);
+    let closed_after = started.elapsed();
+    assert!(sink.is_empty());
+    assert!(
+        closed_after < Duration::from_secs(3),
+        "closed after {closed_after:?}"
+    );
+    let _ = slow.shutdown(Shutdown::Both);
+    trickle.join().unwrap();
+}
+
+#[test]
+fn connections_from_one_address_are_capped() {
+    let pc = TestPc::with_entries(1);
+    let server = start_with(
+        &pc,
+        ServerConfig {
+            max_connections_per_ip: 1,
+            ..ServerConfig::default()
+        },
+    );
+    let phone = Phone::new();
+    phone.pair(&pc.show_qr(&server)).unwrap().sync.unwrap();
+
+    // An idle connection holds this address's only slot...
+    let idle = TcpStream::connect(server.local_addr()).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let err = phone.sync(&pc, &server).unwrap_err();
+    assert!(
+        matches!(err, SyncError::Rejected | SyncError::Io(_)),
+        "{err:?}"
+    );
+    // ...until it goes.
+    drop(idle);
+    thread::sleep(Duration::from_millis(300));
+    phone.sync(&pc, &server).unwrap();
+}
+
+#[test]
+fn replayed_handshakes_count_as_failures() {
+    let pc = TestPc::with_entries(2);
+    let server = start_with(
+        &pc,
+        ServerConfig {
+            max_failures: 2,
+            ..ServerConfig::default()
+        },
+    );
+    let phone = Phone::new();
+    phone.pair(&pc.show_qr(&server)).unwrap().sync.unwrap();
+    let (addr, done) = proxy(server.local_addr(), |_, f| vec![f]);
+    phone.sync_to(&pc, addr).unwrap();
+    let recorded = done.join().unwrap();
+
+    // The first handshake message still decrypts, so the PC answers it; the
+    // next message doesn't. Each replay is a failure for this address.
+    for _ in 0..2 {
+        let mut replay = TcpStream::connect(server.local_addr()).unwrap();
+        replay
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = replay.write_all(&recorded);
+        let mut sink = Vec::new();
+        let _ = replay.read_to_end(&mut sink);
+        assert!(!sink.is_empty(), "the handshake went through");
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(pc.synced.lock().unwrap().len(), 2);
+    let err = phone.sync(&pc, &server).unwrap_err();
+    assert!(
+        matches!(err, SyncError::Rejected | SyncError::Io(_)),
+        "locked out: {err:?}"
+    );
 }
 
 #[test]
