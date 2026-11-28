@@ -1,6 +1,6 @@
 {
   "name": "hideos-extension",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "description": "HideOS browser extension: fills and saves website logins from the HideOS vault",
   "type": "module",
