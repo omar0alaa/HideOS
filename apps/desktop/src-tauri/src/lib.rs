@@ -4,6 +4,7 @@
 mod activity;
 #[cfg(desktop)]
 mod agent;
+mod attachments;
 mod autofill;
 #[cfg(desktop)]
 mod autotype;
@@ -15,6 +16,7 @@ mod fingerprint;
 #[cfg(desktop)]
 mod hello;
 mod io;
+mod kinds;
 mod logins;
 mod palette;
 mod phone_sync;
@@ -382,6 +384,8 @@ fn field_value(e: &Entry, field: SecretField) -> CmdResult<Zeroizing<String>> {
         return Ok(Zeroizing::new(totp.now()?.code));
     }
     let value = match (field, &e.kind) {
+        // A passkey's or file key's key is only for HideOS to use.
+        (SecretField::Primary, EntryKind::Passkey { .. } | EntryKind::FileKey { .. }) => "",
         (SecretField::Primary, _) => e.primary_secret().expose(),
         (SecretField::Notes, _) => e.notes.expose(),
         (SecretField::Username, EntryKind::Password { username, .. }) => username.as_str(),
@@ -390,6 +394,8 @@ fn field_value(e: &Entry, field: SecretField) -> CmdResult<Zeroizing<String>> {
         }
         (SecretField::Totp, EntryKind::Password { totp: Some(t), .. })
         | (SecretField::Totp, EntryKind::Totp(t)) => t.secret.expose(),
+        (SecretField::Cvv, EntryKind::Card { cvv, .. }) => cvv.expose(),
+        (SecretField::Pin, EntryKind::Card { pin, .. }) => pin.expose(),
         (SecretField::Custom(name), _) => {
             let found = e.custom(name.as_str()).ok_or_else(|| {
                 CommandError::Invalid(format!("“{name}” isn't a field on this entry."))
@@ -467,8 +473,10 @@ fn resolve_fields(current: &Entry, input: &[CustomFieldInput]) -> CmdResult<Vec<
 
 fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
     let title = clean_title(vault, &input.title, None)?;
-    let secret = SecretString::new(Zeroizing::new(input.secret.unwrap_or_default()).as_str());
-    if secret.is_empty() {
+    let secret =
+        SecretString::new(Zeroizing::new(input.secret.clone().unwrap_or_default()).as_str());
+    // The newer types check their own parts (an identity has no secret).
+    if secret.is_empty() && !kinds::handles(&input.kind) {
         return Err(CommandError::Invalid("The secret can't be empty.".into()));
     }
     let kind = match input.kind.as_str() {
@@ -500,6 +508,7 @@ fn add_entry(vault: &mut Vault, input: EntryInput) -> CmdResult<Uuid> {
             input.account.unwrap_or_default().trim(),
         )?),
         "note" => EntryKind::Note { body: secret },
+        other if kinds::handles(other) => kinds::new_kind(&input, secret.expose())?,
         other => {
             return Err(CommandError::Invalid(format!(
                 "Unknown entry type {other}."
@@ -524,7 +533,18 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
         ));
     }
     let title = clean_title(vault, &input.title, Some(id))?;
-    let secret = input.secret.map(Zeroizing::new).filter(|s| !s.is_empty());
+    // The newer types take their new secret (a card number, a private key)
+    // through their own checks.
+    let kind_edit = match kinds::handles(&input.kind) {
+        true => Some(kinds::prepare(
+            existing,
+            &input,
+            input.secret.as_deref().filter(|s| !s.is_empty()),
+        )?),
+        false => None,
+    };
+    let secret =
+        (input.secret.map(Zeroizing::new)).filter(|s| !s.is_empty() && kind_edit.is_none());
     let notes = input.notes.map(Zeroizing::new);
     let fields = resolve_fields(existing, &input.fields)?;
     // Parse 2FA input up front so a bad secret rejects the whole save.
@@ -586,7 +606,10 @@ fn update_entry(vault: &mut Vault, id: Uuid, input: EntryInput) -> CmdResult<Uui
                 }
                 t.account = input.account.unwrap_or_default().trim().to_owned();
             }
-            EntryKind::Note { .. } => {}
+            _ => {}
+        }
+        if let Some(edit) = kind_edit {
+            kinds::apply(e, edit);
         }
         if let Some(config) = new_totp_entry {
             e.set_primary_secret(config.secret.clone());
@@ -792,6 +815,9 @@ pub fn run() {
             platform_info,
             activity::activity_list,
             activity::activity_clear,
+            attachments::attachment_add,
+            attachments::attachment_save,
+            attachments::attachment_remove,
             #[cfg(desktop)]
             agent::agent_requests,
             #[cfg(desktop)]

@@ -13,7 +13,9 @@
 //! # Ok::<(), hide_core::Error>(())
 //! ```
 
+pub mod attachment;
 pub mod backups;
+pub mod card;
 pub mod crypto;
 pub mod entry;
 pub mod error;
@@ -30,12 +32,14 @@ pub mod profile;
 pub mod project;
 pub mod scan;
 pub mod secret;
+pub mod ssh;
 pub mod templates;
 pub mod totp;
 pub mod trash;
 pub mod vault;
 mod words;
 
+pub use attachment::Attachment;
 pub use backups::{BackupInfo, BackupKind, RestoreMode, RestoreSummary};
 pub use crypto::KdfParams;
 pub use entry::{

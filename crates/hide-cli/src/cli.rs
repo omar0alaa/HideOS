@@ -257,6 +257,12 @@ pub enum Kind {
     Token,
     Totp,
     Note,
+    // For `list --kind`: `hide add` can't make these yet (see `can_add`).
+    Card,
+    Identity,
+    SshKey,
+    Passkey,
+    FileKey,
 }
 
 impl Kind {
@@ -267,7 +273,20 @@ impl Kind {
             Kind::Token => "token",
             Kind::Totp => "totp",
             Kind::Note => "note",
+            Kind::Card => "card",
+            Kind::Identity => "identity",
+            Kind::SshKey => "ssh_key",
+            Kind::Passkey => "passkey",
+            Kind::FileKey => "file_key",
         }
+    }
+
+    /// Kinds `hide add` can make.
+    pub fn can_add(self) -> bool {
+        matches!(
+            self,
+            Kind::Password | Kind::ApiKey | Kind::Token | Kind::Totp | Kind::Note
+        )
     }
 }
 

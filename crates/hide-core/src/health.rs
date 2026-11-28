@@ -182,7 +182,8 @@ pub fn report(vault: &Vault, now: DateTime<Utc>) -> HealthReport {
             }
             _ => {}
         }
-        if let Some(at) = e.expires_at {
+        // A card past its expiry month counts too.
+        if let Some(at) = e.expiry() {
             let item = Expiry {
                 entry: e.into(),
                 expires_at: at,

@@ -12,10 +12,12 @@ import type {
 } from "./api";
 import type { ActivityEvent, ActivityFilter } from "./api";
 
-interface MockEntry extends Omit<EntryDetail, "fields"> {
+interface MockEntry extends Omit<EntryDetail, "fields" | "card"> {
   secret: string;
   notes: string;
   fields: { name: string; secret: boolean; value: string }[];
+  /** A card's parts beside its number (`secret`). */
+  card?: { holder: string; expiry: string; brand: string; cvv: string; pin: string } | null;
 }
 
 const day = 86_400_000;
@@ -86,7 +88,63 @@ const entries: MockEntry[] = [
       { name: "Refresh token", secret: true, value: "1//0g-mock-refresh-token" },
     ],
   }),
-  make({ title: "Recovery codes", kind: "note", secret: "1111-2222\n3333-4444\n5555-6666" }),
+  make({
+    title: "Recovery codes",
+    kind: "note",
+    secret: "1111-2222\n3333-4444\n5555-6666",
+    attachments: [
+      { id: crypto.randomUUID(), name: "github-recovery-codes.txt", size: 412, added: iso(-30) },
+      { id: crypto.randomUUID(), name: "Passport scan.pdf", size: 734_208, added: iso(-12) },
+    ],
+  }),
+  make({
+    title: "Travel Visa",
+    kind: "card",
+    secret: "4242424242424242",
+    card: { holder: "Omar Khater", expiry: "08/28", brand: "visa", cvv: "123", pin: "4821" },
+    tags: ["finance"],
+    favorite: true,
+  }),
+  make({
+    title: "Old Mastercard",
+    kind: "card",
+    secret: "5555555555554444",
+    card: { holder: "Omar Khater", expiry: "03/24", brand: "mastercard", cvv: "987", pin: "" },
+    tags: ["finance"],
+  }),
+  make({
+    title: "Personal",
+    kind: "identity",
+    secret: "",
+    identity: {
+      fullName: "Omar Khater", email: "omar@example.com", phone: "+966 50 123 4567", company: "",
+      address1: "12 King Fahd Road", address2: "Apartment 4", city: "Riyadh", region: "Riyadh Province",
+      postalCode: "12345", country: "Saudi Arabia",
+    },
+  }),
+  make({
+    title: "Laptop key",
+    kind: "ssh_key",
+    secret: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ-mock-mock-mock\n-----END OPENSSH PRIVATE KEY-----\n",
+    sshKey: {
+      publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKng6mcNSWhAZ2fDy8ZiOJRImVDjMm+cWfgXiGFBgfIL omar@laptop",
+      fingerprint: "SHA256:f521lPTPJ0by4Sa5DKXeYsgMcl3C9NIV01cn4V4QOBE",
+      keyType: "ssh-ed25519",
+    },
+    tags: ["dev"],
+  }),
+  make({
+    title: "GitHub passkey",
+    kind: "passkey",
+    secret: "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49-mock",
+    passkey: { rpId: "github.com", rpName: "GitHub", userName: "omar0alaa", userDisplayName: "Omar", signCount: 14 },
+  }),
+  make({
+    title: "Taxes 2025.pdf",
+    kind: "file_key",
+    secret: "a1".repeat(32),
+    fileKey: { fileName: "Taxes 2025.pdf", fileSize: 2_481_337 },
+  }),
 ];
 
 interface MockProfile {
@@ -178,22 +236,87 @@ function siteOf(e: MockEntry): string | null {
   return null;
 }
 
+/** The first moment after a card's expiry month, like hide-core's `expiry_end`. */
+function cardEnd(expiry: string): string | null {
+  const m = /^(\d{2})\/(\d{2})$/.exec(expiry);
+  return m ? new Date(Date.UTC(2000 + Number(m[2]), Number(m[1]), 1)).toISOString() : null;
+}
+
+/** The entry's expiry, or a card's expiry month if sooner. */
+function validUntil(e: MockEntry): string | null {
+  const dates = [e.expiresAt, e.card ? cardEnd(e.card.expiry) : null].filter((d): d is string => !!d);
+  return dates.sort()[0] ?? null;
+}
+
 function summary(e: MockEntry) {
   const subtitle =
     e.kind === "password" ? (e.username ?? "")
     : e.kind === "api_key" || e.kind === "token" ? [e.provider, e.envVar].filter(Boolean).join(" · ")
     : e.kind === "totp" ? `${e.issuer} · ${e.account}`
+    : e.kind === "card" ? [e.card?.holder, `•••• ${e.secret.slice(-4)}`].filter(Boolean).join(" · ")
+    : e.kind === "identity" ? [e.identity?.fullName, e.identity?.email].filter(Boolean).join(" · ")
+    : e.kind === "ssh_key" ? (e.sshKey?.publicKey.split(" ").slice(2).join(" ") ?? "")
+    : e.kind === "passkey" ? `${e.passkey?.userName} · ${e.passkey?.rpId}`
+    : e.kind === "file_key" ? (e.fileKey?.fileName ?? "")
     : "";
-  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, fieldNames: e.fields.map((f) => f.name), hasTotp: e.hasTotp || e.kind === "totp", site: siteOf(e), tags: e.tags, favorite: e.favorite, expiresAt: e.expiresAt, updated: e.updated };
+  return { id: e.id, title: e.title, kind: e.kind, subtitle, envVar: e.envVar, provider: e.provider, fieldNames: e.fields.map((f) => f.name), hasTotp: e.hasTotp || e.kind === "totp", site: siteOf(e), tags: e.tags, favorite: e.favorite, expiresAt: validUntil(e), updated: e.updated, brand: e.card?.brand ?? null, attachmentCount: e.attachments?.length ?? 0 };
 }
 
 function detail(e: MockEntry): EntryDetail {
-  const { secret: _s, notes: _n, ...rest } = e;
+  const { secret: _s, notes: _n, card, ...rest } = e;
+  const warnings = card && !luhn(e.secret) ? ["This card number doesn't pass the card checksum. Check it for typos."] : [];
   return {
     ...rest,
     hasNotes: e.notes.length > 0,
     fields: e.fields.map((f) => ({ name: f.name, secret: f.secret, value: f.secret ? null : f.value })),
+    validUntil: validUntil(e),
+    card: card
+      ? { holder: card.holder, expiry: card.expiry, brand: card.brand, last4: e.secret.slice(-4), hasCvv: !!card.cvv, hasPin: !!card.pin }
+      : null,
+    attachments: e.attachments ?? [],
+    warnings,
   };
+}
+
+function luhn(d: string): boolean {
+  let sum = 0;
+  for (let i = 0; i < d.length; i++) {
+    let digit = Number(d[d.length - 1 - i]);
+    if (i % 2 === 1) digit = digit * 2 > 9 ? digit * 2 - 9 : digit * 2;
+    sum += digit;
+  }
+  return sum % 10 === 0;
+}
+
+/** Mirrors hide-core's checks for a card, an identity or an SSH key. Returns an error, or null. */
+function applyKind(e: MockEntry, input: EntryInput): string | null {
+  if (e.kind === "card") {
+    const number = (input.secret ?? e.secret).replace(/[\s-]/g, "");
+    if (!/^\d{12,19}$/.test(number)) return "a card number has 12 to 19 digits";
+    const raw = (input.card?.expiry ?? e.card?.expiry ?? "").trim();
+    const m = /^(\d{1,2})\s*[/-]\s*(\d{2}|\d{4})$/.exec(raw);
+    if (raw && (!m || Number(m[1]) < 1 || Number(m[1]) > 12)) return "enter the expiry as MM/YY";
+    const expiry = m ? `${m[1].padStart(2, "0")}/${m[2].slice(-2)}` : "";
+    const brand = number.startsWith("4") ? "visa" : /^5[1-5]/.test(number) ? "mastercard" : /^3[47]/.test(number) ? "amex" : "";
+    if (input.secret && e.secret && input.secret !== e.secret) e.historyCount++;
+    e.secret = number;
+    e.card = {
+      holder: (input.card?.holder ?? e.card?.holder ?? "").trim(),
+      expiry,
+      brand,
+      cvv: input.card?.cvv ?? e.card?.cvv ?? "",
+      pin: input.card?.pin ?? e.card?.pin ?? "",
+    };
+  } else if (e.kind === "identity") {
+    if (input.identity) e.identity = { ...input.identity };
+  } else if (e.kind === "ssh_key") {
+    const key = input.secret ?? e.secret;
+    if (!key.trim().startsWith("-----BEGIN ")) return "that isn't an SSH private key (it starts with -----BEGIN … PRIVATE KEY-----)";
+    const pub = input.publicKey?.trim() || e.sshKey?.publicKey || "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockMockMockMockMockMockMockMockMockMock mock@hideos";
+    e.secret = key;
+    e.sshKey = { publicKey: pub, fingerprint: "SHA256:MvYgk5hNrJCRJWis3PgdCecOphQjlQgImcl3kSoZXyc", keyType: pub.split(" ")[0] };
+  }
+  return null;
 }
 
 const fail = (kind: string, message?: string) => Promise.reject({ kind, message });
@@ -233,6 +356,10 @@ function field(e: MockEntry, f: unknown): string {
     v = found.value;
   } else {
     v = f === "primary" ? e.secret : f === "notes" ? e.notes : f === "username" ? (e.username ?? "") : f === "url" ? (e.urls[0] ?? "") : e.secret;
+    if (f === "cvv") v = e.card?.cvv ?? "";
+    if (f === "pin") v = e.card?.pin ?? "";
+    // A passkey's or file key's key is only for HideOS to use.
+    if (f === "primary" && (e.kind === "passkey" || e.kind === "file_key")) v = "";
   }
   if (!v) throw { kind: "invalid", message: "Nothing to copy." };
   return v;
@@ -349,7 +476,10 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
         duplicateKeys: keyGroups().filter((g) => g.length > 1),
         oldPasswords: [{ entry: ref("Personal email"), ageDays: 412 }],
         keysToRotate: [{ entry: ref("OpenAI"), ageDays: 131 }],
-        expired: [{ entry: ref("Old staging token"), expiresAt: iso(-10), daysLeft: -10 }],
+        expired: [
+          { entry: ref("Old staging token"), expiresAt: iso(-10), daysLeft: -10 },
+          { entry: ref("Old Mastercard"), expiresAt: cardEnd("03/24")!, daysLeft: -900 },
+        ],
         expiring: [{ entry: ref("GitHub PAT"), expiresAt: iso(6), daysLeft: 6 }],
       };
     }
@@ -432,21 +562,53 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
         username: input.username, urls: input.urls, provider: input.provider, envVar: input.envVar || null,
         scopes: input.scopes, issuer: input.issuer, account: input.account, updated: new Date().toISOString(),
       };
+      const ownChecks = ["card", "identity", "ssh_key", "passkey", "file_key"].includes(input.kind);
       if (input.id) {
         const e = find(input.id);
-        Object.assign(e, fields);
-        if (input.secret) { e.secret = input.secret; e.historyCount++; }
+        const scratch = { ...e, card: e.card ? { ...e.card } : e.card };
+        const kindErr = applyKind(scratch, input);
+        if (kindErr) return fail("invalid", kindErr);
+        Object.assign(e, scratch, fields);
+        if (input.secret && !ownChecks) { e.secret = input.secret; e.historyCount++; }
         if (input.notes !== null) e.notes = input.notes;
         const err = applyFields(e, input.fields ?? []);
         if (err) return fail("invalid", err);
         return e.id;
       }
-      if (!input.secret) return fail("invalid", "The secret can't be empty.");
-      const e = make({ ...fields, kind: input.kind, secret: input.secret, notes: input.notes ?? "", created: new Date().toISOString() });
+      if (input.kind === "passkey" || input.kind === "file_key")
+        return fail("invalid", "HideOS makes these entries itself; they can't be added by hand.");
+      if (!input.secret && !ownChecks) return fail("invalid", "The secret can't be empty.");
+      const e = make({ ...fields, kind: input.kind, secret: input.secret ?? "", notes: input.notes ?? "", created: new Date().toISOString() });
+      const kindErr = applyKind(e, input);
+      if (kindErr) return fail("invalid", kindErr);
       const err = applyFields(e, input.fields ?? []);
       if (err) return fail("invalid", err);
       entries.push(e);
       return e.id;
+    }
+    case "attachment_add": {
+      needUnlocked();
+      const e = find(args.id);
+      await sleep(300);
+      const list = (e.attachments ??= []);
+      if (list.length >= 10) return fail("invalid", "an entry can hold at most 10 attachments");
+      const a = { id: crypto.randomUUID(), name: `Scan ${list.length + 1}.jpg`, size: 183_204, added: new Date().toISOString() };
+      list.push(a);
+      e.updated = a.added;
+      return a;
+    }
+    case "attachment_save": {
+      needUnlocked();
+      const a = find(args.id).attachments?.find((x) => x.id === args.attachment);
+      if (!a) return fail("invalid", "That attachment no longer exists.");
+      await sleep(200);
+      return a.name;
+    }
+    case "attachment_remove": {
+      needUnlocked();
+      const e = find(args.id);
+      e.attachments = (e.attachments ?? []).filter((x) => x.id !== args.attachment);
+      return;
     }
     case "delete_entry":
       needUnlocked();
