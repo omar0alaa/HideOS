@@ -741,8 +741,9 @@ pub async fn cloud_sync_now(app: AppHandle) -> CmdResult<CloudStatus> {
 pub async fn cloud_show_passphrase(app: AppHandle, password: String) -> CmdResult<String> {
     let password = Zeroizing::new(password);
     blocking(move || {
+        // A vault opened by PIN or Hello needs its key file for this check.
+        crate::keyfile::verify_password(&app, &password)?;
         app.state::<AppState>().with_vault(|v| {
-            v.verify_password(&password)?;
             v.local_value(PASSPHRASE_VALUE)
                 .map(str::to_owned)
                 .ok_or_else(not_set_up)
