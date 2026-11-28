@@ -46,6 +46,41 @@ impl Input {
         Ok(password)
     }
 
+    /// A line of input (a recovery code, say): stdin's next line with
+    /// `--password-stdin`, otherwise a hidden prompt.
+    pub fn line(&self, prompt: &str) -> Result<Zeroizing<String>> {
+        if self.password_stdin {
+            return read_stdin_line();
+        }
+        prompt_hidden(prompt)
+    }
+
+    /// The password for a new encrypted file, asked for twice.
+    pub fn new_file_password(&self) -> Result<Zeroizing<String>> {
+        let password = if self.password_stdin {
+            read_stdin_line().context("reading the file password from stdin")?
+        } else {
+            let first = prompt_hidden("Password for this file: ")?;
+            let second = prompt_hidden("Repeat it: ")?;
+            if *first != *second {
+                bail!("passwords don't match");
+            }
+            first
+        };
+        if password.chars().count() < MIN_MASTER_PASSWORD_LEN {
+            bail!("the password must be at least {MIN_MASTER_PASSWORD_LEN} characters");
+        }
+        Ok(password)
+    }
+
+    /// The password of an existing encrypted file.
+    pub fn file_password(&self) -> Result<Zeroizing<String>> {
+        if self.password_stdin {
+            return read_stdin_line().context("reading the file password from stdin");
+        }
+        prompt_hidden("Password for this file: ")
+    }
+
     /// A secret value: the rest of stdin with `from_stdin`, otherwise a hidden prompt.
     pub fn secret(&self, label: &str, from_stdin: bool) -> Result<Zeroizing<String>> {
         let value = if from_stdin {

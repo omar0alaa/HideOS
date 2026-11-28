@@ -26,6 +26,10 @@ pub struct Cli {
     )]
     pub no_agent: bool,
 
+    /// Key file, for a vault that needs one besides the master password
+    #[arg(long, global = true, env = "HIDE_KEY_FILE")]
+    pub key_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -205,6 +209,33 @@ pub enum Command {
     /// Internal: clears the clipboard after a delay if it still holds the secret on stdin
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard { after: u64 },
+
+    /// Require a key file besides the master password
+    #[command(subcommand)]
+    Keyfile(KeyFileCommand),
+
+    /// A recovery code that can replace a forgotten master password
+    #[command(subcommand)]
+    Recovery(RecoveryCommand),
+
+    /// Encrypt a file or folder into one file that looks like random data
+    ///
+    /// The result shows no name, type or contents. It has its own password,
+    /// separate from your master password.
+    Encrypt {
+        path: PathBuf,
+        /// Where to write the result [default: next to the original, with a neutral name]
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Decrypt a file made by `hide encrypt`
+    Decrypt {
+        file: PathBuf,
+        /// Folder to put the result in [default: current folder]
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -486,4 +517,32 @@ pub enum ProjectCommand {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum KeyFileCommand {
+    /// Make a key file and require it for this vault
+    New { file: PathBuf },
+    /// Stop requiring the key file
+    Remove,
+    /// Show whether this vault needs a key file
+    Status,
+}
+
+#[derive(Subcommand)]
+pub enum RecoveryCommand {
+    /// Make a recovery code (replacing any earlier one)
+    New {
+        /// Don't ask before replacing an existing code
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show the recovery code
+    Show,
+    /// Remove the recovery code
+    Off,
+    /// Show whether a recovery code is set up
+    Status,
+    /// Set a new master password with the recovery code
+    Use,
 }

@@ -2,9 +2,12 @@ mod agent;
 mod check_cmd;
 mod cli;
 mod env_cmd;
+mod file_cmd;
 mod input;
 mod io_cmd;
+mod keyfile_cmd;
 mod profile_cmd;
+mod recovery_cmd;
 mod scan_cmd;
 
 use std::{
@@ -45,6 +48,7 @@ pub struct Ctx {
     input: Input,
     vault: Option<PathBuf>,
     no_agent: bool,
+    key_file: Option<PathBuf>,
 }
 
 impl Ctx {
@@ -61,7 +65,22 @@ impl Ctx {
             bail!("no vault at {}; run `hide init` first", path.display());
         }
         let password = self.input.master_password()?;
-        Ok(Vault::open(&path, &password)?)
+        self.open(&path, &password)
+    }
+
+    /// Opens the vault, with the key file if it needs one.
+    fn open(&self, path: &Path, password: &str) -> Result<Vault> {
+        if !Vault::needs_key_file(path)? {
+            return Ok(Vault::open(path, password)?);
+        }
+        let Some(file) = &self.key_file else {
+            bail!(
+                "this vault also needs its key file; pass --key-file <path> or set HIDE_KEY_FILE"
+            );
+        };
+        let key = hide_core::KeyFile::load(file)
+            .with_context(|| format!("reading the key file {}", file.display()))?;
+        Ok(Vault::open_with_key_file(path, password, &key)?)
     }
 }
 
@@ -70,11 +89,12 @@ fn run(cli: Cli) -> Result<()> {
         input: Input::new(cli.password_stdin),
         vault: cli.vault,
         no_agent: cli.no_agent,
+        key_file: cli.key_file,
     };
     match cli.command {
         Command::Init => init(&ctx.path()?, &ctx.input),
         Command::Gen(args) => generate(&args),
-        Command::Passwd => passwd(&ctx.path()?, &ctx.input),
+        Command::Passwd => passwd(&ctx),
         Command::ClearClipboard { after } => clear_clipboard_later(after),
         Command::Agent => agent::status(&ctx),
         Command::Totp { name, copy } => get(&ctx, &name, FieldRef::Builtin(Field::Totp), !copy, 30),
@@ -114,6 +134,10 @@ fn run(cli: Cli) -> Result<()> {
             all,
             match_vault,
         } => scan_cmd::run(&ctx, path, git, staged, all, match_vault),
+        Command::Keyfile(cmd) => keyfile_cmd::run(&ctx, cmd),
+        Command::Recovery(cmd) => recovery_cmd::run(&ctx, cmd),
+        Command::Encrypt { path, output } => file_cmd::encrypt(&ctx, &path, output),
+        Command::Decrypt { file, output } => file_cmd::decrypt(&ctx, &file, output),
         Command::Run { source, command } => env_cmd::run(&ctx, &source, &command),
         Command::Env { source, format } => env_cmd::print_env(&ctx, &source, format),
         Command::Profile(cmd) => profile_cmd::run(&ctx, cmd),
@@ -150,13 +174,14 @@ fn init(path: &Path, input: &Input) -> Result<()> {
     Ok(())
 }
 
-fn passwd(path: &Path, input: &Input) -> Result<()> {
+fn passwd(ctx: &Ctx) -> Result<()> {
+    let path = ctx.path()?;
     if !path.exists() {
         bail!("no vault at {}", path.display());
     }
-    let current = input.master_password()?;
-    let mut vault = Vault::open(path, &current)?;
-    let new = input.new_master_password("New master password: ")?;
+    let current = ctx.input.master_password()?;
+    let mut vault = ctx.open(&path, &current)?;
+    let new = ctx.input.new_master_password("New master password: ")?;
     vault.change_password(&current, &new, None)?;
     eprintln!("Master password changed.");
     Ok(())
