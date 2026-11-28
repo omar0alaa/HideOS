@@ -48,6 +48,11 @@ pub(crate) struct VaultData {
     /// exported. See [`Vault::local_key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_secret: Option<SecretString>,
+    /// The recovery code, if one is set up, so it can be shown again and so a
+    /// change of master password can re-wrap the new key under it. Like
+    /// `local_secret`, it never leaves this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<SecretString>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -64,6 +69,9 @@ pub struct Vault {
     /// The next save writes what a sync merged in, so the file it replaces is
     /// also kept as a "before sync" copy.
     synced: bool,
+    /// Opened with the recovery code: a new master password can be set
+    /// without the old one.
+    recovered: bool,
 }
 
 impl fmt::Debug for Vault {
@@ -100,6 +108,7 @@ impl Vault {
             dirty: true,
             backup_count: DEFAULT_BACKUP_COUNT,
             synced: false,
+            recovered: false,
         };
         vault.persist(false)?;
         Ok(vault)
@@ -120,6 +129,7 @@ impl Vault {
             dirty: false,
             backup_count: DEFAULT_BACKUP_COUNT,
             synced: false,
+            recovered: false,
         })
     }
 
@@ -140,6 +150,7 @@ impl Vault {
             dirty: false,
             backup_count: DEFAULT_BACKUP_COUNT,
             synced: false,
+            recovered: false,
         })
     }
 
@@ -226,9 +237,23 @@ impl Vault {
         params: Option<KdfParams>,
     ) -> Result<()> {
         self.verify_password(current)?;
+        self.replace_password(new, params)
+    }
+
+    fn replace_password(&mut self, new: &str, params: Option<KdfParams>) -> Result<()> {
         let params = params.unwrap_or(self.header.kdf);
         let new_key = Key::generate()?;
         let rewrapped = wrap_vault_key(&new_key, new, params, self.header.revision)?;
+        // The recovery code has to open the new key too. Its file is made
+        // ready first and swapped in once the vault itself is saved.
+        let recovery = match &self.data.recovery_code {
+            Some(code) => Some(recovery_file(&new_key, code.expose())?),
+            None => None,
+        };
+        let pending = sibling(&self.recovery_path(), ".tmp");
+        if let Some(bytes) = &recovery {
+            fs::write(&pending, bytes)?;
+        }
         let old_header = std::mem::replace(&mut self.header, rewrapped);
         let old_key = std::mem::replace(&mut self.vault_key, new_key);
         let was_dirty = std::mem::replace(&mut self.dirty, true);
@@ -236,9 +261,101 @@ impl Vault {
             self.header = old_header;
             self.vault_key = old_key;
             self.dirty = was_dirty;
+            let _ = fs::remove_file(&pending);
             return Err(e);
         }
+        if recovery.is_some() {
+            fs::rename(&pending, self.recovery_path())?;
+        }
         self.rekey_backups(&old_key);
+        Ok(())
+    }
+
+    // --- Recovery code --------------------------------------------------------
+
+    /// `vault.hide` → `vault.hide.recovery`: the vault key sealed under the
+    /// recovery code. Useless without the code, which has 150 random bits.
+    fn recovery_path(&self) -> PathBuf {
+        sibling(&self.path, RECOVERY_SUFFIX)
+    }
+
+    /// Whether the vault at `path` has a recovery file next to it, so the
+    /// unlock screen can offer "use my recovery code".
+    pub fn has_recovery(path: impl AsRef<Path>) -> bool {
+        sibling(path.as_ref(), RECOVERY_SUFFIX).is_file()
+    }
+
+    /// The recovery code, if one is set up: 30 letters and digits in groups
+    /// of five. Anyone who has it and the files can open the vault.
+    pub fn recovery_code(&self) -> Option<&str> {
+        self.data.recovery_code.as_ref().map(SecretString::expose)
+    }
+
+    /// Makes a new recovery code (replacing any earlier one) and saves
+    /// immediately. With it, a forgotten master password can be replaced:
+    /// [`Vault::open_with_recovery`], then [`Vault::set_password_after_recovery`].
+    pub fn enable_recovery(&mut self) -> Result<String> {
+        let code = new_recovery_code()?;
+        let bytes = recovery_file(&self.vault_key, &code)?;
+        let previous = self
+            .data
+            .recovery_code
+            .replace(SecretString::new(code.as_str()));
+        let was_dirty = std::mem::replace(&mut self.dirty, true);
+        // The vault first: a code that's stored but has no file yet can be
+        // fixed by asking again; a file whose code was never stored can't.
+        if let Err(e) = self.persist(true) {
+            self.data.recovery_code = previous;
+            self.dirty = was_dirty;
+            return Err(e);
+        }
+        atomic_write(&self.recovery_path(), &bytes)?;
+        Ok(code.to_string())
+    }
+
+    /// Removes the recovery code and its file, and saves immediately.
+    pub fn disable_recovery(&mut self) -> Result<()> {
+        let _ = fs::remove_file(self.recovery_path());
+        if self.data.recovery_code.take().is_some() {
+            self.dirty = true;
+            self.persist(true)?;
+        }
+        Ok(())
+    }
+
+    /// Opens with the recovery code instead of the master password. The code
+    /// is forgiving about case, spaces, dashes and look-alike characters.
+    /// Afterwards [`Vault::set_password_after_recovery`] sets a new password.
+    pub fn open_with_recovery(path: impl AsRef<Path>, code: &str) -> Result<Self> {
+        let path = path.as_ref();
+        let stored = match fs::read(sibling(path, RECOVERY_SUFFIX)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::NoRecovery),
+            Err(e) => return Err(e.into()),
+        };
+        let stored: RecoveryFile =
+            serde_json::from_slice(&stored).map_err(|_| Error::WrongRecoveryCode)?;
+        let code = normalize_recovery_code(code).ok_or(Error::WrongRecoveryCode)?;
+        let key = stored.open(&code).ok_or(Error::WrongRecoveryCode)?;
+        let mut vault = Self::open_with_key(path, &key).map_err(|e| match e {
+            // The file is for an earlier key of this vault, or another vault.
+            Error::WrongPassword => Error::WrongRecoveryCode,
+            other => other,
+        })?;
+        vault.recovered = true;
+        Ok(vault)
+    }
+
+    /// Sets a new master password on a vault opened with its recovery code,
+    /// without the old password, and saves immediately. As with
+    /// [`Vault::change_password`], the vault gets a new key; the recovery
+    /// code stays the same. Refused on a vault opened any other way.
+    pub fn set_password_after_recovery(&mut self, new: &str) -> Result<()> {
+        if !self.recovered {
+            return Err(Error::NoRecovery);
+        }
+        self.replace_password(new, None)?;
+        self.recovered = false;
         Ok(())
     }
 
@@ -475,8 +592,7 @@ impl Vault {
     pub fn ensure_local_key(&mut self, context: &[u8]) -> Result<Key> {
         if self.data.local_secret.is_none() {
             let bytes = Zeroizing::new(crypto::random_array::<32>()?);
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            self.data.local_secret = Some(SecretString::new(hex));
+            self.data.local_secret = Some(SecretString::new(hex(&bytes[..])));
             self.dirty = true;
         }
         Ok(self.local_key(context).expect("just made"))
@@ -752,6 +868,102 @@ fn is_backup_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("rev") && n.ends_with(".hide"))
+}
+
+const RECOVERY_SUFFIX: &str = ".recovery";
+const RECOVERY_CONTEXT: &[u8] = b"hideos-recovery-code-v1";
+/// Crockford's base32: no I, L, O or U, so nothing looks like something else.
+const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const RECOVERY_CHARS: usize = 30;
+
+/// What's in `vault.hide.recovery`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryFile {
+    version: u32,
+    nonce: String,
+    wrapped_key: String,
+}
+
+impl RecoveryFile {
+    fn open(&self, code: &str) -> Option<Zeroizing<[u8; crypto::KEY_LEN]>> {
+        let nonce: [u8; crypto::NONCE_LEN] = unhex(&self.nonce)?.try_into().ok()?;
+        let wrapped = unhex(&self.wrapped_key)?;
+        let key = crypto::key_from_material(RECOVERY_CONTEXT, code.as_bytes());
+        let plain = crypto::open(&key, &nonce, RECOVERY_CONTEXT, &wrapped)?;
+        let mut out = Zeroizing::new([0u8; crypto::KEY_LEN]);
+        (plain.len() == out.len()).then(|| {
+            out.copy_from_slice(&plain);
+            out
+        })
+    }
+}
+
+/// The recovery file for `vault_key` under `code` (dashes and all).
+fn recovery_file(vault_key: &Key, code: &str) -> Result<Vec<u8>> {
+    let code = normalize_recovery_code(code).ok_or(Error::WrongRecoveryCode)?;
+    let nonce: [u8; crypto::NONCE_LEN] = crypto::random_array()?;
+    // The code is 150 random bits, so a plain hash is enough: there is
+    // nothing to guess, unlike a password.
+    let key = crypto::key_from_material(RECOVERY_CONTEXT, code.as_bytes());
+    let file = RecoveryFile {
+        version: 1,
+        nonce: hex(&nonce),
+        wrapped_key: hex(&crypto::seal(
+            &key,
+            &nonce,
+            RECOVERY_CONTEXT,
+            vault_key.as_bytes(),
+        )?),
+    };
+    serde_json::to_vec_pretty(&file).map_err(|e| Error::payload(&e))
+}
+
+/// 30 random characters in groups of five: `7K2QF-…`.
+fn new_recovery_code() -> Result<Zeroizing<String>> {
+    let random = Zeroizing::new(crypto::random_array::<RECOVERY_CHARS>()?);
+    let mut code = Zeroizing::new(String::with_capacity(RECOVERY_CHARS + RECOVERY_CHARS / 5));
+    for (i, byte) in random.iter().enumerate() {
+        if i > 0 && i % 5 == 0 {
+            code.push('-');
+        }
+        // 32 divides 256, so every character is equally likely.
+        code.push(RECOVERY_ALPHABET[(byte & 31) as usize] as char);
+    }
+    Ok(code)
+}
+
+/// The bare 30 characters, or `None` if it can't be a code. Forgives case,
+/// spaces and dashes, and reads I and L as 1 and O as 0.
+fn normalize_recovery_code(code: &str) -> Option<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::with_capacity(RECOVERY_CHARS));
+    for c in code.chars() {
+        let c = match c.to_ascii_uppercase() {
+            ' ' | '-' | '\t' | '\n' | '\r' => continue,
+            'I' | 'L' => '1',
+            'O' => '0',
+            c => c,
+        };
+        if !c.is_ascii() || !RECOVERY_ALPHABET.contains(&(c as u8)) {
+            return None;
+        }
+        out.push(c);
+    }
+    (out.len() == RECOVERY_CHARS).then_some(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn sync_backup_name(day: DateTime<Utc>) -> String {

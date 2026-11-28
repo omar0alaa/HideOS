@@ -428,6 +428,108 @@ fn a_new_password_means_a_new_key_for_the_vault_and_its_backups() {
 }
 
 #[test]
+fn a_recovery_code_replaces_a_forgotten_password() {
+    let (dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("kept", "x")).unwrap();
+    vault.save().unwrap();
+    assert!(!Vault::has_recovery(&path));
+    assert!(vault.recovery_code().is_none());
+    assert!(matches!(
+        Vault::open_with_recovery(&path, "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-AAAAA"),
+        Err(Error::NoRecovery)
+    ));
+
+    let code = vault.enable_recovery().unwrap();
+    assert!(!vault.is_dirty(), "saved straight away");
+    assert!(Vault::has_recovery(&path));
+    // Six groups of five from an alphabet without look-alikes.
+    let groups: Vec<&str> = code.split('-').collect();
+    assert_eq!(groups.len(), 6);
+    assert!(groups.iter().all(|g| g.len() == 5));
+    assert!(
+        code.chars()
+            .all(|c| c == '-' || (c.is_ascii_alphanumeric() && !"ILOU".contains(c)))
+    );
+    assert_eq!(vault.recovery_code(), Some(code.as_str()));
+    // The file next to the vault doesn't contain the code or the key.
+    let file = fs::read_to_string(dir.path().join("vault.hide.recovery")).unwrap();
+    assert!(!file.contains(&code) && !file.contains(&code.replace('-', "")));
+
+    // A wrong code, and one that isn't a code at all.
+    let mut wrong: Vec<char> = code.chars().collect();
+    wrong[0] = if wrong[0] == '7' { '8' } else { '7' };
+    let wrong: String = wrong.into_iter().collect();
+    assert!(matches!(
+        Vault::open_with_recovery(&path, &wrong),
+        Err(Error::WrongRecoveryCode)
+    ));
+    assert!(matches!(
+        Vault::open_with_recovery(&path, "hello"),
+        Err(Error::WrongRecoveryCode)
+    ));
+
+    // Typed the way people type: lower case, spaces, O for 0, l for 1.
+    let sloppy = code
+        .to_lowercase()
+        .replace('-', " ")
+        .replace('0', "o")
+        .replace('1', "l");
+    let mut recovered = Vault::open_with_recovery(&path, &sloppy).unwrap();
+    assert_eq!(recovered.entries()[0].title, "kept");
+    recovered
+        .set_password_after_recovery("a brand new password")
+        .unwrap();
+    assert!(matches!(Vault::open(&path, PW), Err(Error::WrongPassword)));
+    let mut vault = Vault::open(&path, "a brand new password").unwrap();
+    assert_eq!(vault.entries().len(), 1);
+    // Only once per recovery.
+    assert!(recovered.set_password_after_recovery("again").is_err());
+
+    // The same code still works: after the reset, and after an ordinary change.
+    assert_eq!(vault.recovery_code(), Some(code.as_str()));
+    Vault::open_with_recovery(&path, &code).unwrap();
+    vault
+        .change_password("a brand new password", "and another one", None)
+        .unwrap();
+    Vault::open_with_recovery(&path, &code).unwrap();
+
+    // A vault opened normally can't have its password replaced this way.
+    assert!(matches!(
+        vault.set_password_after_recovery("no"),
+        Err(Error::NoRecovery)
+    ));
+
+    // Not synced, not exported.
+    assert!(
+        !serde_json::to_string(&vault.replica())
+            .unwrap()
+            .contains(&code)
+    );
+    let copy = dir.path().join("copy.hide");
+    vault.export_encrypted(&copy, PW, cheap()).unwrap();
+    assert!(Vault::open(&copy, PW).unwrap().recovery_code().is_none());
+
+    // A new code replaces the old one; turning it off removes the file.
+    let second = vault.enable_recovery().unwrap();
+    assert_ne!(second, code);
+    assert!(matches!(
+        Vault::open_with_recovery(&path, &code),
+        Err(Error::WrongRecoveryCode)
+    ));
+    Vault::open_with_recovery(&path, &second).unwrap();
+    vault.disable_recovery().unwrap();
+    assert!(!Vault::has_recovery(&path));
+    assert!(vault.recovery_code().is_none());
+    assert!(
+        Vault::open(&path, "and another one")
+            .unwrap()
+            .recovery_code()
+            .is_none()
+    );
+}
+
+#[test]
 fn local_keys_stay_with_the_file_and_differ_by_context() {
     // Keys are opaque, so compare what they do.
     let tag = |key: &hide_core::crypto::Key| hide_core::crypto::mac(key, b"probe");

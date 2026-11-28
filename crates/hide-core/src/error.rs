@@ -49,6 +49,12 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("no recovery code is set up for this vault")]
+    NoRecovery,
+
+    #[error("that isn't this vault's recovery code")]
+    WrongRecoveryCode,
+
     /// The file on disk has a new vault key: the master password was changed
     /// by another program while this vault was open.
     #[error("the master password was changed in another program; unlock again")]

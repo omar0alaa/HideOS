@@ -6,3 +6,5 @@ dist/
 *.hide.tmp
 *.hide.lock
 *.backups/
+*.hide.recovery
+*.hide.recovery.tmp
