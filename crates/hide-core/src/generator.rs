@@ -119,10 +119,10 @@ pub fn passphrase(opts: &PassphraseOptions) -> Result<Generated> {
             "word count must be between 1 and {MAX_PASSPHRASE_WORDS}"
         )));
     }
-    let list = eff_wordlist::large::LIST;
+    let list = crate::words::list();
     let mut words: Zeroizing<Vec<String>> = Zeroizing::new(Vec::with_capacity(opts.words));
     for _ in 0..opts.words {
-        let word = list[random_below(list.len())?].1;
+        let word = list[random_below(list.len())?];
         words.push(if opts.capitalize {
             capitalize(word)
         } else {
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn passphrase_shape() {
-        assert_eq!(eff_wordlist::large::LIST.len(), 7776);
+        assert_eq!(crate::words::list().len(), crate::words::COUNT);
         let p = passphrase(&PassphraseOptions {
             words: 5,
             separator: " ".into(),

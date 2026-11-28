@@ -30,6 +30,7 @@ pub mod secret;
 pub mod templates;
 pub mod totp;
 pub mod vault;
+mod words;
 
 pub use crypto::KdfParams;
 pub use entry::{
