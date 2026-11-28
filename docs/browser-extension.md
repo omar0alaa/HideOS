@@ -87,7 +87,7 @@ Every reply: `{"id": number, "result": {...}}` or `{"id": number, "error": {"cod
 
 | op | Needs token | Request fields | Result |
 |---|---|---|---|
-| `hello` | no | | `{ paired, unlocked, enabled, appVersion, problem? }` (`paired`: the token is accepted; `problem`: why a token the app has seen isn't, e.g. "…Pair this browser again.") |
+| `hello` | no | | `{ paired, unlocked, enabled, appVersion, problem?, passkeys }` (`paired`: the token is accepted; `problem`: why a token the app has seen isn't, e.g. "…Pair this browser again."; `passkeys`: the app takes the passkey ops) |
 | `pair` | no | `browserName` (e.g. "Chrome"), `code` (6 digits the extension shows) | `{ token }` once the user approves in the app; error `denied` or `timeout` (2 minutes) |
 | `pair_cancel` | no | `code` (of the `pair` to withdraw) | `{}`; closes that pairing dialog, and the waiting `pair` gets `denied`. `{}` too if nothing matches |
 | `unpair` | yes | | `{}`; works while the vault is locked |
@@ -97,11 +97,21 @@ Every reply: `{"id": number, "result": {...}}` or `{"id": number, "error": {"cod
 | `save` | yes | `url`, `username`, `password`, optional `id` (update that entry), optional `title` | `{ id, outcome: "created" \| "updated" }` |
 | `generate` | yes | optional `length` (default 20) | `{ password }` |
 | `open_app` | no | | `{}`; shows and focuses the main window (e.g. to unlock) |
+| `passkey_list` | yes | `origin`, optional `rpId`, optional `allowCredentials` (base64url ids) | `{ passkeys: [{ id, userName, userDisplayName }] }`, the passkeys this page may use, never keys |
+| `passkey_create` | yes | `origin`, `crossOrigin`, optional `rpId`, `rpName`, `userId`, `userName`, `userDisplayName`, `challenge`, `excludeCredentials` | `{ credentialId, clientDataJSON, attestationObject, authenticatorData, publicKey, publicKeyAlgorithm }`; makes a Passkey entry |
+| `passkey_get` | yes | `origin`, `crossOrigin`, optional `rpId`, `id` (the entry), `challenge`, optional `allowCredentials` | `{ credentialId, clientDataJSON, authenticatorData, signature, userHandle }` |
 
 Error codes: `app_not_running`, `disabled` (turned off in Settings), `unpaired` (missing or unknown
 token, or a pairing that failed a check; the message then says to pair again), `locked`, `denied`,
-`timeout`, `not_found`, `mismatch` (the entry doesn't belong to this site), `rate_limited` (too many
-`pair` or `open_app` requests), `invalid`, `internal`.
+`timeout`, `not_found`, `mismatch` (the entry doesn't belong to this site, or the page may not use
+that passkey site id), `rate_limited` (too many `pair` or `open_app` requests), `exists` (a passkey
+the page excluded is already in the vault), `invalid`, `internal`.
+
+Added in 0.10, all additive: the three `passkey_*` ops, `passkeys` in `hello`, and `exists`. An
+extension from before 0.10 never sends them and ignores `passkeys`. A 0.10 extension against an
+older app sees no `passkeys: true` and leaves every passkey request to the browser; if one is sent
+anyway, the host's answer for an op it doesn't know is `invalid` "This version of HideOS doesn't
+know "passkey_get". Update HideOS." (from 0.10 on; an older host says "The request isn't valid.").
 
 Added in 0.9.1, all additive: `needsApproval` in `list`, `problem` in `hello`, and `rate_limited`.
 An extension from 0.9.0 ignores the new fields, shows the message of an unknown code, and times a
@@ -193,6 +203,95 @@ per browser and site; **Forget approved sites** and revoking clear them. `list` 
 site isn't approved yet with `needsApproval: true`, so the extension can say "Approve in HideOS"
 straight away. A denial gets `denied` "Filling was denied in HideOS." and fills nothing.
 
+## Passkeys
+
+Sites can save a passkey in HideOS and sign in with it. The vault keeps the private key (an ES256
+key pair from `hide_core::passkey`); the extension only ever receives the finished registration or
+assertion, never a key.
+
+```
+page script (MAIN world) ── postMessage ──► content script (isolated) ── runtime message ──► background ── native ──► app
+ wraps navigator.credentials                 prompt in a closed shadow root     origin from `sender`
+```
+
+**Page side.** `webauthn.js` runs in the page's own world at `document_start` in every frame
+(manifest `"world": "MAIN"`, Chrome 111+, Firefox 128+) and replaces `CredentialsContainer.prototype`
+`create` and `get`. For a request with `publicKey` it serialises the options (binary values as
+base64url) and posts them to `passkeys.js`, the isolated content script, also at `document_start`.
+The browser's original function gets the original arguments, untouched, whenever HideOS can't or
+shouldn't answer:
+
+- no `publicKey`, or other credential types asked for too (`password`, `federated`, …);
+- `mediation: "conditional"` or `"silent"` (autofill-style sign-in isn't supported yet);
+- `pubKeyCredParams` without ES256 (`alg: -7`; an empty list counts as the defaults, which have it),
+  or `authenticatorAttachment: "cross-platform"` (the site wants a security key);
+- values the page can't really mean (user id over 64 bytes, challenge over 1 KB, malformed ids), or
+  an `allowCredentials` list with only non-`public-key` entries;
+- no content script answering within 1.5 s (a frame we don't run in, an extension being updated);
+- a frame with a cross-origin ancestor, an http page that isn't `localhost`;
+- not paired, the app not running or turned off, an app before 0.10;
+- `get` with no matching passkey in the vault;
+- the vault is locked and the user dismisses, or the user picks **Use this device instead**.
+
+The page's `AbortSignal` rejects with its reason and its `timeout` (clamped to 30 s to 10 minutes,
+5 minutes by default) with `NotAllowedError`; either closes the prompt.
+
+**Consent, in the page.** The content script shows HideOS's prompt, built like the fill UI: a closed
+shadow root on `<html>` that stays the last element, buttons that only take `isTrusted` clicks, the
+clickjacking checks in `clickguard.ts`, and clicks within 0.5 s of the prompt (or its content)
+appearing are ignored, so a click aimed at the page can't land on it.
+
+- `create`: "Save a passkey for GitHub (github.com) in HideOS?" with the user name, **Save** and
+  **Use this device instead**.
+- `get`: "Sign in with a passkey from HideOS?" and the matching passkeys by user name (display name
+  below), and **Use this device instead**.
+- Locked: "HideOS is locked. Unlock it to save a passkey for github.com." with **Unlock HideOS**
+  (sends `open_app`, then asks again every second for up to 3 minutes) and **Use this device
+  instead**. Once unlocked, the prompt carries on to Save or the list; unlocking isn't consent.
+
+There is no dialog in the app for passkeys beyond pairing and unlocking.
+
+**Trust.** The origin is the sending frame's own, from the background's `sender.url`; the background
+also requires that frame to be same-origin with the tab (as for fills), and the content script
+refuses frames with a cross-origin ancestor, which the sender info can't show. The ops always carry
+`crossOrigin: false`, and the app refuses `true`. Everything else in a request is the page's own
+data: the page can post the same messages as the page script, so nothing it sends is trusted, and
+nothing happens without the click. The app then checks, in `browser/passkeys.rs`:
+
+- the origin is `https:` on a domain name, or `http://localhost`; IP addresses never;
+- `rpId` defaults to the origin's host, and otherwise must be that host or a parent domain of it that
+  isn't a public suffix (`hide_core::passkey::rp_id_allowed` with the `psl` crate's list), else
+  `mismatch` (the page's `SecurityError`);
+- the challenge is 1 byte to 1 KB, the user id 1 to 64 bytes, each listed credential id up to 1023
+  bytes and at most 256 of them (`invalid` otherwise); names are cut to 256 characters;
+- `excludeCredentials` naming one of this site's passkeys is `exists` (`InvalidStateError`), only
+  after the user clicked Save, so a page can't probe without consent;
+- `allowCredentials`, when not empty, filters `passkey_list` and must contain the passkey given to
+  `passkey_get` (`mismatch` otherwise); `passkey_get` re-checks the entry's site too;
+- like `fill`: token, caller check and an unlocked vault (`locked`, recorded like a fill while
+  locked).
+
+**What the app keeps.** A Passkey entry titled after the site's name (or its `rpId`), de-duplicated
+like logins, with the page's origin as a plain `URL` field for display. A new passkey for the same
+site and user handle replaces the old one in its entry, as authenticators do. The sign counter stays
+0 (the passkey lives on every synced device). The access log records **passkey created** and
+**passkey used** with the browser, the entry and the site; using one counts as activity.
+
+**What the page gets.** A `PublicKeyCredential` (its prototype, so `instanceof` holds) with `rawId`,
+`id`, `type`, `authenticatorAttachment: "platform"`, `getClientExtensionResults()` (`credProps:
+{ rk: true }` when asked for) and `toJSON()`, and an `AuthenticatorAttestationResponse` (with
+`getTransports()` = `["internal"]`, `getPublicKey()`, `getPublicKeyAlgorithm()` = -7,
+`getAuthenticatorData()`) or `AuthenticatorAssertionResponse` (`userHandle`). Errors are
+`DOMException`s: `NotAllowedError`, `InvalidStateError`, `SecurityError`, or the page's own abort
+reason.
+
+**Known limits.** A page can notice that an element was added to `<html>` (not what it shows), so a
+site could tell a HideOS prompt appeared. Tabs open before the extension was installed get the
+wrapper after a reload. The end-to-end test (`tests/passkey-e2e.test.ts`) checks what the Rust ops
+return with SimpleWebAuthn's server library; regenerate its fixture with
+`HIDE_PASSKEY_VECTORS=<path to tests/fixtures/passkey-ops.json> cargo test -p hideos-desktop
+passkey_vectors`.
+
 ## Which logins match a page (decided by the app, never the extension)
 
 - Only `http:` and `https:` pages. Only login entries, and only their stored URLs.
@@ -212,6 +311,7 @@ straight away. A denial gets `denied` "Filling was denied in HideOS." and fills 
 
 ## Security rules
 
+- Private keys of passkeys never leave the app; see "Passkeys".
 - Every op except `hello`, `pair`, `pair_cancel` and `open_app` needs a valid token, and everything
   but `hello`, `pair`, `pair_cancel`, `open_app`, `generate` and `unpair` needs the vault unlocked
   (`locked` otherwise).
@@ -285,8 +385,12 @@ straight away. A denial gets `denied` "Filling was denied in HideOS." and fills 
   each sender's tab URL). No `tabs`, no `web_accessible_resources`. Each one is explained in
   `apps/extension/tools/manifest.mjs`.
 - Minimum versions: Chrome 116; Firefox 140 (current ESR, first with
-  `gecko.data_collection_permissions`, which is set to `none`). Desktop only: native messaging
-  doesn't exist on Android.
+  `gecko.data_collection_permissions`, which is set to `none`). Both are past what `"world":
+  "MAIN"` content scripts need (Chrome 111, Firefox 128). Desktop only: native messaging doesn't
+  exist on Android.
+- Content scripts: `content.js` (fill, save; `document_idle`), and for passkeys `passkeys.js`
+  (isolated world) and `webauthn.js` (page world), both at `document_start`. All run in every
+  http(s) frame.
 - Ports: one long-lived port for everything except `pair`, which goes on a second port of its own
   (closed right after). The host handles requests concurrently, so this is belt and braces: a
   `pair` waiting up to 2 minutes never holds up `hello`/`list`/`fill`. The main port closes after 10

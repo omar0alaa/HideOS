@@ -101,3 +101,23 @@ ${BASE_CSS}
 .spacer { flex: 1; }
 .err { grid-column: 2 / 4; color: #c22f2f; font-size: 12px; }
 `;
+
+export const PASSKEY_CSS = `
+${BAR_CSS}
+.list { grid-column: 2 / 4; display: grid; gap: 2px; margin-top: 8px; max-height: 240px; overflow: auto; }
+.item {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 10px;
+  background: transparent; text-align: left; cursor: pointer;
+}
+.item:hover, .item:focus-visible { background: var(--accent-soft); }
+.item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.item:disabled { cursor: default; opacity: .6; }
+.avatar {
+  flex: none; width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center;
+  font-weight: 700; font-size: 13px; color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.lines { min-width: 0; display: grid; }
+.title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn:disabled { cursor: default; opacity: .6; }
+`;

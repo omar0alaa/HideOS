@@ -37,4 +37,17 @@ describe("manifests", () => {
       expect(m.web_accessible_resources).toBeUndefined();
     }
   });
+
+  it("both: the passkey scripts run before the page's, one of them in the page's world", () => {
+    for (const t of ["chrome", "firefox"]) {
+      const m = manifest(t);
+      const scripts = m.content_scripts as { js: string[]; run_at: string; world?: string; all_frames: boolean }[];
+      expect(scripts.find((s) => s.js.includes("passkeys.js"))).toMatchObject({ run_at: "document_start", all_frames: true });
+      expect(scripts.find((s) => s.js.includes("passkeys.js"))!.world).toBeUndefined();
+      expect(scripts.find((s) => s.js.includes("webauthn.js"))).toMatchObject({ run_at: "document_start", world: "MAIN", all_frames: true });
+    }
+    // "world": "MAIN" needs Chrome 111 and Firefox 128.
+    expect(Number(manifest("chrome").minimum_chrome_version)).toBeGreaterThanOrEqual(111);
+    expect(Number.parseFloat(manifest("firefox").browser_specific_settings.gecko.strict_min_version)).toBeGreaterThanOrEqual(128);
+  });
 });

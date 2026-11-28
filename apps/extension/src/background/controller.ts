@@ -45,6 +45,8 @@ export interface ControllerDeps {
 export const CAPTURE_TTL_MS = 2 * 60_000;
 export const TOKEN_KEY = "token";
 export const NEVER_KEY = "neverSave";
+/** Ops that only succeed while the vault is unlocked. */
+const UNLOCKED_OPS: ReadonlySet<OpType> = new Set(["list", "fill", "check_save", "save", "passkey_list", "passkey_create", "passkey_get"]);
 
 interface Capture {
   url: string;
@@ -63,6 +65,7 @@ interface RememberedUser {
 
 export class Controller {
   private _status: Status = { kind: "checking" };
+  private _passkeys = false;
   private token: string | null | undefined = undefined; // undefined: not loaded yet
   /** The `pair` request waiting in the app, if any. */
   private pairing: { code: string; done: Promise<Status> } | null = null;
@@ -81,6 +84,16 @@ export class Controller {
 
   get status(): Status {
     return this._status;
+  }
+
+  /** The app said (in its last `hello`) that it takes the passkey ops. */
+  get supportsPasskeys(): boolean {
+    return this._passkeys;
+  }
+
+  /** Whether a pairing token is stored. */
+  async hasToken(): Promise<boolean> {
+    return (await this.loadToken()) !== null;
   }
 
   private setStatus(status: Status): void {
@@ -118,6 +131,7 @@ export class Controller {
     try {
       const hello = await this.deps.request({ type: "hello" }, token);
       if (this.showingPairing) return this._status; // pairing started meanwhile
+      this._passkeys = hello.passkeys === true;
       if (!hello.enabled) this.setStatus({ kind: "disabled" });
       else if (!token || !hello.paired) {
         if (token) await this.storeToken(null);
@@ -168,7 +182,7 @@ export class Controller {
     }
     try {
       const result = await this.deps.request(op, token);
-      if (op.type === "list" || op.type === "fill" || op.type === "check_save" || op.type === "save") {
+      if (UNLOCKED_OPS.has(op.type)) {
         if (this._status.kind !== "unlocked") this.setStatus({ kind: "unlocked", appVersion: "" });
       }
       return result;

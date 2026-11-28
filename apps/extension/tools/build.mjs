@@ -12,6 +12,8 @@ const targets = /** @type {const} */ (["chrome", "firefox"]);
 const entries = {
   background: join(root, "src/background/index.ts"),
   content: join(root, "src/content/index.ts"),
+  passkeys: join(root, "src/content/passkeys-entry.ts"),
+  webauthn: join(root, "src/page/webauthn.ts"),
   popup: join(root, "src/popup/popup.ts"),
 };
 

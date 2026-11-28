@@ -10,7 +10,7 @@
 import type { ListValue, Reply } from "../shared/messages";
 import { logo } from "../shared/logo";
 import type { LoginMatch } from "../shared/protocol";
-import { pageCovers } from "./clickguard";
+import { uiIntact } from "./clickguard";
 import { iconFields, type LoginForm } from "./detect";
 import { INLINE_CSS } from "./ui-style";
 import { isVisible } from "./visibility";
@@ -327,18 +327,7 @@ export class InlineUi {
    */
   private uiIntact(target: Element): boolean {
     if (this.cb.requireTrusted === false) return true; // tests: jsdom has no layout
-    if (this.doc.visibilityState === "hidden" || !this.host) return false;
-    // The host hangs off <html>, so only <html> and the host itself can fade it.
-    // (Colour filters such as dark-mode inverters are fine; fading/blurring isn't.)
-    for (const el of [this.doc.documentElement, this.host]) {
-      const s = this.win.getComputedStyle(el);
-      if (Number.parseFloat(s.opacity) < 0.9 || /opacity|blur/.test(s.filter ?? "") || s.visibility === "hidden") return false;
-      const mask = s.maskImage || (s as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage;
-      if ((s.clipPath && s.clipPath !== "none") || (mask && mask !== "none")) return false;
-    }
-    const hostStyle = this.win.getComputedStyle(this.host);
-    if (hostStyle.position !== "fixed" || hostStyle.zIndex !== "2147483647") return false;
-    return !pageCovers(this.doc, this.host, target.getBoundingClientRect());
+    return uiIntact(this.win, this.doc, this.host, target);
   }
 
   private message(text: string): HTMLDivElement {

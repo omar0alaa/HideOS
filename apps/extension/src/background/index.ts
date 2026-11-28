@@ -9,6 +9,8 @@ import { displayHost, isWebUrl, originOf, sameOrigin } from "../shared/url";
 import { Controller, type KeyValueStore } from "./controller";
 import { FrameRegistry } from "./frames";
 import { NativeClient, type PortLike } from "./native";
+import { Passkeys } from "./passkeys";
+import { parseCreateRequest, parseGetRequest } from "../shared/passkey";
 
 const connect = () => ext.runtime.connectNative(NATIVE_HOST) as unknown as PortLike;
 const lastError = () => ext.runtime.lastError?.message;
@@ -39,6 +41,7 @@ const controller = new Controller({
   onStatus: (status) => broadcast(status),
   onCaptureGone: (tabId) => void sendToFrame(tabId, 0, { type: "hide_save_bar" }),
 });
+const passkeys = new Passkeys(controller);
 
 function broadcast(status: Status): void {
   ext.runtime.sendMessage({ type: "status_changed", status }).catch(() => undefined); // no popup open
@@ -122,8 +125,36 @@ async function onContent(msg: ContentMessage, sender: chrome.runtime.MessageSend
       } catch (e) {
         return fail(e);
       }
+    case "passkey_begin":
+    case "passkey_create":
+    case "passkey_get":
+      return onPasskey(msg, sender.url);
     default:
       return invalid("Unknown message.");
+  }
+}
+
+/**
+ * Passkey messages from an allowed frame. The origin is the sending frame's
+ * own, from the browser; the content script has already refused frames with
+ * a cross-origin ancestor, which the sender info alone can't show.
+ */
+async function onPasskey(msg: Extract<ContentMessage, { type: `passkey_${string}` }>, frameUrl: string | undefined): Promise<unknown> {
+  const origin = originOf(frameUrl);
+  if (!origin) return msg.type === "passkey_begin" ? { state: "fallback" } : invalid("This frame can't use HideOS.");
+  switch (msg.type) {
+    case "passkey_begin": {
+      const request = msg.kind === "create" ? parseCreateRequest(msg.request) : msg.kind === "get" ? parseGetRequest(msg.request) : null;
+      return request ? passkeys.begin(origin, msg.kind, request) : { state: "fallback" };
+    }
+    case "passkey_create": {
+      const request = parseCreateRequest(msg.request);
+      return request ? passkeys.create(origin, request) : invalid("That passkey request isn't valid.");
+    }
+    case "passkey_get": {
+      const request = parseGetRequest(msg.request);
+      return request && typeof msg.id === "string" ? passkeys.get(origin, msg.id, request) : invalid("That passkey request isn't valid.");
+    }
   }
 }
 

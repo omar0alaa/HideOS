@@ -37,8 +37,10 @@ export const FIREFOX_ID = "hideos@omar0alaa.github.io";
 // gecko.data_collection_permissions, which AMO now requires for new add-ons,
 // and (like every version since 127) it grants MV3 host permissions at
 // install time, so the content script works without per-site opt-in.
+// Content scripts in the page's "MAIN" world (the passkey wrapper) need 128.
 export const FIREFOX_MIN = "140.0";
-// MV3 promise APIs everywhere, native ports keep the service worker alive (105+).
+// MV3 promise APIs everywhere, native ports keep the service worker alive
+// (105+), and "world": "MAIN" content scripts (111+).
 export const CHROME_MIN = "116";
 
 const ICONS = { 16: "icons/16.png", 32: "icons/32.png", 48: "icons/48.png", 128: "icons/128.png" };
@@ -66,6 +68,22 @@ export function manifest(target) {
         js: ["content.js"],
         all_frames: true,
         run_at: "document_idle",
+      },
+      // Passkeys: the isolated-world side (the prompt, talking to the
+      // background) and the page-world wrapper of navigator.credentials, both
+      // in place before any page script runs.
+      {
+        matches: ["http://*/*", "https://*/*"],
+        js: ["passkeys.js"],
+        all_frames: true,
+        run_at: "document_start",
+      },
+      {
+        matches: ["http://*/*", "https://*/*"],
+        js: ["webauthn.js"],
+        all_frames: true,
+        run_at: "document_start",
+        world: "MAIN",
       },
     ],
     permissions: firefox ? ["nativeMessaging", "storage", "activeTab"] : ["nativeMessaging", "storage", "activeTab", "scripting"],

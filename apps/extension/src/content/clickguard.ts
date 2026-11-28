@@ -59,6 +59,28 @@ function topLayer(doc: Document): Element[] {
   return found;
 }
 
+/**
+ * The whole check before acting on a click in our UI: the page must not have
+ * made our host invisible (opacity / filter / clip / mask on <html> or the
+ * host), moved it down the stack, or put anything of its own over `target`,
+ * even an element that lets clicks through. `host` hangs off <html> with
+ * `position: fixed` and the top z-index.
+ */
+export function uiIntact(win: Window, doc: Document, host: HTMLElement | null, target: Element): boolean {
+  if (doc.visibilityState === "hidden" || !host || !host.isConnected) return false;
+  // The host hangs off <html>, so only <html> and the host itself can fade it.
+  // (Colour filters such as dark-mode inverters are fine; fading/blurring isn't.)
+  for (const el of [doc.documentElement, host]) {
+    const s = win.getComputedStyle(el);
+    if (Number.parseFloat(s.opacity) < 0.9 || /opacity|blur/.test(s.filter ?? "") || s.visibility === "hidden") return false;
+    const mask = s.maskImage || (s as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage;
+    if ((s.clipPath && s.clipPath !== "none") || (mask && mask !== "none")) return false;
+  }
+  const hostStyle = win.getComputedStyle(host);
+  if (hostStyle.position !== "fixed" || hostStyle.zIndex !== "2147483647") return false;
+  return !pageCovers(doc, host, target.getBoundingClientRect());
+}
+
 /** Whether anything but `host` paints over `rect` (viewport coordinates). */
 export function pageCovers(doc: Document, host: Element, rect: Rect): boolean {
   if (rect.width <= 0 || rect.height <= 0) return true;

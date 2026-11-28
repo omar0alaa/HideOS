@@ -24,6 +24,10 @@ pub(crate) enum Kind {
     BrowserTimedOut,
     /// A browser asked for a login while the vault was locked.
     BrowserLocked,
+    /// The extension saved a new passkey (`what` the entry, `site` its site).
+    PasskeyCreated,
+    /// The extension signed in with a passkey.
+    PasskeyUsed,
     /// A program got an entry or profile through the CLI (`who` its path).
     CliRead,
     CliDenied,

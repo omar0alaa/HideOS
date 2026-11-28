@@ -1,0 +1,44 @@
+{
+  "create": {
+    "op": {
+      "challenge": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "crossOrigin": false,
+      "excludeCredentials": [],
+      "origin": "https://login.example.com",
+      "rpId": "example.com",
+      "rpName": "Example",
+      "type": "passkey_create",
+      "userDisplayName": "ada display",
+      "userId": "YWRh",
+      "userName": "ada"
+    },
+    "result": {
+      "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViko3mm9u6vuaVeN4wRgDTidR5oL6ufLTCrE9ISVYbOGUddAAAAAIpPHG5S00t6nhU8gGvyR9kAIOd4FH3t9dKOrQO2qpiCAsC82HCR--01exYbf64Ec20TpQECAyYgASFYICuL8rHJfqEQjhLdrxKZF8k7_Ps-1V-vML7eFaz_ZH3yIlggBKH1IKgEhzlbw1kcwtf9JMvpr9NYOmW7mQLu5wI2Ycc",
+      "authenticatorData": "o3mm9u6vuaVeN4wRgDTidR5oL6ufLTCrE9ISVYbOGUddAAAAAIpPHG5S00t6nhU8gGvyR9kAIOd4FH3t9dKOrQO2qpiCAsC82HCR--01exYbf64Ec20TpQECAyYgASFYICuL8rHJfqEQjhLdrxKZF8k7_Ps-1V-vML7eFaz_ZH3yIlggBKH1IKgEhzlbw1kcwtf9JMvpr9NYOmW7mQLu5wI2Ycc",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3YyIsIm9yaWdpbiI6Imh0dHBzOi8vbG9naW4uZXhhbXBsZS5jb20iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "credentialId": "53gUfe310o6tA7aqmIICwLzYcJH77TV7Fht_rgRzbRM",
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEK4vyscl-oRCOEt2vEpkXyTv8-z7VX68wvt4VrP9kffIEofUgqASHOVvDWRzC1_0ky-mv01g6ZbuZAu7nAjZhxw",
+      "publicKeyAlgorithm": -7
+    }
+  },
+  "get": {
+    "op": {
+      "allowCredentials": null,
+      "challenge": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+      "crossOrigin": false,
+      "id": "6ae6b06a-303d-4f4f-992a-e06218f2c351",
+      "origin": "https://login.example.com",
+      "rpId": "example.com",
+      "type": "passkey_get"
+    },
+    "result": {
+      "authenticatorData": "o3mm9u6vuaVeN4wRgDTidR5oL6ufLTCrE9ISVYbOGUcdAAAAAA",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRayIsIm9yaWdpbiI6Imh0dHBzOi8vbG9naW4uZXhhbXBsZS5jb20iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "credentialId": "53gUfe310o6tA7aqmIICwLzYcJH77TV7Fht_rgRzbRM",
+      "signature": "MEUCIQD4mEF74CsLQ7zr8F7jgQLTpe3zpd66jpmgCV0NYnDOMwIgZ4sF6Gf8P1g1tl8j-NgctjJYukwBOrFTlSHOEXyIT9I",
+      "userHandle": "YWRh"
+    }
+  },
+  "origin": "https://login.example.com",
+  "rpId": "example.com"
+}
