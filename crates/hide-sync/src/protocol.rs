@@ -44,6 +44,10 @@ pub enum Message {
         code: ErrorCode,
         #[serde(default)]
         message: String,
+        /// The sender's [`crate::PROTOCOL_VERSION`], with `UnsupportedProtocol`.
+        /// Version 1 never sends it, so a refusal without it comes from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
     },
     Manifest(Manifest),
     Records(Records),
@@ -170,5 +174,31 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "type": "done", "vault_hash": "00" }))
                 .unwrap();
         assert!(matches!(m, Message::Done { settled: true, .. }));
+    }
+
+    #[test]
+    fn version_refusals_say_which_version_refused() {
+        // What a version 1 device sends.
+        let old: Message = serde_json::from_value(serde_json::json!({
+            "type": "error", "code": "unsupported_protocol", "message": "unsupported protocol version"
+        }))
+        .unwrap();
+        assert!(matches!(old, Message::Error { protocol: None, .. }));
+        let new = serde_json::to_value(Message::Error {
+            code: ErrorCode::UnsupportedProtocol,
+            message: "unsupported protocol version".into(),
+            protocol: Some(crate::PROTOCOL_VERSION),
+        })
+        .unwrap();
+        assert_eq!(new["code"], "unsupported_protocol");
+        assert_eq!(new["protocol"], crate::PROTOCOL_VERSION);
+        // Other errors look exactly as they did.
+        let other = serde_json::to_value(Message::Error {
+            code: ErrorCode::Internal,
+            message: "x".into(),
+            protocol: None,
+        })
+        .unwrap();
+        assert!(other.get("protocol").is_none());
     }
 }

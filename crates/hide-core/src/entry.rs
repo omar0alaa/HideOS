@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    attachment::Attachment,
+    card,
     error::{Error, Result},
     secret::SecretString,
+    ssh,
 };
 
 /// How many previous values of an entry's main secret are kept.
@@ -46,6 +49,11 @@ pub struct Entry {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub history: Vec<HistoryItem>,
+    /// Small files kept with the entry; see [`Entry::add_attachment`]. Left
+    /// out of the JSON when empty, so entries without any read and hash
+    /// exactly as before attachments existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 /// An extra named value on an entry, e.g. an OAuth client ID next to its secret.
@@ -93,6 +101,90 @@ pub enum EntryKind {
     Totp(TotpConfig),
     Note {
         body: SecretString,
+    },
+    /// A payment card. Build one with [`EntryKind::card`], which checks the
+    /// number and expiry and fills in `brand`.
+    Card {
+        #[serde(default)]
+        holder: String,
+        /// Digits only.
+        number: SecretString,
+        /// `MM/YY`, or empty.
+        #[serde(default)]
+        expiry: String,
+        #[serde(default)]
+        cvv: SecretString,
+        #[serde(default)]
+        pin: SecretString,
+        /// `visa`, `mastercard`, `amex`, …, derived from the number; empty if unknown.
+        #[serde(default)]
+        brand: String,
+    },
+    Identity {
+        #[serde(default)]
+        full_name: String,
+        #[serde(default)]
+        email: String,
+        #[serde(default)]
+        phone: String,
+        #[serde(default)]
+        company: String,
+        #[serde(default)]
+        address1: String,
+        #[serde(default)]
+        address2: String,
+        #[serde(default)]
+        city: String,
+        #[serde(default)]
+        region: String,
+        #[serde(default)]
+        postal_code: String,
+        #[serde(default)]
+        country: String,
+    },
+    /// An SSH key pair. Build one with [`EntryKind::ssh_key`], which fills in
+    /// what it can derive and checks that the two halves belong together.
+    SshKey {
+        /// OpenSSH private key text, unencrypted.
+        private_key: SecretString,
+        /// `ssh-ed25519 AAAA… comment`.
+        #[serde(default)]
+        public_key: String,
+        /// `SHA256:…`, as `ssh-keygen -l` prints it.
+        #[serde(default)]
+        fingerprint: String,
+        /// The algorithm, e.g. `ssh-ed25519` or `ssh-rsa`.
+        #[serde(default)]
+        key_type: String,
+    },
+    /// A WebAuthn credential. Made by the features that sign in with it,
+    /// never typed in by hand.
+    Passkey {
+        rp_id: String,
+        #[serde(default)]
+        rp_name: String,
+        #[serde(default)]
+        user_name: String,
+        #[serde(default)]
+        user_display_name: String,
+        /// base64url.
+        #[serde(default)]
+        user_handle: String,
+        /// base64url.
+        credential_id: String,
+        /// PKCS#8 DER, base64url.
+        private_key: SecretString,
+        #[serde(default)]
+        sign_count: u32,
+    },
+    /// The key of a file encrypted with [`crate::filecrypt`].
+    FileKey {
+        /// 64 hex characters.
+        key: SecretString,
+        #[serde(default)]
+        file_name: String,
+        #[serde(default)]
+        file_size: u64,
     },
 }
 
@@ -147,11 +239,12 @@ pub enum TotpAlgorithm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
-    /// Password, key, token, TOTP seed or note body.
+    /// Password, key, token, TOTP seed, note body, card number or private key.
     Secret,
+    /// A login's username, a card's holder or a passkey's user name.
     Username,
     Notes,
-    /// The first website.
+    /// The first website, or a passkey's site.
     Url,
     /// The env var name, e.g. `ANTHROPIC_API_KEY`.
     Env,
@@ -233,19 +326,140 @@ impl EntryKind {
             EntryKind::Token { .. } => "token",
             EntryKind::Totp(_) => "totp",
             EntryKind::Note { .. } => "note",
+            EntryKind::Card { .. } => "card",
+            EntryKind::Identity { .. } => "identity",
+            EntryKind::SshKey { .. } => "ssh_key",
+            EntryKind::Passkey { .. } => "passkey",
+            EntryKind::FileKey { .. } => "file_key",
         }
     }
 
-    fn primary_secret_mut(&mut self) -> &mut SecretString {
-        match self {
+    /// `None` for an identity, which has no main secret.
+    fn primary_secret_mut(&mut self) -> Option<&mut SecretString> {
+        Some(match self {
             EntryKind::Password { password, .. } => password,
             EntryKind::ApiKey { key, .. } => key,
             EntryKind::Token { token, .. } => token,
             EntryKind::Totp(totp) => &mut totp.secret,
             EntryKind::Note { body } => body,
+            EntryKind::Card { number, .. } => number,
+            EntryKind::SshKey { private_key, .. } | EntryKind::Passkey { private_key, .. } => {
+                private_key
+            }
+            EntryKind::FileKey { key, .. } => key,
+            EntryKind::Identity { .. } => return None,
+        })
+    }
+
+    /// A card with its number reduced to digits, its expiry written `MM/YY`
+    /// and its brand derived from the number. Fails on a number that isn't
+    /// 12 to 19 digits or an expiry that isn't a month and year; a number
+    /// that fails its checksum is only a warning (see [`EntryKind::warnings`]).
+    pub fn card(holder: &str, number: &str, expiry: &str, cvv: &str, pin: &str) -> Result<Self> {
+        let number = card::normalize_number(number)?;
+        Ok(EntryKind::Card {
+            holder: holder.trim().to_owned(),
+            brand: card::brand(&number).to_owned(),
+            number: number.into(),
+            expiry: card::normalize_expiry(expiry)?,
+            cvv: card::check_cvv(cvv)?.into(),
+            pin: card::check_pin(pin)?.into(),
+        })
+    }
+
+    /// An SSH key from its private key and, optionally, its public key. The
+    /// public key, fingerprint and type are derived from an OpenSSH private
+    /// key; for other formats the public key must be given.
+    pub fn ssh_key(private_key: &str, public_key: &str) -> Result<Self> {
+        let pair = ssh::KeyPair::parse(private_key, public_key)?;
+        Ok(EntryKind::SshKey {
+            private_key: pair.private_key,
+            public_key: pair.public_key,
+            fingerprint: pair.fingerprint,
+            key_type: pair.key_type,
+        })
+    }
+
+    /// A passkey as a WebAuthn registration creates it.
+    pub fn passkey(
+        rp_id: impl Into<String>,
+        user_name: impl Into<String>,
+        user_handle: impl Into<String>,
+        credential_id: impl Into<String>,
+        private_key: impl Into<SecretString>,
+    ) -> Self {
+        EntryKind::Passkey {
+            rp_id: rp_id.into(),
+            rp_name: String::new(),
+            user_name: user_name.into(),
+            user_display_name: String::new(),
+            user_handle: user_handle.into(),
+            credential_id: credential_id.into(),
+            private_key: private_key.into(),
+            sign_count: 0,
         }
     }
+
+    /// The key of a file encrypted with [`crate::filecrypt`], as 64 hex characters.
+    pub fn file_key(key: &str, file_name: impl Into<String>, file_size: u64) -> Result<Self> {
+        let key = key.trim();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Field("a file key is 64 hex characters".into()));
+        }
+        Ok(EntryKind::FileKey {
+            key: key.to_ascii_lowercase().into(),
+            file_name: file_name.into(),
+            file_size,
+        })
+    }
+
+    /// Things worth a second look that don't stop the entry being saved, as
+    /// sentences for the user.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let EntryKind::Card { number, .. } = self
+            && !number.is_empty()
+            && !card::luhn_valid(number.expose())
+        {
+            out.push("This card number doesn't pass the card checksum. Check it for typos.".into());
+        }
+        out
+    }
+
+    /// A value of this kind by name, secret or not, for lookups like
+    /// `hide get visa --field cvv`. Spaces and dashes count as underscores.
+    pub fn part(&self, name: &str) -> Option<&str> {
+        let name = name.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+        let value = match (self, name.as_str()) {
+            (EntryKind::Card { holder, .. }, "holder" | "name") => holder.as_str(),
+            (EntryKind::Card { number, .. }, "number") => number.expose(),
+            (EntryKind::Card { expiry, .. }, "expiry" | "expires") => expiry,
+            (EntryKind::Card { cvv, .. }, "cvv" | "cvc" | "security_code") => cvv.expose(),
+            (EntryKind::Card { pin, .. }, "pin") => pin.expose(),
+            (EntryKind::Card { brand, .. }, "brand") => brand,
+            (EntryKind::Identity { full_name, .. }, "full_name" | "name") => full_name,
+            (EntryKind::Identity { email, .. }, "email") => email,
+            (EntryKind::Identity { phone, .. }, "phone") => phone,
+            (EntryKind::Identity { company, .. }, "company") => company,
+            (EntryKind::Identity { address1, .. }, "address1" | "address") => address1,
+            (EntryKind::Identity { address2, .. }, "address2") => address2,
+            (EntryKind::Identity { city, .. }, "city") => city,
+            (EntryKind::Identity { region, .. }, "region" | "state") => region,
+            (EntryKind::Identity { postal_code, .. }, "postal_code" | "zip") => postal_code,
+            (EntryKind::Identity { country, .. }, "country") => country,
+            (EntryKind::SshKey { public_key, .. }, "public_key") => public_key,
+            (EntryKind::SshKey { fingerprint, .. }, "fingerprint") => fingerprint,
+            (EntryKind::Passkey { rp_id, .. }, "rp_id" | "site") => rp_id,
+            (EntryKind::Passkey { user_name, .. }, "user_name") => user_name,
+            (EntryKind::FileKey { file_name, .. }, "file_name") => file_name,
+            _ => return None,
+        };
+        Some(value)
+    }
 }
+
+/// What [`Entry::primary_secret`] returns for an identity.
+static NO_SECRET: SecretString = SecretString::empty();
 
 impl Entry {
     pub fn new(title: impl Into<String>, kind: EntryKind) -> Self {
@@ -264,6 +478,7 @@ impl Entry {
             last_used: None,
             expires_at: None,
             history: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -321,6 +536,51 @@ impl Entry {
         Self::new(title, EntryKind::Note { body: body.into() })
     }
 
+    /// A card without a PIN; see [`EntryKind::card`] for what's checked.
+    pub fn card(
+        title: impl Into<String>,
+        holder: &str,
+        number: &str,
+        expiry: &str,
+        cvv: &str,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            title,
+            EntryKind::card(holder, number, expiry, cvv, "")?,
+        ))
+    }
+
+    /// An identity with a name and email; the other fields start empty.
+    pub fn identity(
+        title: impl Into<String>,
+        full_name: impl Into<String>,
+        email: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            title,
+            EntryKind::Identity {
+                full_name: full_name.into(),
+                email: email.into(),
+                phone: String::new(),
+                company: String::new(),
+                address1: String::new(),
+                address2: String::new(),
+                city: String::new(),
+                region: String::new(),
+                postal_code: String::new(),
+                country: String::new(),
+            },
+        )
+    }
+
+    /// An SSH key; see [`EntryKind::ssh_key`].
+    pub fn ssh_key(title: impl Into<String>, private_key: &str, public_key: &str) -> Result<Self> {
+        Ok(Self::new(
+            title,
+            EntryKind::ssh_key(private_key, public_key)?,
+        ))
+    }
+
     pub fn with_tags<I, S>(mut self, tags: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -335,7 +595,8 @@ impl Entry {
         self
     }
 
-    /// The password, key, token, TOTP seed or note body.
+    /// The password, key, token, TOTP seed, note body, card number, or the
+    /// private key of an SSH key or passkey. Empty for an identity.
     pub fn primary_secret(&self) -> &SecretString {
         match &self.kind {
             EntryKind::Password { password, .. } => password,
@@ -343,13 +604,22 @@ impl Entry {
             EntryKind::Token { token, .. } => token,
             EntryKind::Totp(totp) => &totp.secret,
             EntryKind::Note { body } => body,
+            EntryKind::Card { number, .. } => number,
+            EntryKind::SshKey { private_key, .. } | EntryKind::Passkey { private_key, .. } => {
+                private_key
+            }
+            EntryKind::FileKey { key, .. } => key,
+            EntryKind::Identity { .. } => &NO_SECRET,
         }
     }
 
-    /// Replaces the main secret, keeping the old value in `history`.
+    /// Replaces the main secret, keeping the old value in `history`. Does
+    /// nothing for an identity.
     pub fn set_primary_secret(&mut self, value: impl Into<SecretString>) {
         let value = value.into();
-        let slot = self.kind.primary_secret_mut();
+        let Some(slot) = self.kind.primary_secret_mut() else {
+            return;
+        };
         if *slot == value {
             return;
         }
@@ -373,9 +643,23 @@ impl Entry {
     pub fn field(&self, field: Field) -> Option<Cow<'_, str>> {
         let value: Cow<'_, str> = match (field, &self.kind) {
             (Field::Secret, _) => self.primary_secret().expose().into(),
-            (Field::Username, EntryKind::Password { username, .. }) => username.as_str().into(),
+            (Field::Username, EntryKind::Password { username, .. })
+            | (
+                Field::Username,
+                EntryKind::Passkey {
+                    user_name: username,
+                    ..
+                },
+            )
+            | (
+                Field::Username,
+                EntryKind::Card {
+                    holder: username, ..
+                },
+            ) => username.as_str().into(),
             (Field::Notes, _) => self.notes.expose().into(),
             (Field::Url, EntryKind::Password { urls, .. }) => urls.first()?.as_str().into(),
+            (Field::Url, EntryKind::Passkey { rp_id, .. }) => rp_id.as_str().into(),
             (Field::Env, _) => self.env_var()?.into(),
             (Field::Totp, _) => self.totp()?.now().ok()?.code.into(),
             _ => return None,
@@ -443,12 +727,16 @@ impl Entry {
     }
 
     /// The value of a built-in or custom field, or `None` if this entry
-    /// doesn't have it.
+    /// doesn't have it. A name that isn't a custom field can name a part of
+    /// the entry's kind, e.g. a card's `cvv` ([`EntryKind::part`]).
     pub fn field_ref(&self, field: &FieldRef) -> Option<Cow<'_, str>> {
         match field {
             FieldRef::Builtin(f) => self.field(*f),
             FieldRef::Custom(name) => {
-                let value = self.custom(name)?.value.expose();
+                let value = match self.custom(name) {
+                    Some(f) => f.value.expose(),
+                    None => self.kind.part(name)?,
+                };
                 (!value.is_empty()).then(|| value.into())
             }
         }
@@ -471,19 +759,36 @@ impl Entry {
         }
     }
 
+    /// When the entry stops being valid: its expiry date, or for a card the
+    /// end of its expiry month, whichever comes first.
+    pub fn expiry(&self) -> Option<DateTime<Utc>> {
+        let card = match &self.kind {
+            EntryKind::Card { expiry, .. } => card::expiry_end(expiry),
+            _ => None,
+        };
+        match (self.expires_at, card) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
-        self.expires_at.is_some_and(|at| at <= now)
+        self.expiry().is_some_and(|at| at <= now)
     }
 
     /// Case-insensitive match on non-secret fields only. Custom fields match
-    /// by name; their values are never searched.
+    /// by name; their values are never searched. Attachments match by name.
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
             return true;
         }
         let hit = |s: &str| s.to_lowercase().contains(&query);
-        if hit(&self.title) || self.tags.iter().any(|t| hit(t)) || self.custom_names().any(hit) {
+        if hit(&self.title)
+            || self.tags.iter().any(|t| hit(t))
+            || self.custom_names().any(hit)
+            || self.attachments.iter().any(|a| hit(&a.name))
+        {
             return true;
         }
         match &self.kind {
@@ -505,6 +810,46 @@ impl Entry {
             } => hit(provider) || env_var.as_deref().is_some_and(hit),
             EntryKind::Totp(totp) => hit(&totp.issuer) || hit(&totp.account),
             EntryKind::Note { .. } => false,
+            EntryKind::Card { holder, brand, .. } => hit(holder) || hit(brand),
+            EntryKind::Identity {
+                full_name,
+                email,
+                phone,
+                company,
+                address1,
+                address2,
+                city,
+                region,
+                postal_code,
+                country,
+            } => [
+                full_name,
+                email,
+                phone,
+                company,
+                address1,
+                address2,
+                city,
+                region,
+                postal_code,
+                country,
+            ]
+            .into_iter()
+            .any(|s| hit(s)),
+            EntryKind::SshKey {
+                public_key,
+                fingerprint,
+                key_type,
+                ..
+            } => hit(key_type) || hit(fingerprint) || ssh::comment(public_key).is_some_and(hit),
+            EntryKind::Passkey {
+                rp_id,
+                rp_name,
+                user_name,
+                user_display_name,
+                ..
+            } => hit(rp_id) || hit(rp_name) || hit(user_name) || hit(user_display_name),
+            EntryKind::FileKey { file_name, .. } => hit(file_name),
         }
     }
 }
@@ -703,5 +1048,183 @@ mod tests {
         let field: CustomField =
             serde_json::from_value(serde_json::json!({ "name": "PIN", "value": "1234" })).unwrap();
         assert!(field.secret);
+    }
+
+    /// A vault payload as 0.9.x wrote it, every kind of entry it had.
+    fn payload_0_9() -> serde_json::Value {
+        let at = "2025-06-01T10:00:00Z";
+        let entry = |title: &str, kind: serde_json::Value| {
+            serde_json::json!({
+                "id": Uuid::new_v4(), "title": title, "kind": kind, "tags": ["work"],
+                "favorite": true, "notes": "n", "fields": [{ "name": "Client ID", "value": "abc", "secret": false }],
+                "created": at, "updated": at, "rev": 3, "last_used": null, "expires_at": at,
+                "history": [{ "value": "old", "replaced_at": at }],
+            })
+        };
+        let totp = serde_json::json!({
+            "issuer": "GitHub", "account": "me", "secret": "JBSWY3DPEHPK3PXP",
+            "digits": 6, "period": 30, "algorithm": "sha1",
+        });
+        let mut totp_kind = totp.clone();
+        totp_kind["type"] = "totp".into();
+        serde_json::json!({
+            "vault_id": Uuid::new_v4(),
+            "entries": [
+                entry("Login", serde_json::json!({ "type": "password", "username": "me", "password": "pw", "urls": ["https://github.com"], "totp": totp })),
+                entry("Key", serde_json::json!({ "type": "api_key", "provider": "openai", "key": "sk-1", "env_var": "OPENAI_API_KEY", "scopes": ["all"] })),
+                entry("Token", serde_json::json!({ "type": "token", "provider": "github", "token": "ghp_1", "env_var": null, "scopes": [] })),
+                entry("2FA", totp_kind),
+                entry("Note", serde_json::json!({ "type": "note", "body": "hello" })),
+            ],
+            "profiles": [],
+            "trusted_projects": [],
+            "deleted": [],
+            "deleted_profiles": [],
+        })
+    }
+
+    #[test]
+    fn a_0_9_payload_parses_and_writes_back_unchanged() {
+        let old = payload_0_9();
+        let data: crate::vault::VaultData = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(data.entries.len(), 5);
+        assert!(data.entries.iter().all(|e| e.attachments.is_empty()));
+        let types: Vec<&str> = data.entries.iter().map(|e| e.kind.type_name()).collect();
+        assert_eq!(types, ["password", "api_key", "token", "totp", "note"]);
+        // Written back, every entry is the same JSON, so its sync hash is too.
+        let again = serde_json::to_value(&data).unwrap();
+        assert_eq!(again["entries"], old["entries"]);
+    }
+
+    #[test]
+    fn new_kinds_round_trip_with_their_type_names() {
+        let mut card = Entry::card("Visa", "Ada", "4242 4242 4242 4242", "8/2030", "123").unwrap();
+        card.add_attachment("receipt.pdf", b"%PDF").unwrap();
+        let entries = [
+            card,
+            Entry::identity("Me", "Ada Lovelace", "ada@example.com"),
+            Entry::ssh_key(
+                "Laptop",
+                crate::ssh::tests::ED25519_PRIVATE,
+                crate::ssh::tests::ED25519_PUBLIC,
+            )
+            .unwrap(),
+            Entry::new(
+                "Example",
+                EntryKind::passkey("example.com", "ada", "dXNlcg", "Y3JlZA", "a2V5"),
+            ),
+            Entry::new(
+                "Taxes.pdf",
+                EntryKind::file_key(&"Ab".repeat(32), "Taxes.pdf", 1234).unwrap(),
+            ),
+        ];
+        let names = ["card", "identity", "ssh_key", "passkey", "file_key"];
+        for (e, name) in entries.iter().zip(names) {
+            assert_eq!(e.kind.type_name(), name);
+            let json = serde_json::to_value(e).unwrap();
+            assert_eq!(json["kind"]["type"], name);
+            let back: Entry = serde_json::from_value(json).unwrap();
+            assert_eq!(&back, e);
+        }
+        let EntryKind::Card {
+            number,
+            expiry,
+            brand,
+            ..
+        } = &entries[0].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(number.expose(), "4242424242424242");
+        assert_eq!((expiry.as_str(), brand.as_str()), ("08/30", "visa"));
+        assert_eq!(entries[4].primary_secret().expose(), "ab".repeat(32));
+        assert!(EntryKind::file_key("abc", "x", 1).is_err());
+        let json = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(json["attachments"][0]["name"], "receipt.pdf");
+        assert!(
+            serde_json::to_value(&entries[1])
+                .unwrap()
+                .get("attachments")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn identities_have_no_main_secret() {
+        let mut e = Entry::identity("Me", "Ada", "ada@example.com");
+        assert!(e.primary_secret().is_empty());
+        e.set_primary_secret("ignored");
+        assert!(e.primary_secret().is_empty());
+        assert!(e.history.is_empty());
+        assert_eq!(
+            e.field_ref(&FieldRef::parse("email")).as_deref(),
+            Some("ada@example.com")
+        );
+    }
+
+    #[test]
+    fn main_secrets_and_history_of_the_new_kinds() {
+        let mut card = Entry::card("Visa", "Ada", "4242424242424242", "", "").unwrap();
+        card.set_primary_secret("5555555555554444");
+        assert_eq!(card.history[0].value.expose(), "4242424242424242");
+        let pk = Entry::new("Site", EntryKind::passkey("a.com", "u", "h", "c", "pk"));
+        assert_eq!(pk.primary_secret().expose(), "pk");
+        let ssh = Entry::ssh_key("K", crate::ssh::tests::ED25519_PRIVATE, "").unwrap();
+        assert!(
+            ssh.primary_secret()
+                .expose()
+                .contains("OPENSSH PRIVATE KEY")
+        );
+    }
+
+    #[test]
+    fn card_checks_and_warnings() {
+        assert!(EntryKind::card("", "1234", "", "", "").is_err());
+        assert!(EntryKind::card("", "4242424242424242", "13/30", "", "").is_err());
+        assert!(EntryKind::card("", "4242424242424242", "", "12", "").is_err());
+        let ok = EntryKind::card("", "4242424242424242", "", "", "").unwrap();
+        assert!(ok.warnings().is_empty());
+        let typo = EntryKind::card("", "4242424242424241", "", "", "").unwrap();
+        assert_eq!(typo.warnings().len(), 1, "a checksum miss only warns");
+    }
+
+    #[test]
+    fn a_card_expires_at_the_end_of_its_month() {
+        let e = Entry::card("Old", "", "4242424242424242", "01/20", "").unwrap();
+        assert!(e.is_expired(Utc::now()));
+        assert_eq!(
+            e.expiry().unwrap().to_rfc3339(),
+            "2020-02-01T00:00:00+00:00"
+        );
+        let mut later = Entry::card("New", "", "4242424242424242", "01/99", "").unwrap();
+        assert!(!later.is_expired(Utc::now()));
+        // An earlier expiry date set on the entry wins.
+        let soon = Utc::now() - chrono::TimeDelta::days(1);
+        later.expires_at = Some(soon);
+        assert_eq!(later.expiry(), Some(soon));
+    }
+
+    #[test]
+    fn search_covers_the_new_kinds_but_not_their_secrets() {
+        let mut card =
+            Entry::card("Travel", "Ada Lovelace", "4242424242424242", "", "999").unwrap();
+        card.add_attachment("statement.pdf", b"x").unwrap();
+        assert!(card.matches("lovelace") && card.matches("visa") && card.matches("statement"));
+        assert!(!card.matches("4242") && !card.matches("999"));
+        let mut id = Entry::identity("Home", "Ada", "ada@example.com");
+        if let EntryKind::Identity { city, .. } = &mut id.kind {
+            *city = "London".into();
+        }
+        assert!(id.matches("london") && id.matches("example.com"));
+        let ssh = Entry::ssh_key("K", crate::ssh::tests::ED25519_PRIVATE, "").unwrap();
+        assert!(ssh.matches("ed25519") && ssh.matches("test@hideos"));
+        assert!(!ssh.matches("AAAAC3"), "not the key material");
+        let pk = Entry::new("P", EntryKind::passkey("github.com", "octo", "h", "c", "k"));
+        assert!(pk.matches("github.com") && pk.matches("octo"));
+        let fk = Entry::new(
+            "F",
+            EntryKind::file_key(&"0".repeat(64), "taxes.pdf", 1).unwrap(),
+        );
+        assert!(fk.matches("taxes"));
     }
 }

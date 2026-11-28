@@ -26,6 +26,8 @@ pub mod protocol;
 pub mod server;
 mod session;
 pub mod store;
+#[cfg(test)]
+mod version_tests;
 mod words;
 
 pub use client::{ClientOptions, Paired, PairedDesktop, pair, pair_with, sync, sync_with};
@@ -35,8 +37,11 @@ pub use pairing::{PairingSecret, PairingUri};
 pub use server::{PairingRequest, Server, ServerConfig, SyncHost};
 pub use store::{MemoryStore, StoreError, SyncStore, VaultStore};
 
-/// Bumped on incompatible protocol changes; sent in `Hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped on incompatible protocol changes; sent in `Hello` and
+/// `PairRequest`, and both sides refuse any other version before records
+/// travel. Version 2 (HideOS 0.10) adds entry kinds and attachments that a
+/// version 1 device can't read.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The PC listens here unless the user picks another port.
 pub const DEFAULT_PORT: u16 = 48217;
 /// The PC advertises itself under this mDNS service type.

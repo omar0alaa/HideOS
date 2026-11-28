@@ -100,6 +100,10 @@ pub enum Error {
     #[error("{0}")]
     Field(String),
 
+    /// An attachment was rejected: too large, too many, or a bad name.
+    #[error("{0}")]
+    Attachment(String),
+
     #[error("{0}")]
     Profile(String),
 

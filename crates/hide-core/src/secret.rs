@@ -16,6 +16,10 @@ impl SecretString {
         Self(value.into())
     }
 
+    pub const fn empty() -> Self {
+        Self(String::new())
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }

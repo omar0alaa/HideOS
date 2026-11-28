@@ -2,7 +2,7 @@
 //! secret values; those only cross over through `reveal_secret`.
 
 use chrono::{DateTime, Utc};
-use hide_core::{CustomField, Entry, EntryKind, Uuid};
+use hide_core::{Attachment, CustomField, Entry, EntryKind, Uuid, card};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -31,8 +31,12 @@ pub struct EntrySummary {
     pub field_names: Vec<String>,
     pub tags: Vec<String>,
     pub favorite: bool,
+    /// The entry's expiry date, or a card's expiry month if that comes first.
     pub expires_at: Option<DateTime<Utc>>,
     pub updated: DateTime<Utc>,
+    /// A card's network, e.g. `visa`.
+    pub brand: Option<String>,
+    pub attachment_count: usize,
 }
 
 impl From<&Entry> for EntrySummary {
@@ -51,6 +55,28 @@ impl From<&Entry> for EntrySummary {
             },
             EntryKind::Totp(t) => format!("{} · {}", t.issuer, t.account),
             EntryKind::Note { .. } => String::new(),
+            EntryKind::Card { number, holder, .. } => {
+                let last4 = format!("•••• {}", card::last_four(number.expose()));
+                if holder.is_empty() {
+                    last4
+                } else {
+                    format!("{holder} · {last4}")
+                }
+            }
+            EntryKind::Identity {
+                full_name, email, ..
+            } => [full_name.as_str(), email.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            EntryKind::SshKey { public_key, .. } => {
+                hide_core::ssh::comment(public_key).unwrap_or("").to_owned()
+            }
+            EntryKind::Passkey {
+                user_name, rp_id, ..
+            } => format!("{user_name} · {rp_id}"),
+            EntryKind::FileKey { file_name, .. } => file_name.clone(),
         };
         Self {
             id: e.id,
@@ -74,8 +100,13 @@ impl From<&Entry> for EntrySummary {
             field_names: e.fields.iter().map(|f| f.name.clone()).collect(),
             tags: e.tags.clone(),
             favorite: e.favorite,
-            expires_at: e.expires_at,
+            expires_at: e.expiry(),
             updated: e.updated,
+            brand: match &e.kind {
+                EntryKind::Card { brand, .. } if !brand.is_empty() => Some(brand.clone()),
+                _ => None,
+            },
+            attachment_count: e.attachments.len(),
         }
     }
 }
@@ -122,6 +153,92 @@ pub struct EntryDetail {
     pub account: Option<String>,
     pub digits: Option<u8>,
     pub period: Option<u32>,
+    /// What the expiry badge shows: `expires_at`, or a card's expiry month
+    /// if that comes first. `expires_at` alone is what the form edits.
+    pub valid_until: Option<DateTime<Utc>>,
+    pub card: Option<CardDto>,
+    pub identity: Option<IdentityDto>,
+    pub ssh_key: Option<SshKeyDto>,
+    pub passkey: Option<PasskeyDto>,
+    pub file_key: Option<FileKeyDto>,
+    pub attachments: Vec<AttachmentDto>,
+    /// Things worth a second look, e.g. a card number that fails its checksum.
+    pub warnings: Vec<String>,
+}
+
+/// A card without its secrets: the number, CVV and PIN need `reveal_secret`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardDto {
+    pub holder: String,
+    pub expiry: String,
+    pub brand: String,
+    pub last4: String,
+    pub has_cvv: bool,
+    pub has_pin: bool,
+}
+
+/// Nothing in an identity is secret.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdentityDto {
+    pub full_name: String,
+    pub email: String,
+    pub phone: String,
+    pub company: String,
+    pub address1: String,
+    pub address2: String,
+    pub city: String,
+    pub region: String,
+    pub postal_code: String,
+    pub country: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyDto {
+    pub public_key: String,
+    pub fingerprint: String,
+    pub key_type: String,
+}
+
+/// What a passkey shows; its keys never leave Rust.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyDto {
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub sign_count: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileKeyDto {
+    pub file_name: String,
+    pub file_size: u64,
+}
+
+/// An attachment's name and size; its bytes stay in Rust.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDto {
+    pub id: Uuid,
+    pub name: String,
+    pub size: u64,
+    pub added: DateTime<Utc>,
+}
+
+impl From<&Attachment> for AttachmentDto {
+    fn from(a: &Attachment) -> Self {
+        Self {
+            id: a.id,
+            name: a.name.clone(),
+            size: a.size,
+            added: a.added,
+        }
+    }
 }
 
 impl From<&Entry> for EntryDetail {
@@ -149,6 +266,14 @@ impl From<&Entry> for EntryDetail {
             account: None,
             digits: None,
             period: None,
+            valid_until: e.expiry(),
+            card: None,
+            identity: None,
+            ssh_key: None,
+            passkey: None,
+            file_key: None,
+            attachments: e.attachments.iter().map(AttachmentDto::from).collect(),
+            warnings: e.kind.warnings(),
         };
         match &e.kind {
             EntryKind::Password {
@@ -184,6 +309,86 @@ impl From<&Entry> for EntryDetail {
                 d.period = Some(t.period);
             }
             EntryKind::Note { .. } => {}
+            EntryKind::Card {
+                holder,
+                number,
+                expiry,
+                cvv,
+                pin,
+                brand,
+            } => {
+                d.card = Some(CardDto {
+                    holder: holder.clone(),
+                    expiry: expiry.clone(),
+                    brand: brand.clone(),
+                    last4: card::last_four(number.expose()).to_owned(),
+                    has_cvv: !cvv.is_empty(),
+                    has_pin: !pin.is_empty(),
+                });
+            }
+            EntryKind::Identity {
+                full_name,
+                email,
+                phone,
+                company,
+                address1,
+                address2,
+                city,
+                region,
+                postal_code,
+                country,
+            } => {
+                d.identity = Some(IdentityDto {
+                    full_name: full_name.clone(),
+                    email: email.clone(),
+                    phone: phone.clone(),
+                    company: company.clone(),
+                    address1: address1.clone(),
+                    address2: address2.clone(),
+                    city: city.clone(),
+                    region: region.clone(),
+                    postal_code: postal_code.clone(),
+                    country: country.clone(),
+                });
+            }
+            EntryKind::SshKey {
+                public_key,
+                fingerprint,
+                key_type,
+                ..
+            } => {
+                d.ssh_key = Some(SshKeyDto {
+                    public_key: public_key.clone(),
+                    fingerprint: fingerprint.clone(),
+                    key_type: key_type.clone(),
+                });
+            }
+            EntryKind::Passkey {
+                rp_id,
+                rp_name,
+                user_name,
+                user_display_name,
+                sign_count,
+                ..
+            } => {
+                d.passkey = Some(PasskeyDto {
+                    rp_id: rp_id.clone(),
+                    rp_name: rp_name.clone(),
+                    user_name: user_name.clone(),
+                    user_display_name: user_display_name.clone(),
+                    sign_count: *sign_count,
+                });
+            }
+            EntryKind::FileKey {
+                file_name,
+                file_size,
+                ..
+            } => {
+                d.file_key = Some(FileKeyDto {
+                    file_name: file_name.clone(),
+                    file_size: *file_size,
+                });
+            }
         }
         d
     }
@@ -247,6 +452,26 @@ pub struct EntryInput {
     /// The complete list; anything left out is dropped from the entry.
     #[serde(default)]
     pub fields: Vec<CustomFieldInput>,
+    /// A card's other parts; its number is `secret`.
+    #[serde(default)]
+    pub card: Option<CardInput>,
+    #[serde(default)]
+    pub identity: Option<IdentityDto>,
+    /// An SSH key's public key; its private key is `secret`. Empty derives
+    /// it from an OpenSSH private key.
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+/// For `cvv` and `pin`, `None` keeps the stored value on update and `""`
+/// clears it.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CardInput {
+    pub holder: String,
+    pub expiry: String,
+    pub cvv: Option<String>,
+    pub pin: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -262,6 +487,10 @@ pub enum SecretField {
     Code,
     /// An extra named field, by name.
     Custom(String),
+    /// A card's security code.
+    Cvv,
+    /// A card's PIN.
+    Pin,
 }
 
 #[derive(Serialize)]
@@ -289,6 +518,7 @@ impl From<hide_core::Error> for CommandError {
             | hide_core::Error::Generator(m)
             | hide_core::Error::Profile(m)
             | hide_core::Error::Project(m)
+            | hide_core::Error::Attachment(m)
             | hide_core::Error::Lookup(m) => CommandError::Invalid(m),
             e @ (hide_core::Error::Env(_)
             | hide_core::Error::EntryNotFound(_)

@@ -402,6 +402,54 @@ pub async fn shred_password_csv(app: AppHandle) -> CmdResult<()> {
     .await
 }
 
+/// The name and bytes of a file the user picked, refused if over `max` bytes.
+/// On Android the document is copied into the cache, read, and the copy
+/// overwritten.
+pub(crate) fn read_picked(
+    app: &AppHandle,
+    picked: FilePath,
+    max: u64,
+    too_large: &str,
+) -> CmdResult<(String, Zeroizing<Vec<u8>>)> {
+    let failed = |e: std::io::Error| CommandError::Failed(format!("Couldn't read the file: {e}"));
+    #[cfg(mobile)]
+    if let FilePath::Url(url) = &picked {
+        let (path, name) = android::copy_document(app, url.as_str())?;
+        let read = || -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+            if fs::metadata(&path)?.len() > max {
+                return Ok(None);
+            }
+            Ok(Some(Zeroizing::new(fs::read(&path)?)))
+        };
+        let read = read();
+        let _ = import::shred(&path);
+        return match read.map_err(failed)? {
+            Some(bytes) => Ok((name, bytes)),
+            None => Err(CommandError::Invalid(too_large.into())),
+        };
+    }
+    let _ = app;
+    let path = picked
+        .into_path()
+        .map_err(|e| CommandError::Failed(e.to_string()))?;
+    if fs::metadata(&path).map_err(failed)?.len() > max {
+        return Err(CommandError::Invalid(too_large.into()));
+    }
+    let bytes = Zeroizing::new(fs::read(&path).map_err(failed)?);
+    Ok((file_name(&path), bytes))
+}
+
+/// Writes `bytes` where the user chose to save; returns the file's name.
+pub(crate) fn write_picked(app: &AppHandle, picked: FilePath, bytes: &[u8]) -> CmdResult<String> {
+    let target = Target::new(app, picked)?;
+    // The dialog already confirmed replacing an existing file.
+    if let Err(e) = fs::write(target.write_path(), bytes) {
+        target.discard();
+        return Err(CommandError::Failed(format!("Couldn't save the file: {e}")));
+    }
+    Ok(target.finish(app)?.1)
+}
+
 /// Android's system picker hands out `content://` documents; Rust reads and
 /// writes private copies in the app's cache folder instead.
 #[cfg(mobile)]
@@ -433,9 +481,9 @@ mod android {
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// Plaintext copies from an interrupted import or export.
+    /// Plaintext copies from an interrupted import, export or attachment.
     pub(super) fn sweep(cache: &std::path::Path) {
-        for name in ["import", "export"] {
+        for name in ["import", "export", "attach"] {
             if let Ok(entries) = fs::read_dir(cache.join(name)) {
                 for entry in entries.flatten() {
                     let _ = import::shred(&entry.path());
@@ -464,6 +512,16 @@ mod android {
             .copy_uri_to_file(uri, &path)
             .map_err(|e| CommandError::Failed(format!("Couldn't read the file: {e}")))?;
         lock(&app.state::<AppState>().import.documents).insert(path.clone(), uri.to_owned());
+        Ok((path, name))
+    }
+
+    /// A private copy of a picked document, for the caller to read and shred.
+    pub(super) fn copy_document(app: &AppHandle, uri: &str) -> CmdResult<(PathBuf, String)> {
+        let path = dir(app, "attach")?.join(random_name()?);
+        let name = app
+            .keystore()
+            .copy_uri_to_file(uri, &path)
+            .map_err(|e| CommandError::Failed(format!("Couldn't read the file: {e}")))?;
         Ok((path, name))
     }
 

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, TimeDelta, Utc};
 use hide_core::{
     Entry, EntryKind, MergeOptions, MergeReport, Profile, Replica, TotpConfig, Uuid,
+    attachment::{MAX_ATTACHMENT_DATA_LEN, MAX_ATTACHMENTS_PER_ENTRY},
     merge::{self, MergeError, TOMBSTONE_TTL, record_hash},
     profile::{is_valid_env_var, is_valid_profile_name},
 };
@@ -22,7 +23,8 @@ const MAX_TEXT: usize = 1024 * 1024;
 /// The most items in one list of a record: tags, URLs, scopes, history,
 /// profile variables.
 const MAX_LIST: usize = 1_000;
-/// All the text in a received replica together.
+/// All the text in a received replica together, attachments included: a
+/// vault's 25 MiB of attachments take about 33 MiB in base64.
 const MAX_TOTAL_TEXT: usize = 64 * 1024 * 1024;
 /// How far past the PC's clock a deletion may be dated. Pruning goes by that
 /// clock, so a deletion dated years ahead would never be pruned.
@@ -256,7 +258,101 @@ impl TextSize {
             }
             EntryKind::Totp(t) => self.totp(t),
             EntryKind::Note { body } => self.text(body.expose()),
+            EntryKind::Card {
+                holder,
+                number,
+                expiry,
+                cvv,
+                pin,
+                brand,
+            } => [
+                holder.as_str(),
+                number.expose(),
+                expiry,
+                cvv.expose(),
+                pin.expose(),
+                brand,
+            ]
+            .into_iter()
+            .try_for_each(|s| self.text(s)),
+            EntryKind::Identity {
+                full_name,
+                email,
+                phone,
+                company,
+                address1,
+                address2,
+                city,
+                region,
+                postal_code,
+                country,
+            } => [
+                full_name,
+                email,
+                phone,
+                company,
+                address1,
+                address2,
+                city,
+                region,
+                postal_code,
+                country,
+            ]
+            .into_iter()
+            .try_for_each(|s| self.text(s)),
+            EntryKind::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+                key_type,
+            } => [private_key.expose(), public_key, fingerprint, key_type]
+                .into_iter()
+                .try_for_each(|s| self.text(s)),
+            EntryKind::Passkey {
+                rp_id,
+                rp_name,
+                user_name,
+                user_display_name,
+                user_handle,
+                credential_id,
+                private_key,
+                sign_count: _,
+            } => [
+                rp_id.as_str(),
+                rp_name,
+                user_name,
+                user_display_name,
+                user_handle,
+                credential_id,
+                private_key.expose(),
+            ]
+            .into_iter()
+            .try_for_each(|s| self.text(s)),
+            EntryKind::FileKey { key, file_name, .. } => {
+                self.text(key.expose())?;
+                self.text(file_name)
+            }
+        }?;
+        self.attachments(e)
+    }
+
+    /// Attachments are capped by count and size rather than [`MAX_TEXT`]: a
+    /// full-size file is more than 1 MiB once in base64.
+    fn attachments(&mut self, e: &Entry) -> Result<(), SyncError> {
+        if e.attachments.len() > MAX_ATTACHMENTS_PER_ENTRY {
+            return Err(invalid("too many attachments"));
         }
+        for a in &e.attachments {
+            self.text(&a.name)?;
+            if a.data.len() > MAX_ATTACHMENT_DATA_LEN {
+                return Err(invalid("attachment too large"));
+            }
+            self.total += a.data.len();
+            if self.total > MAX_TOTAL_TEXT {
+                return Err(invalid("too much text"));
+            }
+        }
+        Ok(())
     }
 
     fn profile(&mut self, p: &Profile) -> Result<(), SyncError> {
@@ -469,6 +565,82 @@ mod tests {
         };
         let err = rebuild_new(&many, now).unwrap_err();
         assert!(err.to_string().contains("too much text"), "{err}");
+    }
+
+    #[test]
+    fn full_size_attachments_are_admitted() {
+        use hide_core::attachment::{MAX_ATTACHMENT_SIZE, MAX_ATTACHMENTS_PER_ENTRY};
+        let now = Utc::now();
+        let full = vec![0xa5u8; MAX_ATTACHMENT_SIZE as usize];
+        // One entry at the per-entry cap, every file at the per-file cap.
+        let mut e = Entry::note("Scans", "x");
+        for i in 0..MAX_ATTACHMENTS_PER_ENTRY {
+            e.add_attachment(&format!("{i}.bin"), &full).unwrap();
+        }
+        // A vault at the 25 MiB cap, beside some big notes.
+        let mut entries = vec![e];
+        for n in 0..2 {
+            let mut more = Entry::note(format!("More {n}"), "x".repeat(MAX_TEXT));
+            for i in 0..MAX_ATTACHMENTS_PER_ENTRY.min(25 - 10 * (n + 1)) {
+                more.add_attachment(&format!("{i}.bin"), &full).unwrap();
+            }
+            entries.push(more);
+        }
+        let total: u64 = entries.iter().map(Entry::attachments_size).sum();
+        assert_eq!(total, hide_core::attachment::MAX_ATTACHMENTS_TOTAL);
+        let there = Replica {
+            entries,
+            ..Default::default()
+        };
+        let rebuilt = rebuild_new(&there, now).unwrap();
+        assert_eq!(rebuilt, there);
+
+        // Data longer than a full-size file is refused, and so are too many.
+        let mut forged = Entry::note("Forged", "x");
+        forged.add_attachment("a.bin", b"x").unwrap();
+        forged.attachments[0].data = "A".repeat(MAX_ATTACHMENT_DATA_LEN + 4).into();
+        let one = |e: Entry| Replica {
+            entries: vec![e],
+            ..Default::default()
+        };
+        let err = rebuild_new(&one(forged), now).unwrap_err();
+        assert!(err.to_string().contains("attachment too large"), "{err}");
+        let mut crowded = Entry::note("Crowded", "x");
+        for i in 0..MAX_ATTACHMENTS_PER_ENTRY {
+            crowded.add_attachment(&format!("{i}"), b"x").unwrap();
+        }
+        crowded.attachments.push(crowded.attachments[0].clone());
+        assert!(rebuild_new(&one(crowded), now).is_err());
+    }
+
+    #[test]
+    fn every_kind_is_size_checked() {
+        let now = Utc::now();
+        let huge = "x".repeat(MAX_TEXT + 1);
+        let one = |e: Entry| Replica {
+            entries: vec![e],
+            ..Default::default()
+        };
+        let mut card = Entry::card("Visa", "Me", "4242 4242 4242 4242", "08/30", "123").unwrap();
+        assert!(rebuild_new(&one(card.clone()), now).is_ok());
+        if let EntryKind::Card { holder, .. } = &mut card.kind {
+            *holder = huge.clone();
+        }
+        assert!(rebuild_new(&one(card), now).is_err());
+        let mut id = Entry::identity("Me", "Ada", "ada@example.com");
+        if let EntryKind::Identity { address2, .. } = &mut id.kind {
+            *address2 = huge.clone();
+        }
+        assert!(rebuild_new(&one(id), now).is_err());
+        let mut pk = Entry::new(
+            "Site",
+            EntryKind::passkey("example.com", "ada", "aGFuZGxl", "Y3JlZA", "a2V5"),
+        );
+        assert!(rebuild_new(&one(pk.clone()), now).is_ok());
+        if let EntryKind::Passkey { credential_id, .. } = &mut pk.kind {
+            *credential_id = huge.clone();
+        }
+        assert!(rebuild_new(&one(pk), now).is_err());
     }
 
     #[test]

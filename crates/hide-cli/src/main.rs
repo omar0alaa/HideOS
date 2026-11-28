@@ -21,7 +21,7 @@ use clap::Parser;
 use hide_agent::{Request, Response};
 use hide_core::{
     Entry, EntryKind, Field, FieldRef, KdfParams, PassphraseOptions, PasswordOptions, TotpConfig,
-    Vault, generator, templates,
+    Vault, card, generator, templates,
 };
 use zeroize::Zeroizing;
 
@@ -163,6 +163,12 @@ fn passwd(path: &Path, input: &Input) -> Result<()> {
 }
 
 fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
+    if !args.kind.can_add() {
+        bail!(
+            "add {} entries in the HideOS app",
+            args.kind.type_name().replace('_', " ")
+        );
+    }
     if vault.find_by_title(&args.title).is_some() {
         bail!("an entry titled {:?} already exists", args.title);
     }
@@ -240,6 +246,9 @@ fn add(vault: &mut Vault, args: AddArgs, input: &Input) -> Result<()> {
         Kind::Note => EntryKind::Note {
             body: secret.into(),
         },
+        Kind::Card | Kind::Identity | Kind::SshKey | Kind::Passkey | Kind::FileKey => {
+            unreachable!("refused above")
+        }
     };
     ensure_fields_apply(
         &kind,
@@ -313,9 +322,27 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
         input,
     )?;
     let wants_secret = args.new_secret || args.secret.generate || args.secret.secret_stdin;
+    if wants_secret
+        && matches!(
+            entry.kind,
+            EntryKind::Identity { .. }
+                | EntryKind::SshKey { .. }
+                | EntryKind::Passkey { .. }
+                | EntryKind::FileKey { .. }
+        )
+    {
+        bail!(
+            "change the secret of {} entries in the HideOS app",
+            entry.kind.type_name().replace('_', " ")
+        );
+    }
     let new_secret = if wants_secret {
         let label = secret_label_for(&entry.kind);
-        Some(obtain_secret(&args.secret, input, label)?)
+        let value = obtain_secret(&args.secret, input, label)?;
+        match entry.kind {
+            EntryKind::Card { .. } => Some(Zeroizing::new(card::normalize_number(&value)?)),
+            _ => Some(value),
+        }
     } else {
         None
     };
@@ -378,7 +405,7 @@ fn edit(vault: &mut Vault, args: EditArgs, input: &Input) -> Result<()> {
                     *env_var = Some(v);
                 }
             }
-            EntryKind::Totp(_) | EntryKind::Note { .. } => {}
+            _ => {}
         }
         for tag in args.add_tags {
             if !e.tags.contains(&tag) {
@@ -441,7 +468,7 @@ fn list(vault: &Vault, query: Option<&str>, tag: Option<&str>, kind: Option<Kind
                 e.kind.type_name().to_owned(),
                 detail(e),
                 e.tags.join(", "),
-                e.expires_at
+                e.expiry()
                     .map(|at| expiry_label(at, now))
                     .unwrap_or_default(),
             ]
@@ -536,6 +563,102 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
             }
         }
         EntryKind::Note { body } => lines.push(("Note", secret(body))),
+        EntryKind::Card {
+            holder,
+            number,
+            expiry,
+            cvv,
+            pin,
+            brand,
+        } => {
+            if !holder.is_empty() {
+                lines.push(("Holder", holder.clone()));
+            }
+            let number = if reveal {
+                number.expose().to_owned()
+            } else {
+                format!("•••• {}", card::last_four(number.expose()))
+            };
+            lines.push(("Number", number));
+            if !brand.is_empty() {
+                lines.push(("Brand", brand.clone()));
+            }
+            if !expiry.is_empty() {
+                lines.push(("Expiry", expiry.clone()));
+            }
+            if !cvv.is_empty() {
+                lines.push(("CVV", secret(cvv)));
+            }
+            if !pin.is_empty() {
+                lines.push(("PIN", secret(pin)));
+            }
+        }
+        EntryKind::Identity {
+            full_name,
+            email,
+            phone,
+            company,
+            address1,
+            address2,
+            city,
+            region,
+            postal_code,
+            country,
+        } => {
+            for (label, value) in [
+                ("Name", full_name),
+                ("Email", email),
+                ("Phone", phone),
+                ("Company", company),
+                ("Address", address1),
+                ("", address2),
+                ("City", city),
+                ("Region", region),
+                ("Postal code", postal_code),
+                ("Country", country),
+            ] {
+                if !value.is_empty() {
+                    lines.push((label, value.clone()));
+                }
+            }
+        }
+        EntryKind::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+            key_type,
+        } => {
+            lines.push(("Key type", key_type.clone()));
+            lines.push(("Fingerprint", fingerprint.clone()));
+            lines.push(("Public key", public_key.clone()));
+            lines.push(("Private key", secret(private_key)));
+        }
+        // The private key isn't shown even with --reveal: it only signs in.
+        EntryKind::Passkey {
+            rp_id,
+            rp_name,
+            user_name,
+            user_display_name,
+            ..
+        } => {
+            lines.push(("Site", rp_id.clone()));
+            if !rp_name.is_empty() && rp_name != rp_id {
+                lines.push(("Site name", rp_name.clone()));
+            }
+            lines.push(("User name", user_name.clone()));
+            if !user_display_name.is_empty() && user_display_name != user_name {
+                lines.push(("Display name", user_display_name.clone()));
+            }
+        }
+        EntryKind::FileKey {
+            key,
+            file_name,
+            file_size,
+        } => {
+            lines.push(("File", file_name.clone()));
+            lines.push(("Size", format_size(*file_size)));
+            lines.push(("Key", secret(key)));
+        }
     }
     for field in &e.fields {
         let value = if field.secret {
@@ -554,8 +677,12 @@ fn show(vault: &Vault, name: &str, reveal: bool) -> Result<()> {
     if !e.notes.is_empty() {
         lines.push(("Notes", secret(&e.notes)));
     }
-    if let Some(at) = e.expires_at {
+    if let Some(at) = e.expiry() {
         lines.push(("Expires", expiry_label(at, Utc::now())));
+    }
+    for (i, a) in e.attachments.iter().enumerate() {
+        let label = if i == 0 { "Attachments" } else { "" };
+        lines.push((label, format!("{} ({})", a.name, format_size(a.size))));
     }
     lines.push(("Created", local_time(e.created)));
     lines.push(("Updated", local_time(e.updated)));
@@ -831,6 +958,10 @@ fn secret_label(kind: Kind) -> &'static str {
         Kind::Token => "Token",
         Kind::Totp => "TOTP secret",
         Kind::Note => "Note",
+        Kind::Card => "Card number",
+        Kind::Identity => "Secret",
+        Kind::SshKey | Kind::Passkey => "Private key",
+        Kind::FileKey => "File key",
     }
 }
 
@@ -841,6 +972,11 @@ fn secret_label_for(kind: &EntryKind) -> &'static str {
         EntryKind::Token { .. } => "New token",
         EntryKind::Totp(_) => "New TOTP secret",
         EntryKind::Note { .. } => "New note",
+        EntryKind::Card { .. } => "New card number",
+        EntryKind::SshKey { .. } => "New private key",
+        EntryKind::Identity { .. } | EntryKind::Passkey { .. } | EntryKind::FileKey { .. } => {
+            "New secret"
+        }
     }
 }
 
@@ -858,6 +994,36 @@ fn detail(e: &Entry) -> String {
         },
         EntryKind::Totp(t) => format!("{}: {}", t.issuer, t.account),
         EntryKind::Note { .. } => String::new(),
+        EntryKind::Card { number, brand, .. } => {
+            format!("{brand} •••• {}", card::last_four(number.expose()))
+                .trim()
+                .to_owned()
+        }
+        EntryKind::Identity {
+            full_name, email, ..
+        } => match (full_name.is_empty(), email.is_empty()) {
+            (false, false) => format!("{full_name} <{email}>"),
+            (false, true) => full_name.clone(),
+            _ => email.clone(),
+        },
+        EntryKind::SshKey {
+            key_type,
+            fingerprint,
+            ..
+        } => format!("{key_type} {fingerprint}"),
+        EntryKind::Passkey {
+            rp_id, user_name, ..
+        } => format!("{user_name} @ {rp_id}"),
+        EntryKind::FileKey { file_name, .. } => file_name.clone(),
+    }
+}
+
+/// `512 B`, `12.3 KB`, `1.0 MB`.
+fn format_size(bytes: u64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
     }
 }
 

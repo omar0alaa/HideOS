@@ -473,12 +473,7 @@ fn pair<H: SyncHost>(
         return Err(SyncError::protocol("expected a pairing request"));
     };
     if protocol != PROTOCOL_VERSION {
-        send_error(
-            &mut ch,
-            ErrorCode::UnsupportedProtocol,
-            "unsupported protocol version",
-        );
-        return Err(SyncError::UnsupportedProtocol);
+        return Err(refuse_version(&mut ch, protocol));
     }
     let request = PairingRequest {
         device_name: clean_name(&device_name),
@@ -501,7 +496,22 @@ fn send_error(ch: &mut Channel<TimedStream>, code: ErrorCode, message: &str) {
     let _ = ch.send(&Message::Error {
         code,
         message: message.into(),
+        protocol: None,
     });
+}
+
+/// Tells a phone on another protocol version so before any records travel:
+/// it shows "update HideOS" rather than failing to read a record it doesn't
+/// know. A version 1 phone reads only the code.
+fn refuse_version(ch: &mut Channel<TimedStream>, theirs: u32) -> SyncError {
+    let _ = ch.send(&Message::Error {
+        code: ErrorCode::UnsupportedProtocol,
+        message: "unsupported protocol version".into(),
+        protocol: Some(PROTOCOL_VERSION),
+    });
+    SyncError::UnsupportedProtocol {
+        theirs: Some(theirs),
+    }
 }
 
 fn serve_sync<H: SyncHost>(
@@ -522,12 +532,7 @@ fn serve_sync<H: SyncHost>(
         return Err(SyncError::protocol("expected hello"));
     };
     if protocol != PROTOCOL_VERSION {
-        send_error(
-            ch,
-            ErrorCode::UnsupportedProtocol,
-            "unsupported protocol version",
-        );
-        return Err(SyncError::UnsupportedProtocol);
+        return Err(refuse_version(ch, protocol));
     }
     let local = match host.snapshot() {
         Ok(Some(r)) => r,

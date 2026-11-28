@@ -831,6 +831,8 @@ fn same_secret(a: &Entry, b: &Entry) -> bool {
     a.kind.type_name() == b.kind.type_name()
         && a.primary_secret() == b.primary_secret()
         && user(a) == user(b)
+        // Identities have no secret to tell them apart.
+        && (!matches!(a.kind, EntryKind::Identity { .. }) || a.kind == b.kind)
 }
 
 /// What would happen to each planned entry: (status, final title, id in the vault).
@@ -992,6 +994,11 @@ impl Vault {
                 EntryKind::ApiKey { provider, .. } | EntryKind::Token { provider, .. } => {
                     ("", "", provider.as_str())
                 }
+                EntryKind::Card { holder, brand, .. } => (holder.as_str(), "", brand.as_str()),
+                EntryKind::Identity { email, .. } => (email.as_str(), "", ""),
+                EntryKind::Passkey {
+                    user_name, rp_id, ..
+                } => (user_name.as_str(), rp_id.as_str(), ""),
                 _ => ("", "", ""),
             };
             let totp = e.totp().map(|t| t.secret.expose()).unwrap_or("");

@@ -124,7 +124,11 @@ pub fn pair_with(
     match answer {
         Message::PairAnswer { approved: true } => {}
         Message::PairAnswer { approved: false } => return Err(SyncError::PairingDenied),
-        Message::Error { code, message } => return Err(remote_error(code, message)),
+        Message::Error {
+            code,
+            message,
+            protocol,
+        } => return Err(remote_error(code, message, protocol)),
         _ => return Err(SyncError::protocol("expected a pairing answer")),
     }
     ch.stream().set_read_timeout(Some(options.timeout))?;
@@ -191,10 +195,13 @@ enum Outcome {
     Again,
 }
 
-fn remote_error(code: ErrorCode, message: String) -> SyncError {
+fn remote_error(code: ErrorCode, message: String, protocol: Option<u32>) -> SyncError {
     match code {
         ErrorCode::DifferentVault => SyncError::DifferentVault,
-        ErrorCode::UnsupportedProtocol => SyncError::UnsupportedProtocol,
+        // A PC on version 1 refuses without saying its version.
+        ErrorCode::UnsupportedProtocol => SyncError::UnsupportedProtocol {
+            theirs: Some(protocol.unwrap_or(1)),
+        },
         _ => SyncError::Remote(message),
     }
 }
@@ -202,7 +209,11 @@ fn remote_error(code: ErrorCode, message: String) -> SyncError {
 fn unexpected(m: Message, wanted: &str) -> SyncError {
     match m {
         Message::Locked => SyncError::Locked,
-        Message::Error { code, message } => remote_error(code, message),
+        Message::Error {
+            code,
+            message,
+            protocol,
+        } => remote_error(code, message, protocol),
         _ => SyncError::protocol(format!("expected {wanted}")),
     }
 }
@@ -236,7 +247,9 @@ fn run(
             time: Some(time),
         } if protocol == PROTOCOL_VERSION => (clean_name(&device_name), id, time),
         Message::Hello { protocol, .. } if protocol != PROTOCOL_VERSION => {
-            return Err(SyncError::UnsupportedProtocol);
+            return Err(SyncError::UnsupportedProtocol {
+                theirs: Some(protocol),
+            });
         }
         other => return Err(unexpected(other, "hello")),
     };

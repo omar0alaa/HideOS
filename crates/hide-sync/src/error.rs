@@ -23,8 +23,10 @@ pub enum SyncError {
     Locked,
     #[error("The PC has a different vault than this phone.")]
     DifferentVault,
-    #[error("The PC runs a HideOS version that syncs differently. Update both apps.")]
-    UnsupportedProtocol,
+    /// The other device speaks another version of the sync protocol. `theirs`
+    /// is its version, when known.
+    #[error("{}", unsupported_protocol(.theirs))]
+    UnsupportedProtocol { theirs: Option<u32> },
     /// Both sides merged but didn't end up identical, even after retrying.
     #[error("The PC and this phone didn't end up identical. Sync again.")]
     Mismatch,
@@ -40,6 +42,20 @@ pub enum SyncError {
     Noise(String),
     #[error("Network error: {0}")]
     Io(#[from] io::Error),
+}
+
+fn unsupported_protocol(theirs: &Option<u32>) -> &'static str {
+    match theirs {
+        Some(v) if *v < crate::PROTOCOL_VERSION => {
+            "The other device has an older version of HideOS. Update HideOS on the other device to sync."
+        }
+        Some(_) => {
+            "The other device has a newer version of HideOS. Update HideOS on this device to sync."
+        }
+        None => {
+            "The other device has a different version of HideOS. Update HideOS on both devices."
+        }
+    }
 }
 
 impl From<snow::Error> for SyncError {
