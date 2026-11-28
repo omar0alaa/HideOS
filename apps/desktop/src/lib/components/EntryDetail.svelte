@@ -397,7 +397,9 @@
         <div class="label">Public key</div>
         <div class="value mono key">{k.publicKey}</div>
         <div class="actions">
-          <button class="icon-btn" onclick={() => onCopyText(k.publicKey, "Public key")} title="Copy"><Icon name="copy" /></button>
+          <button class="btn small ghost" onclick={() => onCopyText(k.publicKey, "Public key")}>
+            <Icon name="copy" size={13} /> Copy public key
+          </button>
         </div>
       </div>
       {@render secretRow(secretLabel, "primary", true)}

@@ -39,6 +39,8 @@ pub struct Settings {
     pub sync_port: u16,
     /// Quick search can type a login into the window you were in (Windows).
     pub auto_type: bool,
+    /// Serve the SSH agent pipes (Windows). Off until turned on.
+    pub ssh_agent: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +54,7 @@ impl Default for Settings {
             sync_enabled: false,
             sync_port: hide_sync::DEFAULT_PORT,
             auto_type: true,
+            ssh_agent: false,
         }
     }
 }

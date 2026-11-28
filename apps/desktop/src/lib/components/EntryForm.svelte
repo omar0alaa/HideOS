@@ -97,6 +97,11 @@
   // An SSH key's public half; the private key is `secret`.
   const initialPublicKey = init.entry?.sshKey?.publicKey ?? "";
   let publicKey = $state(initialPublicKey);
+  /** A new SSH key made by HideOS (Ed25519), so no private key passes through here. */
+  let generateKey = $state(false);
+  let keyComment = $state<string | null>(null);
+  /** Follows the title until edited. */
+  const sshComment = $derived(keyComment ?? title.trim());
   /** Passkeys and file keys are made by HideOS: only their title, tags, notes and fields change. */
   const madeByHideos = $derived(kind === "passkey" || kind === "file_key");
 
@@ -306,7 +311,7 @@
       error = "Give it a title.";
       return;
     }
-    if (!editing && !secret && secretLabel) {
+    if (!editing && !secret && secretLabel && !(kind === "ssh_key" && generateKey)) {
       error = kind === "ssh_key" ? "Paste the private key." : `Enter the ${secretLabel.toLowerCase()}.`;
       return;
     }
@@ -362,6 +367,11 @@
       // A new private key with the old public key left as it was: work the new one out.
       publicKey: kind === "ssh_key" ? (editing && secret && publicKey === initialPublicKey ? "" : publicKey) : null,
     };
+    if (kind === "ssh_key" && !editing && generateKey) {
+      input.secret = null;
+      input.publicKey = null;
+      input.sshGenerate = sshComment;
+    }
     if (madeByHideos) input.secret = null;
     saving = true;
     error = await onSave(input);
@@ -488,7 +498,34 @@
           </label>
         {/each}
       </div>
+    {:else if kind === "ssh_key" && !editing && generateKey}
+      <div class="pill-tabs key-source" role="radiogroup" aria-label="Key">
+        <button type="button" class="pill-tab" role="radio" aria-checked="false" onclick={() => (generateKey = false)}>Paste a key</button>
+        <button type="button" class="pill-tab active" role="radio" aria-checked="true">Generate a new key</button>
+      </div>
+      <p class="made-by">
+        <Icon name="sparkles" size={13} /> HideOS makes a new Ed25519 key when you save. The private key is made and kept
+        in the vault; copy the public key from the entry afterwards.
+      </p>
+      <label class="field">
+        <span>Comment</span>
+        <input
+          class="input"
+          value={sshComment}
+          oninput={(e) => (keyComment = e.currentTarget.value)}
+          placeholder="e.g. you@laptop"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <small>Goes at the end of the public key, so you can tell your keys apart on GitHub or a server.</small>
+      </label>
     {:else if kind === "ssh_key"}
+      {#if !editing}
+        <div class="pill-tabs key-source" role="radiogroup" aria-label="Key">
+          <button type="button" class="pill-tab active" role="radio" aria-checked="true">Paste a key</button>
+          <button type="button" class="pill-tab" role="radio" aria-checked="false" onclick={() => (generateKey = true)}>Generate a new key</button>
+        </div>
+      {/if}
       <label class="field">
         <span>Private key</span>
         <textarea
@@ -808,6 +845,10 @@
   textarea.key {
     font-size: 12px;
     word-break: break-all;
+  }
+  .key-source .pill-tab {
+    height: 30px;
+    font-size: 12.5px;
   }
   .made-by {
     display: flex;

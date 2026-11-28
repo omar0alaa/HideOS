@@ -26,4 +26,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+# To check the SSH agent's signatures.
+signature = "3.0.0"
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ed25519", "p256", "rsa"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros"] }

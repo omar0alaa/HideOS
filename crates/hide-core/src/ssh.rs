@@ -1,18 +1,29 @@
 //! Just enough of the SSH key formats to store a key pair: reading a public
 //! key line, its `SHA256:` fingerprint, and the public half and comment that
-//! an unencrypted OpenSSH private key carries in the clear.
+//! an unencrypted OpenSSH private key carries in the clear. Signing (for the
+//! desktop app's SSH agent) and making new keys go through `ssh-key`.
 
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use sha2::{Digest, Sha256};
+use signature::Signer;
+use ssh_key::{
+    Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey,
+    encoding::Encode,
+    private::{Ed25519Keypair, KeypairData},
+};
 use zeroize::Zeroizing;
 
 use crate::{
+    crypto,
     error::{Error, Result},
     secret::SecretString,
 };
+
+/// The key types the SSH agent can sign with.
+pub const AGENT_KEY_TYPES: &[&str] = &["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"];
 
 const OPENSSH_BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
 const OPENSSH_END: &str = "-----END OPENSSH PRIVATE KEY-----";
@@ -60,6 +71,81 @@ impl KeyPair {
             public_key: public.line(),
             key_type: public.key_type,
         })
+    }
+}
+
+/// A new Ed25519 key pair with `comment`. It is made here so the private key
+/// never has to pass through anything else.
+pub fn generate_ed25519(comment: &str) -> Result<KeyPair> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    crypto::fill_random(&mut seed[..])?;
+    let keypair = KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed));
+    let failed = |e: ssh_key::Error| Error::Field(format!("couldn't make the SSH key: {e}"));
+    let key = PrivateKey::new(keypair, comment.trim()).map_err(failed)?;
+    let text = key.to_openssh(LineEnding::LF).map_err(failed)?;
+    KeyPair::parse(&text, "")
+}
+
+/// Which hash an RSA signature uses (RFC 8332). SHA-1 (plain `ssh-rsa`)
+/// isn't offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsaHash {
+    Sha256,
+    Sha512,
+}
+
+/// A private key ready to sign with, for the SSH agent. Its key material is
+/// wiped when it's dropped.
+pub struct SigningKey(PrivateKey);
+
+impl SigningKey {
+    /// An unencrypted OpenSSH private key of one of [`AGENT_KEY_TYPES`].
+    pub fn from_private(text: &str) -> Result<Self> {
+        let text = normalize_private(text)?;
+        let key = PrivateKey::from_openssh(text.as_bytes())
+            .map_err(|_| Error::Field("HideOS can only sign with keys in OpenSSH format".into()))?;
+        if key.is_encrypted() {
+            return Err(passphrase_protected());
+        }
+        match key.algorithm() {
+            Algorithm::Ed25519
+            | Algorithm::Rsa { .. }
+            | Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            } => Ok(Self(key)),
+            other => Err(Error::Field(format!(
+                "HideOS can't sign with {} keys",
+                other.as_str()
+            ))),
+        }
+    }
+
+    /// The public key in the SSH wire format, as the agent lists it.
+    pub fn public_blob(&self) -> Vec<u8> {
+        self.0.public_key().to_bytes().unwrap_or_default()
+    }
+
+    /// Signs `data`: `string algorithm, string signature`, as an SSH signature
+    /// is sent. An RSA key needs `rsa`; the other types ignore it.
+    pub fn sign(&self, data: &[u8], rsa: Option<RsaHash>) -> Result<Vec<u8>> {
+        let failed = || Error::Field("couldn't sign with this SSH key".into());
+        let signature = match self.0.key_data() {
+            KeypairData::Rsa(keypair) => {
+                let hash = match rsa {
+                    Some(RsaHash::Sha256) => HashAlg::Sha256,
+                    Some(RsaHash::Sha512) => HashAlg::Sha512,
+                    None => {
+                        return Err(Error::Field(
+                            "RSA signatures with SHA-1 (ssh-rsa) aren't supported".into(),
+                        ));
+                    }
+                };
+                (keypair, Some(hash)).try_sign(data)
+            }
+            other => other.try_sign(data),
+        }
+        .map_err(|_| failed())?;
+        signature.encode_vec().map_err(|_| failed())
     }
 }
 
@@ -305,6 +391,83 @@ hL+gknL82NgYad/izoxwAAAApyc2FAaGlkZW9zAQIDBAUGBw==
         let pair = KeyPair::parse(pkcs1, OTHER_PUBLIC).unwrap();
         assert_eq!(pair.public_key, OTHER_PUBLIC);
         assert!(pair.private_key.expose().ends_with("-----\n"));
+    }
+
+    // Throwaway keys from Windows' ssh-keygen, for signing.
+    const SIGNING_KEYS: [(&str, &str); 3] = [
+        (
+            include_str!("../testdata/ssh/ed25519"),
+            include_str!("../testdata/ssh/ed25519.pub"),
+        ),
+        (
+            include_str!("../testdata/ssh/rsa"),
+            include_str!("../testdata/ssh/rsa.pub"),
+        ),
+        (
+            include_str!("../testdata/ssh/ecdsa"),
+            include_str!("../testdata/ssh/ecdsa.pub"),
+        ),
+    ];
+
+    /// Checks `signature` (as [`SigningKey::sign`] returns it) over `data`
+    /// with the public key line, and returns its algorithm name.
+    fn verify(public: &str, data: &[u8], signature: &[u8]) -> String {
+        use signature::Verifier;
+        use ssh_key::encoding::Decode;
+        let public = ssh_key::PublicKey::from_openssh(public.trim()).unwrap();
+        let signature = ssh_key::Signature::decode(&mut &signature[..]).unwrap();
+        Verifier::verify(&public, data, &signature).unwrap();
+        assert!(Verifier::verify(&public, b"other data", &signature).is_err());
+        signature.algorithm().as_str().to_owned()
+    }
+
+    #[test]
+    fn signs_with_each_key_type() {
+        let data = b"session id and userauth request";
+        for (private, public) in SIGNING_KEYS {
+            let key = SigningKey::from_private(&private.replace("\r\n", "\n")).unwrap();
+            assert_eq!(key.public_blob(), PublicKey::parse(public).unwrap().blob);
+            let signature = key.sign(data, Some(RsaHash::Sha512)).unwrap();
+            let alg = verify(public, data, &signature);
+            let expected = match public.split(' ').next().unwrap() {
+                "ssh-rsa" => "rsa-sha2-512",
+                other => other,
+            };
+            assert_eq!(alg, expected);
+        }
+    }
+
+    #[test]
+    fn rsa_follows_the_requested_hash_and_refuses_sha1() {
+        let (private, public) = SIGNING_KEYS[1];
+        let key = SigningKey::from_private(private).unwrap();
+        let sha256 = key.sign(b"x", Some(RsaHash::Sha256)).unwrap();
+        assert_eq!(verify(public, b"x", &sha256), "rsa-sha2-256");
+        let err = key.sign(b"x", None).err().unwrap();
+        assert!(err.to_string().contains("SHA-1"), "{err}");
+    }
+
+    #[test]
+    fn signing_needs_an_openssh_key() {
+        let pkcs1 =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+        assert!(SigningKey::from_private(pkcs1).is_err());
+        assert!(SigningKey::from_private("not a key").is_err());
+        assert!(SigningKey::from_private(ED25519_PRIVATE).is_ok());
+    }
+
+    #[test]
+    fn generates_ed25519_keys() {
+        let pair = generate_ed25519("  Laptop key ").unwrap();
+        assert_eq!(pair.key_type, "ssh-ed25519");
+        assert_eq!(comment(&pair.public_key), Some("Laptop key"));
+        assert!(pair.fingerprint.starts_with("SHA256:"));
+        let key = SigningKey::from_private(pair.private_key.expose()).unwrap();
+        let signature = key.sign(b"hi", None).unwrap();
+        assert_eq!(verify(&pair.public_key, b"hi", &signature), "ssh-ed25519");
+        let other = generate_ed25519("").unwrap();
+        assert_ne!(other.public_key, pair.public_key);
+        assert_eq!(comment(&other.public_key), None);
     }
 
     #[test]

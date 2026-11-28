@@ -203,6 +203,8 @@ export interface EntryInput {
   identity?: IdentityInfo | null;
   /** An SSH key's public key (its private key is `secret`). "" works it out from an OpenSSH private key. */
   publicKey?: string | null;
+  /** A new SSH key: HideOS makes an Ed25519 key with this comment instead of taking `secret`. */
+  sshGenerate?: string | null;
 }
 
 export interface TotpCode {
@@ -385,6 +387,8 @@ export interface ApprovalRequest {
   command: string | null;
   source: string;
   items: { name: string; entry: string }[];
+  /** Set for an SSH agent signature: the key entry's title and fingerprint. */
+  ssh?: { key: string; fingerprint: string };
 }
 
 export type Decision = "deny" | "once" | "session";
@@ -640,6 +644,11 @@ export const api = {
    */
   autotype: (id: string, handle: number) => call<void>("autotype_type", { id, handle }),
   // --- end Auto-type ---
+  // --- SSH agent (types: SshAgentStatus below) ---
+  /** Windows only: ssh and git sign with the vault's SSH keys over a named pipe. */
+  sshAgentStatus: () => call<SshAgentStatus>("ssh_agent_status"),
+  sshAgentSetEnabled: (enabled: boolean) => call<SshAgentStatus>("ssh_agent_set_enabled", { enabled }),
+  // --- end SSH agent ---
   // --- Activity log (types: ActivityEvent below) ---
   /** Newest first. Needs the vault unlocked. No kinds means all kinds. */
   activityList: (filter: ActivityFilter = {}) => call<ActivityEvent[]>("activity_list", { filter }),
@@ -939,10 +948,28 @@ export interface AutoTypeTarget {
 /** The palette's key for "type into the window"; Ctrl + Enter already copies the 2FA code. */
 export const AUTOTYPE_SHORTCUT = "Ctrl + Shift + Enter";
 // --- end Auto-type ---
+// --- SSH agent ---
+export interface SshAgentStatus {
+  supported: boolean;
+  enabled: boolean;
+  /** The pipes being served. */
+  pipes: string[];
+  /** HideOS's own pipe, for SSH_AUTH_SOCK or IdentityAgent. */
+  pipe: string;
+  /** Where Windows' ssh looks by default. */
+  opensshPipe: string;
+  /** Windows' own agent has `opensshPipe`, so ssh needs pointing at `pipe`. */
+  opensshTaken: boolean;
+  error: string | null;
+  /** Keys on offer; null while locked. */
+  keys: number | null;
+}
+// --- end SSH agent ---
 // --- Activity log ---
 export type ActivityKind =
   | "browser_filled" | "browser_saved" | "browser_denied" | "browser_timed_out" | "browser_locked"
   | "cli_read" | "cli_denied" | "cli_timed_out"
+  | "ssh_signed" | "ssh_denied" | "ssh_timed_out"
   | "autofill_offered" | "autofill_filled" | "autofill_saved"
   | "synced" | "export_backup" | "export_plain"
   | "unlocked" | "wrong_password" | "wrong_pin" | "auto_locked"
