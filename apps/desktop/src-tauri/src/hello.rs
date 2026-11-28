@@ -276,6 +276,7 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
             .map_err(|e| CommandError::Failed(format!("Couldn't save: {e}")))?;
         // Only one quick-unlock method at a time.
         crate::pin::turn_off(&app);
+        crate::usbkey::turn_off(&app);
         activity::record(&app, Event::new(Kind::HelloOn));
         Ok(())
     })

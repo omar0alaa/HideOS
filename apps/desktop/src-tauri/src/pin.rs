@@ -969,6 +969,9 @@ fn vault_path(shared: &Shared) -> String {
 /// A wrap made for a different vault key is removed.
 pub fn password_verified(app: &AppHandle, vault_key: &[u8; crypto::KEY_LEN]) {
     password_verified_with(&app.state::<AppState>(), &protector(app), vault_key);
+    // The USB key's 14 days restart with the password too.
+    #[cfg(desktop)]
+    crate::usbkey::password_verified(app, vault_key);
 }
 
 /// [`password_verified`] for callers without a Tauri handle (Android autofill).
@@ -1099,6 +1102,8 @@ pub async fn pin_enable(app: AppHandle, state: State<'_, AppState>, pin: String)
         // Only one quick-unlock method at a time.
         #[cfg(desktop)]
         crate::hello::turn_off(&app);
+        #[cfg(desktop)]
+        crate::usbkey::turn_off(&app);
         #[cfg(mobile)]
         crate::fingerprint::turn_off(&app);
         activity::record(&app, Event::new(Kind::PinOn));

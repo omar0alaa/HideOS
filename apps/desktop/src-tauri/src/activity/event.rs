@@ -81,6 +81,10 @@ pub(crate) enum Kind {
     RecoveryOff,
     KeyFileOn,
     KeyFileOff,
+    UsbKeyOn,
+    UsbKeyOff,
+    /// Locked because the USB key it was opened with was pulled out.
+    UsbKeyRemoved,
     /// A file or folder was encrypted (`what` its name, never its contents).
     FileEncrypted,
     /// An encrypted file was opened (`what` the name it came back under).
@@ -97,6 +101,7 @@ pub(crate) enum Method {
     Fingerprint,
     /// The recovery code, followed by a new master password.
     RecoveryCode,
+    UsbKey,
 }
 
 /// How a CLI request was allowed.

@@ -39,6 +39,8 @@ mod tools;
 mod trash;
 #[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
+mod usbkey;
 
 use std::{
     ops::{Deref, RangeInclusive},
@@ -90,6 +92,8 @@ pub(crate) struct AppState {
     pub(crate) cloud: cloud::CloudState,
     #[cfg(desktop)]
     pub(crate) ssh: ssh_agent::SshAgentState,
+    #[cfg(desktop)]
+    pub(crate) usbkey: usbkey::UsbKeyState,
     #[cfg(mobile)]
     pub(crate) phone: phone_sync::PhoneSync,
     #[cfg(desktop)]
@@ -117,6 +121,8 @@ impl AppState {
         self.cloud.on_lock();
         #[cfg(desktop)]
         files::on_lock();
+        #[cfg(desktop)]
+        self.usbkey.on_lock();
     }
 }
 
@@ -293,6 +299,8 @@ async fn change_master_password(app: AppHandle, current: String, new: String) ->
         pin::password_verified(&app, &vault_key);
         #[cfg(desktop)]
         hello::turn_off(&app);
+        #[cfg(desktop)]
+        usbkey::turn_off(&app);
         #[cfg(mobile)]
         fingerprint::turn_off(&app);
         activity::record(&app, Event::new(activity::Kind::PasswordChanged));
@@ -754,6 +762,8 @@ fn app_state(shared: &'static shared::Shared) -> AppState {
         cloud: cloud::CloudState::default(),
         #[cfg(desktop)]
         ssh: ssh_agent::SshAgentState::default(),
+        #[cfg(desktop)]
+        usbkey: usbkey::UsbKeyState::default(),
         #[cfg(mobile)]
         phone: phone_sync::PhoneSync::default(),
         #[cfg(desktop)]
@@ -768,6 +778,7 @@ fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
     sync::setup(app.handle());
     cloud::setup(app.handle());
     ssh_agent::setup(app.handle());
+    usbkey::setup(app.handle());
     palette::setup(app.handle())?;
     tray::setup(app.handle())?;
     if let Some(main) = app.get_webview_window("main") {
@@ -914,6 +925,18 @@ pub fn run() {
             hello::hello_disable,
             #[cfg(desktop)]
             hello::hello_unlock,
+            #[cfg(desktop)]
+            usbkey::usbkey_status,
+            #[cfg(desktop)]
+            usbkey::usbkey_drives,
+            #[cfg(desktop)]
+            usbkey::usbkey_enable,
+            #[cfg(desktop)]
+            usbkey::usbkey_disable,
+            #[cfg(desktop)]
+            usbkey::usbkey_set_lock_on_remove,
+            #[cfg(desktop)]
+            usbkey::usbkey_unlock,
             #[cfg(mobile)]
             autofill::autofill_status,
             #[cfg(mobile)]

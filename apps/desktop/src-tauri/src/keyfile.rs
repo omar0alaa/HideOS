@@ -95,6 +95,8 @@ pub(crate) fn quick_unlock_off(app: &AppHandle, vault_key: &[u8; hide_core::cryp
     pin::password_verified(app, vault_key);
     #[cfg(desktop)]
     crate::hello::turn_off(app);
+    #[cfg(desktop)]
+    crate::usbkey::turn_off(app);
     #[cfg(mobile)]
     crate::fingerprint::turn_off(app);
 }
