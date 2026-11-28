@@ -12,6 +12,17 @@ import type {
 } from "./api";
 import type { ActivityEvent, ActivityFilter } from "./api";
 import { MOCK_PROTECT_COMMANDS, mockProtect, type ProtectCtx } from "./mock-protect";
+import {
+  MOCK_USBKEY_COMMANDS,
+  mockUsbKey,
+  mockUsbKeyPlug,
+  mockUsbSticks,
+  usbKeyEnrolledAtStart,
+  usbKeyOff,
+  usbKeyOnLock,
+  usbKeyPasswordVerified,
+  type UsbKeyCtx,
+} from "./mock-usbkey";
 
 interface MockEntry extends Omit<EntryDetail, "fields" | "card"> {
   secret: string;
@@ -221,6 +232,14 @@ let nextRequest = 1;
     pending.push(r);
     emit("agent-request", r);
   },
+  /** Plugs the USB key in (true) or pulls it out (false); see mock-usbkey.ts. */
+  usbKey(plugged?: boolean) {
+    mockUsbKeyPlug(usbKeyCtx, plugged);
+  },
+  /** Every USB stick in or out, for the drive list in Settings. */
+  usbSticks(plugged = true) {
+    mockUsbSticks(usbKeyCtx, plugged);
+  },
 };
 function mockSshRequest(exe: string): ApprovalRequest {
   return {
@@ -413,6 +432,7 @@ const protectCtx: ProtectCtx = {
   quickUnlockOff: () => {
     pinEnrolled = false;
     helloEnrolled = false;
+    usbKeyOff();
   },
   emit,
   addFileKey: (title, fileName, fileSize) => {
@@ -422,6 +442,19 @@ const protectCtx: ProtectCtx = {
   },
   fileKeys: () => entries.filter((e) => e.kind === "file_key").map((e) => ({ id: e.id, title: e.title })),
   titleTaken: (title) => entries.some((e) => e.title.toLowerCase() === title.toLowerCase()),
+};
+
+const usbKeyCtx: UsbKeyCtx = {
+  needUnlocked: protectCtx.needUnlocked,
+  isUnlocked: () => unlocked,
+  unlock: () => (unlocked = true),
+  lock: () => (unlocked = false),
+  othersOff: () => {
+    pinEnrolled = false;
+    helloEnrolled = false;
+  },
+  emit,
+  record: (kind) => activityLog.unshift({ at: new Date().toISOString(), kind, repeats: 1 }),
 };
 
 export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -451,6 +484,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       return;
     case "lock":
       unlocked = false;
+      usbKeyOnLock();
       return;
     case "touch":
       return unlocked;
@@ -464,6 +498,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       // A new password means a new vault key: quick unlock is turned off.
       pinEnrolled = false;
       helloEnrolled = false;
+      usbKeyOff();
       return;
     case "list_entries":
       needUnlocked();
@@ -593,6 +628,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       await sleep(600);
       helloEnrolled = true;
       pinEnrolled = false; // only one quick-unlock method at a time
+      usbKeyOff();
       return;
     case "hello_disable":
       helloEnrolled = false;
@@ -815,6 +851,8 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     default:
       // Recovery code, key file and encrypted files (mock-protect.ts).
       if (MOCK_PROTECT_COMMANDS.has(cmd)) return mockProtect(cmd, args, protectCtx);
+      // USB key unlock (mock-usbkey.ts).
+      if (MOCK_USBKEY_COMMANDS.has(cmd)) return mockUsbKey(cmd, args, usbKeyCtx);
       throw new Error(`mock: unknown command ${cmd}`);
   }
 }
@@ -822,10 +860,11 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
 // --- PIN unlock and close-to-tray ---
 // The mock PIN is 246810. `?pin` starts with the PIN as the quick-unlock
 // method, `?pindue` with the 3 days already passed, `?nohello` without Hello.
+// `?usbkey` and its variants (mock-usbkey.ts) start with the USB key instead.
 const mockParams = new URLSearchParams(globalThis.location?.search ?? "");
 const helloAvailable = !mockParams.has("nohello");
 let pinEnrolled = mockParams.has("pin") || mockParams.has("pindue");
-if (pinEnrolled || !helloAvailable) helloEnrolled = false;
+if (pinEnrolled || !helloAvailable || usbKeyEnrolledAtStart) helloEnrolled = false;
 let pinCode = "246810";
 let pinFailures = 0;
 let pinPasswordAt = mockParams.has("pindue") ? Date.now() - 4 * day : Date.now();
@@ -835,6 +874,7 @@ const PIN_MAX = 5;
 function mockPinPasswordVerified() {
   pinPasswordAt = Date.now();
   pinFailures = 0;
+  usbKeyPasswordVerified();
 }
 
 function mockPinTrivial(pin: string) {
@@ -866,6 +906,7 @@ async function mockPinTray(cmd: string, args: Record<string, unknown>, needUnloc
       pinEnrolled = true;
       helloEnrolled = false; // only one quick-unlock method at a time
       fpEnrolled = false;
+      usbKeyOff();
       return;
     }
     case "pin_disable":
@@ -1563,6 +1604,10 @@ let activityLog: ActivityEvent[] = mockParams.has("noactivity")
         { at: ago(48), kind: "browser_saved", who: "Edge", what: "Bank", site: "bank.example.com" },
         { at: ago(50), kind: "cli_denied", who: HIDE_EXE, what: "AWS root 2FA", count: 1 },
         { at: ago(52), kind: "browser_denied", who: "Chrome", what: "Work email", site: "mail.example.com" },
+        { at: ago(53), kind: "unlocked", method: "usb_key" },
+        { at: ago(53.5), kind: "usb_key_removed" },
+        { at: ago(54), kind: "unlocked", method: "usb_key" },
+        { at: ago(54.5), kind: "usb_key_on" },
         { at: ago(55), kind: "unlocked", method: "pin" },
         { at: ago(57), kind: "wrong_pin", repeats: 3 },
         { at: ago(140), kind: "auto_locked" },

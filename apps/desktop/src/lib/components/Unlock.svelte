@@ -5,9 +5,11 @@
     ApiError,
     PIN_OFFER_DISMISSED_KEY,
     type FingerprintStatus,
+    type IconName,
     type PinStatus,
     type Status,
     type UnlockOptions,
+    type UsbKeyStatus,
   } from "$lib/api";
   import { biometric, biometricName, platform } from "$lib/platform.svelte";
   import { toast } from "$lib/toast.svelte";
@@ -20,8 +22,9 @@
   let {
     status,
     notice = null,
+    noticeIcon = "clock",
     onUnlocked,
-  }: { status: Status; notice?: string | null; onUnlocked: () => void } = $props();
+  }: { status: Status; notice?: string | null; noticeIcon?: IconName; onUnlocked: () => void } = $props();
 
   const creating = $derived(!status.exists);
   let password = $state("");
@@ -37,6 +40,9 @@
   /** Phone with no vault yet: copying the vault from the PC instead of starting empty. */
   let fromPc = $state(false);
   let pin = $state<PinStatus | null>(null);
+  /** USB key unlock, PC only; `present` follows the key being plugged in and pulled out. */
+  let usb = $state<UsbKeyStatus | null>(null);
+  let usbButton = $state<HTMLButtonElement>();
   // svelte-ignore state_referenced_locally
   let ready = $state(!status.exists);
   /** The user chose the master password over their quick-unlock method. */
@@ -55,9 +61,13 @@
 
   const canHello = $derived(!creating && !!hello?.enrolled && !hello.expired);
   const canPin = $derived(!creating && !!pin?.enrolled && !pin.passwordDue);
-  const quick = $derived<"pin" | "hello" | null>(canPin ? "pin" : canHello ? "hello" : null);
+  const canUsb = $derived(!creating && !!usb?.enrolled && !usb.passwordDue);
+  const quick = $derived<"pin" | "hello" | "usbkey" | null>(
+    canPin ? "pin" : canHello ? "hello" : canUsb ? "usbkey" : null,
+  );
   const view = $derived(offer ?? (!usePassword && quick ? quick : "password"));
   const pinDue = $derived(!creating && !!pin?.enrolled && pin.passwordDue);
+  const usbDue = $derived(!creating && !!usb?.enrolled && usb.passwordDue);
 
   onMount(() => {
     if (!status.exists) return;
@@ -65,13 +75,24 @@
       biometric.status().catch(() => null),
       api.pinStatus().catch(() => null),
       api.unlockOptions().catch(() => null),
-    ]).then(([h, p, o]) => {
+      platform.mobile ? null : api.usbKeyStatus().catch(() => null),
+    ]).then(([h, p, o, u]) => {
       hello = h;
       pin = p;
       options = o;
       keyFile = o?.keyFilePath ?? null;
+      usb = u;
       ready = true;
     });
+    if (platform.mobile) return;
+    return api.onUsbKeyChanged((present) => {
+      if (usb?.enrolled) usb = { ...usb, present };
+    });
+  });
+
+  // Once the key is in, Enter unlocks.
+  $effect(() => {
+    if (view === "usbkey" && usb?.present && !busy) tick().then(() => usbButton?.focus());
   });
 
   async function chooseKeyFile() {
@@ -111,6 +132,20 @@
     }
   }
 
+  async function unlockWithUsb() {
+    busy = true;
+    error = null;
+    try {
+      await api.usbKeyUnlock();
+      onUnlocked();
+    } catch (err) {
+      error = (err as Error).message;
+      usb = await api.usbKeyStatus().catch(() => null);
+      busy = false;
+      if (!canUsb) focusPassword();
+    }
+  }
+
   async function unlockWithPin(value: string) {
     busy = true;
     error = null;
@@ -147,9 +182,13 @@
   /** Offer a PIN once, if no quick-unlock method is set up yet. */
   async function shouldOffer(): Promise<boolean> {
     if (offerDismissed()) return false;
-    const [p, h] = await Promise.all([api.pinStatus().catch(() => null), biometric.status().catch(() => null)]);
+    const [p, h, u] = await Promise.all([
+      api.pinStatus().catch(() => null),
+      biometric.status().catch(() => null),
+      platform.mobile ? null : api.usbKeyStatus().catch(() => null),
+    ]);
     offerFingerprint = platform.mobile && !!h?.available;
-    return !!p && !p.enrolled && !h?.enrolled;
+    return !!p && !p.enrolled && !h?.enrolled && !u?.enrolled;
   }
 
   async function enableFingerprint() {
@@ -270,7 +309,7 @@
       <h1>Unlock HideOS</h1>
       <p class="lead">Enter your PIN.</p>
       {#if notice}
-        <p class="notice"><Icon name="clock" size={14} /> {notice}</p>
+        <p class="notice"><Icon name={noticeIcon} size={14} /> {notice}</p>
       {/if}
       <PinPad
         bind:value={pinValue}
@@ -284,7 +323,7 @@
       <h1>Unlock HideOS</h1>
       <p class="lead">{platform.mobile ? "Touch the fingerprint sensor." : "Use your Windows Hello PIN, fingerprint or face."}</p>
       {#if notice}
-        <p class="notice"><Icon name="clock" size={14} /> {notice}</p>
+        <p class="notice"><Icon name={noticeIcon} size={14} /> {notice}</p>
       {/if}
       <!-- svelte-ignore a11y_autofocus -->
       <button class="btn primary submit" type="button" onclick={unlockWithHello} disabled={busy} autofocus>
@@ -294,6 +333,36 @@
         {:else}
           {busy ? "Waiting for Windows Hello…" : "Unlock with Windows Hello"}
         {/if}
+      </button>
+      {#if error}<p class="error-text center" role="alert">{error}</p>{/if}
+      <button class="link center" type="button" onclick={switchToPassword}>Use master password instead</button>
+    {:else if view === "usbkey" && usb}
+      <h1>Unlock HideOS</h1>
+      <p class="lead">Use your USB key.</p>
+      {#if notice}
+        <p class="notice"><Icon name={noticeIcon} size={14} /> {notice}</p>
+      {/if}
+      <div class="usb" class:waiting={!usb.present} aria-live="polite">
+        <span class="usb-icon"><Icon name="usb" size={17} /></span>
+        <span class="usb-text">
+          {#if usb.present}
+            <strong>{usb.label || "USB key"}</strong>
+            <span><span class="dot"></span> Plugged in</span>
+          {:else}
+            <strong>Plug in your USB key{usb.label ? ` (${usb.label})` : ""}</strong>
+            <span>You can unlock as soon as it's in.</span>
+          {/if}
+        </span>
+      </div>
+      <button
+        bind:this={usbButton}
+        class="btn primary submit"
+        type="button"
+        onclick={unlockWithUsb}
+        disabled={busy || !usb.present}
+      >
+        <Icon name="usb" size={16} />
+        {busy ? "Unlocking…" : "Unlock with your USB key"}
       </button>
       {#if error}<p class="error-text center" role="alert">{error}</p>{/if}
       <button class="link center" type="button" onclick={switchToPassword}>Use master password instead</button>
@@ -308,10 +377,13 @@
       </p>
 
       {#if notice}
-        <p class="notice"><Icon name="clock" size={14} /> {notice}</p>
+        <p class="notice"><Icon name={noticeIcon} size={14} /> {notice}</p>
       {/if}
       {#if pinDue}
         <p class="info"><Icon name="clock" size={14} /> It's been 3 days. Enter your master password to keep using your PIN.</p>
+      {/if}
+      {#if usbDue}
+        <p class="info"><Icon name="clock" size={14} /> It's been 14 days. Enter your master password to keep using your USB key.</p>
       {/if}
 
       <form class="pwform" onsubmit={submit}>
@@ -399,7 +471,13 @@
 
       {#if quick}
         <button class="link center" type="button" onclick={() => ((usePassword = false), (error = null))}>
-          {quick === "pin" ? "Use your PIN instead" : platform.mobile ? "Use your fingerprint instead" : "Use Windows Hello instead"}
+          {quick === "pin"
+            ? "Use your PIN instead"
+            : quick === "usbkey"
+              ? "Use your USB key instead"
+              : platform.mobile
+                ? "Use your fingerprint instead"
+                : "Use Windows Hello instead"}
         </button>
       {:else if hello?.invalidated}
         <p class="info">
@@ -482,6 +560,58 @@
     flex: none;
     margin-top: 2px;
     color: var(--accent);
+  }
+  .usb {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+  }
+  .usb.waiting {
+    border-style: dashed;
+  }
+  .usb-icon {
+    flex: none;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .waiting .usb-icon {
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .usb-text {
+    min-width: 0;
+    display: grid;
+    gap: 1px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .usb-text strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .usb-text > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
   }
   .pw {
     position: relative;

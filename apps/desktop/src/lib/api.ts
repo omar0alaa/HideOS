@@ -496,6 +496,20 @@ export const api = {
   setCloseToTray: (enabled: boolean) => call<boolean>("set_close_to_tray", { enabled }),
   // --- end PIN unlock and close-to-tray ---
 
+  // --- USB key unlock, PC only (types: UsbKeyStatus below) ---
+  usbKeyStatus: () => call<UsbKeyStatus>("usbkey_status"),
+  /** Drives a key can go on: removable ones, then other drives that aren't the Windows drive. */
+  usbKeyDrives: () => call<UsbDrive[]>("usbkey_drives"),
+  /** Makes `drive` (a `path` from `usbKeyDrives`) the key. Needs an unlocked vault; turns the PIN and Windows Hello off. */
+  usbKeyEnable: (drive: string) => call<void>("usbkey_enable", { drive }),
+  /** Also removes the key's file from the stick, if it's plugged in. */
+  usbKeyDisable: () => call<void>("usbkey_disable"),
+  usbKeySetLockOnRemove: (enabled: boolean) => call<boolean>("usbkey_set_lock_on_remove", { enabled }),
+  usbKeyUnlock: () => call<void>("usbkey_unlock"),
+  /** The key was plugged in or pulled out; also sent after turning it on or off. */
+  onUsbKeyChanged: (handler: (present: boolean) => void) => subscribe<boolean>("usbkey-changed", handler),
+  // --- end USB key unlock ---
+
   healthReport: () => call<HealthReport>("health_report"),
   /** Other keys/tokens already holding this secret (titles only), to warn before saving a copy. */
   findDuplicateKey: (secret: string, exclude: string | null) =>
@@ -836,6 +850,30 @@ export interface PinStatus {
 export const PIN_OFFER_DISMISSED_KEY = "hideos.pinOfferDismissed";
 // --- end PIN unlock ---
 
+// --- USB key unlock ---
+/** A USB stick as a physical key for this PC. The master password is needed every 14 days. */
+export interface UsbKeyStatus {
+  enrolled: boolean;
+  /** Plugged in right now. */
+  present: boolean;
+  /** The stick's name when it was set up; "" for a stick without one. */
+  label: string | null;
+  /** When the master password is needed again. */
+  passwordDueAt: string | null;
+  passwordDue: boolean;
+  /** Pulling the key out locks a vault that was opened with it. */
+  lockOnRemove: boolean;
+}
+
+export interface UsbDrive {
+  /** "E:\", to pass back to `usbKeyEnable`. */
+  path: string;
+  label: string;
+  /** false for other drives that aren't the Windows drive, such as an external SSD. */
+  removable: boolean;
+}
+// --- end USB key unlock ---
+
 // --- Apple & Google passwords ---
 /** The CSV layouts Google Password Manager and Apple Passwords import and export. */
 export type PasswordCsvFormat = "google" | "apple";
@@ -1147,7 +1185,8 @@ export type ActivityKind =
   | "password_changed" | "pin_on" | "pin_off" | "hello_on" | "hello_off" | "fingerprint_on" | "fingerprint_off"
   | "browser_paired" | "browser_removed" | "device_paired" | "device_removed"
   | "log_cleared" | "log_unreadable"
-  | "recovery_on" | "recovery_off" | "key_file_on" | "key_file_off" | "file_encrypted" | "file_decrypted";
+  | "recovery_on" | "recovery_off" | "key_file_on" | "key_file_off" | "file_encrypted" | "file_decrypted"
+  | "usb_key_on" | "usb_key_off" | "usb_key_removed";
 
 /** One line of the activity log. Never holds a secret: names, titles, hosts and counts only. */
 export interface ActivityEvent {
@@ -1161,7 +1200,7 @@ export interface ActivityEvent {
   site?: string;
   count?: number;
   sync?: { received: number; sent: number; removed: number };
-  method?: "password" | "pin" | "hello" | "fingerprint" | "recovery_code";
+  method?: "password" | "pin" | "hello" | "fingerprint" | "recovery_code" | "usb_key";
   /** CLI: allowed once, until the vault locks, or by an earlier "until locked". */
   approval?: "once" | "session" | "remembered";
   /** The same thing this many times in a row; `at` is the last. */
@@ -1254,7 +1293,7 @@ export type IconName =
   | "check" | "refresh" | "fingerprint" | "qr" | "external" | "keyboard" | "grid" | "bell"
   | "help" | "chevron-right" | "chevron-down" | "more" | "arrow-up" | "arrow-right" | "trending"
   | "download" | "archive" | "sparkles" | "crown" | "activity" | "monitor"
-  | "credit-card" | "id-card" | "terminal-square" | "key-round" | "file-lock" | "paperclip";
+  | "credit-card" | "id-card" | "terminal-square" | "key-round" | "file-lock" | "paperclip" | "usb";
 
 /** Days until `iso` (negative when past), or null. */
 export function daysUntil(iso: string | null): number | null {

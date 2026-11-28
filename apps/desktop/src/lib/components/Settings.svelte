@@ -422,7 +422,7 @@
       {/snippet}
       {@render card(
         "Master password",
-        `It's the only key to your vault, so keep it somewhere safe. Changing it turns off ${platform.mobile ? "PIN and fingerprint" : "PIN and Windows Hello"} unlock until you set it up again. Your recovery code keeps working.`,
+        `It's the only key to your vault, so keep it somewhere safe. Changing it turns off ${platform.mobile ? "PIN and fingerprint" : "PIN, Windows Hello and USB key"} unlock until you set it up again. Your recovery code keeps working.`,
         pwBody,
       )}
 
@@ -579,7 +579,7 @@
           {#if platform.mobile}
             <li><Icon name="fingerprint" size={14} /> A PIN or your fingerprint only works on this phone.</li>
           {:else}
-            <li><Icon name="fingerprint" size={14} /> A PIN or Windows Hello only works on this PC and this Windows account.</li>
+            <li><Icon name="fingerprint" size={14} /> A PIN, Windows Hello or a USB key only works on this PC and this Windows account.</li>
           {/if}
           <li><Icon name="copy" size={14} /> Copies skip clipboard history and cloud sync and clear after {status.clipboardClearSecs} seconds.</li>
           {#if platform.mobile}

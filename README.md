@@ -245,6 +245,25 @@ second sealed part (keyed from the device secret alone), so editing the file bre
 already running as you can ask DPAPI for the device secret and then try PINs offline, so a PIN is
 weaker than the master password against that; turn quick unlock off if that worries you.
 
+### USB key unlock
+
+**Settings → Security → Quick unlock → USB key** turns any USB stick into a physical key. With the
+stick plugged in, HideOS unlocks at a click; without it, that way in isn't there and you type the
+master password. It's the fourth choice of the same one-at-a-time group, so turning it on turns the
+PIN and Windows Hello off. This is for the PC only.
+
+Nothing on the stick is erased or formatted. HideOS adds one small file in a `HideOS key` folder:
+a random secret, encrypted under a key only this PC has, so on any other computer it's noise. The
+other half stays on the PC, protected by Windows DPAPI for your account, and the vault key is
+sealed under both halves plus the stick's volume serial number. So the stick does nothing without
+this PC and this Windows account, the PC does nothing without the stick, and a copy of the file on
+another stick doesn't work. Like Windows Hello, it stands in for the master password for 14 days at
+a time.
+
+Pulling the stick out locks HideOS if it was unlocked with the key; **Lock HideOS when the key is
+unplugged** turns that off. Turning USB key unlock off removes the file from the stick if it's
+plugged in; otherwise the file stays but no longer opens anything.
+
 ### System tray
 
 Closing the main window hides it to the tray (the first time, a notification says so). Click the

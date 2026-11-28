@@ -8,6 +8,7 @@
     type DevicePairRequest,
     type FillDecision,
     type FillRequest,
+    type IconName,
     type PairRequest,
     type Status,
   } from "$lib/api";
@@ -27,6 +28,7 @@
   let label = $state<string | null>(null);
   let status = $state<Status | null>(null);
   let notice = $state<string | null>(null);
+  let noticeIcon = $state<IconName>("clock");
   let requests = $state<ApprovalRequest[]>([]);
   /** A browser extension asking to pair; works locked or unlocked. */
   let pairing = $state<PairRequest | null>(null);
@@ -39,13 +41,16 @@
     status = await api.status();
   }
 
-  function locked(reason: "idle" | "manual" | "expired") {
+  function locked(reason: "idle" | "manual" | "expired" | "usbkey") {
     notice =
       reason === "idle"
         ? `Locked after ${Math.round((status?.autoLockSecs ?? 300) / 60)} minutes of inactivity.`
         : reason === "expired"
           ? "The vault was locked."
-          : null;
+          : reason === "usbkey"
+            ? "Locked because the USB key was unplugged."
+            : null;
+    noticeIcon = reason === "usbkey" ? "usb" : "clock";
     requests = [];
     // Locking refuses them in the app too.
     fills = [];
@@ -135,8 +140,8 @@
     api.browserFillPending().then((f) => (fills = f)).catch(() => {});
     api.syncPairPending().then((p) => (devicePairing = p)).catch(() => {});
     return [
-      // The tray's Lock sends "manual"; auto-lock sends anything else.
-      api.onLocked((reason) => locked(reason === "manual" ? "manual" : "idle")),
+      // The tray's Lock sends "manual", pulling out the USB key "usbkey"; auto-lock sends anything else.
+      api.onLocked((reason) => locked(reason === "manual" || reason === "usbkey" ? reason : "idle")),
       api.onAgentRequest((r) => {
         if (!requests.some((x) => x.id === r.id)) requests = [...requests, r];
       }),
@@ -164,6 +169,7 @@
   <Unlock
     {status}
     {notice}
+    {noticeIcon}
     onUnlocked={() => {
       notice = null;
       refreshStatus();

@@ -12,12 +12,12 @@
       kinds: ["browser_filled", "browser_saved", "browser_code_filled", "browser_code_copied", "browser_card_filled", "browser_identity_filled", "passkey_created", "passkey_used", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
     },
     { id: "refused", label: "Refused", kinds: ["browser_denied", "browser_timed_out", "browser_locked", "cli_denied", "cli_timed_out", "ssh_denied", "ssh_timed_out"] },
-    { id: "unlocks", label: "Unlocks", kinds: ["unlocked", "wrong_password", "wrong_pin", "auto_locked"] },
+    { id: "unlocks", label: "Unlocks", kinds: ["unlocked", "wrong_password", "wrong_pin", "auto_locked", "usb_key_removed"] },
     { id: "sync", label: "Sync", kinds: ["synced", "device_paired", "device_removed"] },
     {
       id: "security",
       label: "Security",
-      kinds: ["password_changed", "pin_on", "pin_off", "hello_on", "hello_off", "fingerprint_on", "fingerprint_off", "browser_paired", "browser_removed", "log_cleared", "log_unreadable", "recovery_on", "recovery_off", "key_file_on", "key_file_off"],
+      kinds: ["password_changed", "pin_on", "pin_off", "hello_on", "hello_off", "fingerprint_on", "fingerprint_off", "browser_paired", "browser_removed", "log_cleared", "log_unreadable", "recovery_on", "recovery_off", "key_file_on", "key_file_off", "usb_key_on", "usb_key_off"],
     },
   ];
 
@@ -45,6 +45,7 @@
     hello: "Windows Hello",
     fingerprint: "your fingerprint",
     recovery_code: "the recovery code",
+    usb_key: "your USB key",
   };
 
   /** A plain sentence for an event, with its icon and colour. */
@@ -164,7 +165,7 @@
         parts = [t("Exported "), b(plural(e.count ?? 0, "login"), ""), t(" in plain text"), ...(e.what ? [t(" for "), b(e.what, "")] : [])];
         break;
       case "unlocked":
-        [icon, tone] = ["lock", "unlock"];
+        [icon, tone] = [e.method === "usb_key" ? "usb" : "lock", "unlock"];
         parts = [t("Unlocked with "), t(METHOD[e.method ?? "password"])];
         break;
       case "wrong_password":
@@ -178,6 +179,10 @@
       case "auto_locked":
         [icon, tone] = ["clock", "unlock"];
         parts = [t("Locked after sitting idle")];
+        break;
+      case "usb_key_removed":
+        [icon, tone] = ["usb", "unlock"];
+        parts = [t("Locked when the USB key was unplugged")];
         break;
       case "password_changed":
         [icon, tone] = ["key", "change"];
@@ -197,6 +202,11 @@
       case "fingerprint_off":
         icon = "fingerprint";
         parts = [t(`Fingerprint unlock turned ${e.kind === "fingerprint_on" ? "on" : "off"}`)];
+        break;
+      case "usb_key_on":
+      case "usb_key_off":
+        icon = "usb";
+        parts = [t(`USB key unlock turned ${e.kind === "usb_key_on" ? "on" : "off"}`)];
         break;
       case "browser_paired":
         icon = "globe";
