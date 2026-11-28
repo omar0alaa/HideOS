@@ -148,15 +148,14 @@
     passwordOk = false;
   }
 
-  const dirOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "") || path;
-
   async function pickFile() {
     decError = null;
     try {
       const picked = await api.filePickEncrypted();
       if (!picked) return;
       file = picked;
-      folder = dirOf(picked.path);
+      // The backend only writes to folders it handed out, this one included.
+      folder = picked.parent;
       match = null;
       keysTried = false;
       filePw = "";
@@ -492,6 +491,10 @@
                 <div class="where">
                   <span class="mono where-path" title={folder}>{folder}</span>
                   <button class="btn small" type="button" onclick={changeFolder} disabled={running}>Change…</button>
+                </div>
+              {:else}
+                <div class="pick-buttons">
+                  <button class="btn" type="button" onclick={changeFolder}>Choose a folder…</button>
                 </div>
               {/if}
               <p class="note">It comes back under its own name. Nothing there is replaced.</p>

@@ -39,6 +39,84 @@ pub(crate) struct Jobs {
 }
 
 static JOBS: Jobs = Jobs::new();
+static HANDED: Mutex<Handed> = Mutex::new(Handed::new());
+
+/// What a path is used as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A file or folder to encrypt.
+    Source,
+    /// An encrypted file to open.
+    Encrypted,
+    /// Where an encrypted file is written.
+    Target,
+    /// Where an opened file is put.
+    Folder,
+    /// What an encrypt or decrypt wrote, for "Show in folder".
+    Result,
+}
+
+/// The paths this session handed out: picked in a dialog, made from one
+/// that was, or written by a job. The file commands act on these only, so
+/// the webview can't point them anywhere else. Paths are compared exactly as
+/// they were handed out: no normalising that could let `..` through.
+pub(crate) struct Handed {
+    paths: Vec<(Role, String)>,
+}
+
+impl Handed {
+    pub(crate) const fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    pub(crate) fn add(&mut self, role: Role, path: &str) {
+        if !self.allows(role, path) {
+            self.paths.push((role, path.to_owned()));
+        }
+    }
+
+    pub(crate) fn allows(&self, role: Role, path: &str) -> bool {
+        self.paths.iter().any(|(r, p)| *r == role && p == path)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.paths.clear();
+    }
+}
+
+fn handed() -> std::sync::MutexGuard<'static, Handed> {
+    HANDED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn hand_out(role: Role, path: &str) {
+    handed().add(role, path);
+}
+
+/// `path` as the UI gets it, handed out as `role`.
+fn handed_string(role: Role, path: &Path) -> String {
+    let path = path.display().to_string();
+    hand_out(role, &path);
+    path
+}
+
+/// Refuses a path the user didn't pick (or this session didn't produce).
+fn check(role: Role, path: &str) -> CmdResult<()> {
+    if handed().allows(role, path) {
+        return Ok(());
+    }
+    Err(CommandError::Invalid(
+        match role {
+            Role::Folder => "Pick the folder again.",
+            _ => "Pick the file again.",
+        }
+        .into(),
+    ))
+}
+
+/// Forgets every handed-out path; called when the vault locks.
+pub(crate) fn on_lock() {
+    handed().clear();
+}
 
 impl Jobs {
     const fn new() -> Self {
@@ -160,16 +238,32 @@ pub struct Picked {
     name: String,
     size: u64,
     folder: bool,
+    /// The folder it's in: where an opened file goes unless the user picks another.
+    parent: Option<String>,
 }
 
 impl Picked {
-    fn of(path: &Path) -> Self {
-        Self {
+    /// Describes a picked path and hands it out as `role`; an encrypted
+    /// file's folder is handed out too, as the default place to open it.
+    fn of(path: &Path, role: Role) -> Self {
+        let picked = Self {
             path: path.display().to_string(),
             name: display_name(path),
             size: filecrypt::source_size(path),
             folder: path.is_dir(),
+            parent: path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string()),
+        };
+        let mut handed = handed();
+        handed.add(role, &picked.path);
+        if role == Role::Encrypted
+            && let Some(parent) = &picked.parent
+        {
+            handed.add(Role::Folder, parent);
         }
+        picked
     }
 }
 
@@ -203,7 +297,7 @@ pub async fn file_pick_source(app: AppHandle, folder: bool) -> CmdResult<Option<
         picked
             .map(into_path)
             .transpose()
-            .map(|p| p.as_deref().map(Picked::of))
+            .map(|p| p.as_deref().map(|p| Picked::of(p, Role::Source)))
     })
     .await
 }
@@ -218,7 +312,7 @@ pub async fn file_pick_encrypted(app: AppHandle) -> CmdResult<Option<Picked>> {
             .blocking_pick_file()
             .map(into_path)
             .transpose()
-            .map(|p| p.as_deref().map(Picked::of))
+            .map(|p| p.as_deref().map(|p| Picked::of(p, Role::Encrypted)))
     })
     .await
 }
@@ -236,12 +330,13 @@ fn neutral_name() -> CmdResult<String> {
 /// place: beside it, under a name that gives nothing away.
 #[tauri::command]
 pub fn file_default_target(source: String) -> CmdResult<String> {
+    check(Role::Source, &source)?;
     let source = PathBuf::from(source);
     let dir = source.parent().unwrap_or(Path::new("."));
     for _ in 0..16 {
         let path = dir.join(neutral_name()?);
         if !path.exists() {
-            return Ok(path.display().to_string());
+            return Ok(handed_string(Role::Target, &path));
         }
     }
     Err(CommandError::Failed("Couldn't find a free name.".into()))
@@ -264,7 +359,7 @@ pub async fn file_pick_target(app: AppHandle, suggested: String) -> CmdResult<Op
             .blocking_save_file()
             .map(into_path)
             .transpose()
-            .map(|p| p.map(|p| p.display().to_string()))
+            .map(|p| p.map(|p| handed_string(Role::Target, &p)))
     })
     .await
 }
@@ -281,7 +376,7 @@ pub async fn file_pick_folder(app: AppHandle, start: Option<String>) -> CmdResul
             .blocking_pick_folder()
             .map(into_path)
             .transpose()
-            .map(|p| p.map(|p| p.display().to_string()))
+            .map(|p| p.map(|p| handed_string(Role::Folder, &p)))
     })
     .await
 }
@@ -385,6 +480,8 @@ pub async fn file_encrypt(
             "Use at least {MIN_FILE_PASSWORD_LEN} characters."
         )));
     }
+    check(Role::Source, &source)?;
+    check(Role::Target, &dest)?;
     blocking(move || {
         let state = app.state::<AppState>();
         let (source, dest) = (PathBuf::from(source), PathBuf::from(dest));
@@ -444,7 +541,7 @@ pub async fn file_encrypt(
         }
         activity::record(&app, Event::new(Kind::FileEncrypted).what(&name));
         Ok(Some(Encrypted {
-            path: dest.display().to_string(),
+            path: handed_string(Role::Result, &dest),
             file_bytes: sealed.file_bytes,
             entry_title: entry.as_ref().map(|(_, t)| t.clone()),
             entry_id: entry.map(|(id, _)| id),
@@ -468,6 +565,7 @@ pub async fn file_match_key(
     source: String,
     prefer: Option<Uuid>,
 ) -> CmdResult<Option<KeyMatch>> {
+    check(Role::Encrypted, &source)?;
     blocking(move || {
         let keys = app.state::<AppState>().with_vault(|v| Ok(vault_keys(v)))?;
         let found =
@@ -484,6 +582,7 @@ pub async fn file_match_key(
 #[tauri::command]
 pub async fn file_check_password(source: String, password: String) -> CmdResult<()> {
     let password = Zeroizing::new(password);
+    check(Role::Encrypted, &source)?;
     blocking(
         move || match filecrypt::opens(Path::new(&source), &Lock::Password(&password)) {
             Ok(true) => Ok(()),
@@ -513,6 +612,8 @@ pub async fn file_decrypt(
     password: Option<String>,
 ) -> CmdResult<Option<Decrypted>> {
     let password = password.map(Zeroizing::new);
+    check(Role::Encrypted, &source)?;
+    check(Role::Folder, &dest_dir)?;
     blocking(move || {
         let source = PathBuf::from(source);
         let key = match key {
@@ -544,7 +645,7 @@ pub async fn file_decrypt(
         let name = display_name(&opened.path);
         activity::record(&app, Event::new(Kind::FileDecrypted).what(&name));
         Ok(Some(Decrypted {
-            path: opened.path.display().to_string(),
+            path: handed_string(Role::Result, &opened.path),
             name,
             folder: opened.folder,
         }))
@@ -558,9 +659,10 @@ pub fn file_cancel() {
     JOBS.cancel();
 }
 
-/// Shows `path` selected in Explorer.
+/// Shows `path`, something this session encrypted or decrypted, in Explorer.
 #[tauri::command]
 pub fn file_reveal(app: AppHandle, path: String) -> CmdResult<()> {
+    check(Role::Result, &path)?;
     app.opener()
         .reveal_item_in_dir(path)
         .map_err(|e| CommandError::Failed(format!("Couldn't open the folder: {e}")))
@@ -656,6 +758,35 @@ mod tests {
             1,
             "only the original"
         );
+    }
+
+    #[test]
+    fn only_handed_out_paths_are_allowed() {
+        let mut handed = Handed::new();
+        let file = r"C:\Users\me\Documents\taxes.pdf";
+        assert!(!handed.allows(Role::Source, file));
+        handed.add(Role::Source, file);
+        assert!(handed.allows(Role::Source, file));
+        // Picked as one thing, not usable as another.
+        assert!(!handed.allows(Role::Target, file));
+        assert!(!handed.allows(Role::Result, file));
+        handed.add(Role::Folder, r"C:\Users\me\Documents");
+        // Exactly as handed out: no case folding, separators or `..` tricks.
+        for made_up in [
+            r"c:\users\me\documents",
+            r"C:\Users\me\Documents\",
+            "C:/Users/me/Documents",
+            r"C:\Users\me\Documents\..\..\Windows",
+            r"C:\Users\me\Documents\sub",
+            r"C:\Users\me\Desktop\..\Documents",
+        ] {
+            assert!(!handed.allows(Role::Folder, made_up), "{made_up}");
+        }
+        assert!(handed.allows(Role::Folder, r"C:\Users\me\Documents"));
+        handed.add(Role::Source, file);
+        assert_eq!(handed.paths.len(), 2, "no duplicates");
+        handed.clear();
+        assert!(!handed.allows(Role::Source, file));
     }
 
     #[test]

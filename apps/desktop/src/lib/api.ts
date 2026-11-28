@@ -755,6 +755,8 @@ export interface PickedFile {
   name: string;
   size: number;
   folder: boolean;
+  /** The folder it's in; the default place to open an encrypted file. */
+  parent: string | null;
 }
 export interface EncryptedFile {
   path: string;

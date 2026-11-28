@@ -157,11 +157,11 @@ export async function mockProtect(cmd: string, args: Record<string, unknown>, ct
     case "file_pick_source":
       await sleep(200);
       return args.folder
-        ? { path: `${DOCS}\\Taxes 2025`, name: "Taxes 2025", size: 48_210_944, folder: true }
-        : { path: `${DOCS}\\Passport scan.pdf`, name: "Passport scan.pdf", size: 2_481_337, folder: false };
+        ? { path: `${DOCS}\\Taxes 2025`, name: "Taxes 2025", size: 48_210_944, folder: true, parent: DOCS }
+        : { path: `${DOCS}\\Passport scan.pdf`, name: "Passport scan.pdf", size: 2_481_337, folder: false, parent: DOCS };
     case "file_pick_encrypted":
       await sleep(200);
-      return { path: `${DOCS}\\encrypted-9f3c01ab.bin`, name: "encrypted-9f3c01ab.bin", size: 2_490_368, folder: false };
+      return { path: `${DOCS}\\encrypted-9f3c01ab.bin`, name: "encrypted-9f3c01ab.bin", size: 2_490_368, folder: false, parent: DOCS };
     case "file_default_target":
       return `${dirOf(String(args.source))}\\encrypted-${hex(4)}.bin`;
     case "file_pick_target":

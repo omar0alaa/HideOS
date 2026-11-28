@@ -115,6 +115,8 @@ impl AppState {
         self.sync.on_lock();
         #[cfg(desktop)]
         self.cloud.on_lock();
+        #[cfg(desktop)]
+        files::on_lock();
     }
 }
 
