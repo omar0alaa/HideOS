@@ -213,7 +213,11 @@ fn sign(challenge: &[u8], create: bool) -> CmdResult<Vec<u8>> {
     let mut bytes = Array::<u8>::new();
     CryptographicBuffer::CopyToByteArray(&signed.Result().map_err(win_err)?, &mut bytes)
         .map_err(win_err)?;
-    Ok(bytes.to_vec())
+    let signature = bytes.to_vec();
+    // The signature is what the wrap key is made from: don't leave a copy in
+    // the WinRT array when it's freed.
+    zeroize::Zeroize::zeroize(&mut bytes[..]);
+    Ok(signature)
 }
 
 #[derive(Serialize)]

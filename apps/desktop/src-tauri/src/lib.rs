@@ -430,7 +430,7 @@ fn resolve_fields(current: &Entry, input: &[CustomFieldInput]) -> CmdResult<Vec<
     for f in input {
         let name = f.name.trim();
         let value = match &f.value {
-            Some(v) => SecretString::new(Zeroizing::new(v.clone()).as_str()),
+            Some(v) => SecretString::new(v.as_str()),
             None => current
                 .custom(name)
                 .map(|c| c.value.clone())

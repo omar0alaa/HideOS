@@ -515,6 +515,8 @@ export interface PinStatus {
   passwordDueAt: string | null;
   passwordDue: boolean;
   attemptsLeft: number;
+  /** The PIN is also held by this PC's security chip (TPM), which limits guessing. */
+  hardware?: boolean;
 }
 
 /** Remembers that the "unlock faster with a PIN" offer was dismissed. */

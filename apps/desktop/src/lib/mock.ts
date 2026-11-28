@@ -599,6 +599,7 @@ async function mockPinTray(cmd: string, args: Record<string, unknown>, needUnloc
         passwordDueAt: pinEnrolled ? new Date(dueAt).toISOString() : null,
         passwordDue: pinEnrolled && Date.now() >= dueAt,
         attemptsLeft: pinEnrolled ? PIN_MAX - pinFailures : 0,
+        hardware: pinEnrolled && !mockParams.has("android"),
       };
     case "pin_enable": {
       const pin = String(args.pin);

@@ -123,6 +123,7 @@
             The PIN works until {fmtDate(pin.passwordDueAt)}, then your master password renews it.
           {/if}
           5 wrong PINs in a row turn PIN unlock off and require the master password.
+          {#if pin.hardware}This PC's security chip also limits how fast PINs can be tried.{/if}
         </span>
       </div>
       <div class="buttons">
