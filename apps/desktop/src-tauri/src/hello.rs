@@ -45,6 +45,11 @@ struct Blob {
 }
 
 impl Blob {
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        // A creation date in the future means the clock was moved back.
+        self.expires <= now || self.created > now + TimeDelta::minutes(5)
+    }
+
     /// Binds the path and dates into the ciphertext, so editing the file
     /// (e.g. to extend the expiry) breaks it.
     fn aad(&self) -> Vec<u8> {
@@ -228,7 +233,7 @@ pub async fn hello_status(app: AppHandle) -> CmdResult<HelloStatus> {
         Ok(HelloStatus {
             available: supported(),
             enrolled: blob.is_some(),
-            expired: blob.as_ref().is_some_and(|b| b.expires <= Utc::now()),
+            expired: blob.as_ref().is_some_and(|b| b.expired(Utc::now())),
             expires_at: blob.map(|b| b.expires),
         })
     })
@@ -247,9 +252,17 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
                     .into(),
             ));
         }
+        // The 14 days count from the last password unlock, not from now.
+        let last_password = crate::pin::password_last_used(&app, &vault_key);
+        let since = crate::pin::quick_unlock_start(last_password, VALID_FOR, Utc::now())
+            .ok_or_else(|| {
+                CommandError::Invalid(
+                    "Unlock with your master password once, then turn on Windows Hello.".into(),
+                )
+            })?;
         let challenge = crypto::random_array::<32>()?;
         let signature = Zeroizing::new(sign(&challenge, true)?);
-        let blob = wrap(&signature, &vault_key, &path, &challenge, Utc::now())?;
+        let blob = wrap(&signature, &vault_key, &path, &challenge, since)?;
         let file = blob_path(&app)?;
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir).map_err(|e| CommandError::Failed(e.to_string()))?;
@@ -288,7 +301,7 @@ pub async fn hello_unlock(app: AppHandle) -> CmdResult<()> {
         let blob = read_blob(&app)
             .filter(|b| b.vault_path.eq_ignore_ascii_case(&path))
             .ok_or_else(|| CommandError::Invalid("Windows Hello isn't turned on.".into()))?;
-        if blob.expires <= Utc::now() {
+        if blob.expired(Utc::now()) {
             remove_blob(&app);
             return Err(CommandError::Invalid(
                 "Windows Hello unlock expired. Use your master password, then turn it on again in Settings.".into(),

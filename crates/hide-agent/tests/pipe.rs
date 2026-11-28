@@ -172,3 +172,18 @@ async fn handler_sees_the_client_hang_up() {
     }
     assert!(noticed.load(Ordering::SeqCst));
 }
+
+/// A pipe some other account created (here, one of Windows' own service
+/// pipes) is never spoken to, even though it opens fine.
+#[test]
+fn a_pipe_owned_by_someone_else_is_refused() {
+    for name in [r"\\.\pipe\wkssvc", r"\\.\pipe\ntsvcs", r"\\.\pipe\srvsvc"] {
+        match request_to(name, &Request::Status) {
+            Err(ClientError::Untrusted) => return,
+            // Not present or not openable on this machine: try the next.
+            Err(e @ (ClientError::NotRunning | ClientError::Io(_))) => eprintln!("{name}: {e}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    eprintln!("skipped: no system pipe could be opened here");
+}

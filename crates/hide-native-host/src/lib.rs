@@ -231,6 +231,9 @@ pub fn handle(
         Err(ClientError::NotRunning) => {
             error_reply(&id, ErrorCode::AppNotRunning, "HideOS isn't running.")
         }
+        Err(e @ ClientError::Untrusted) => {
+            error_reply(&id, ErrorCode::Internal, &format!("Not sent: {e}."))
+        }
         Err(ClientError::Protocol(_)) => error_reply(
             &id,
             ErrorCode::Internal,

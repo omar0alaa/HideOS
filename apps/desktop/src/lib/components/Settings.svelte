@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type SettingsTab = "general" | "appearance" | "security" | "browser" | "backup" | "developer" | "about" | "sync";
+  export type SettingsTab = "general" | "appearance" | "security" | "browser" | "backup" | "developer" | "about" | "sync" | "devices";
 </script>
 
 <script lang="ts">
@@ -23,6 +23,7 @@
   import Icon from "./Icon.svelte";
   import ThemePicker from "./ThemePicker.svelte";
   import BrowserSettings from "./settings/BrowserSettings.svelte";
+  import DevicesSettings from "./settings/DevicesSettings.svelte";
   import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
   import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
   import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
@@ -52,6 +53,7 @@
     { id: "appearance", label: "Appearance", icon: "sparkles", hint: "Light or dark, and a colour preset for each." },
     { id: "security", label: "Security", icon: "shield", hint: "How you unlock, when it locks, and your master password." },
     { id: "sync", label: "Sync with PC", icon: "refresh", hint: "Pair with HideOS on your PC and keep both in step over Wi-Fi." },
+    { id: "devices", label: "Devices", icon: "smartphone", hint: "Pair your phone with a QR code and keep it in sync over Wi-Fi." },
     { id: "browser", label: "Browser", icon: "globe", hint: "The extension that fills and saves logins in Chrome, Opera, Edge and Firefox." },
     { id: "backup", label: "Backup & import", icon: "archive", hint: "Encrypted backups and moving in from other apps." },
     { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI and trusted project files." },
@@ -369,7 +371,8 @@
                   This phone has autofill turned off or doesn't support it.
                 {:else if autofill?.enabled}
                   HideOS is your autofill service. Tap a suggestion above a login field to fill it; a locked vault asks
-                  you to unlock first.
+                  you to unlock first. In Chrome, also turn on Chrome › Settings › Autofill services › Autofill using
+                  another service.
                 {:else}
                   Let HideOS fill logins in Chrome and other apps. Apps only get logins you've linked to them.
                 {/if}
@@ -404,6 +407,11 @@
       )}
     {:else if tab === "sync"}
       <PhoneSyncSettings {onError} />
+    {:else if tab === "devices"}
+      {#snippet devicesBody()}
+        <DevicesSettings {onError} />
+      {/snippet}
+      {@render card("", "", devicesBody)}
     {:else if tab === "browser"}
       {#snippet browserBody()}
         <BrowserSettings {onError} />

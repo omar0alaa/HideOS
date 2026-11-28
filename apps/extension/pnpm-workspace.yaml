@@ -4,3 +4,8 @@ nodeLinker: hoisted
 allowBuilds:
   # esbuild's postinstall only checks that its platform binary is present.
   esbuild: true
+# Security floors for web-ext's transitive dependencies (dev tooling only:
+# linting and signing the Firefox build; none of it ships in the extension).
+overrides:
+  node-forge: ">=1.4.3"
+  fast-uri: ">=3.1.9"

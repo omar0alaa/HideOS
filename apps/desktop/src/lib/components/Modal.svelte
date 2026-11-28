@@ -30,6 +30,13 @@
     return () => stack.splice(stack.indexOf(self), 1);
   });
 
+  /** Move the modal to <body>: a blurred card (backdrop-filter) would
+   *  otherwise trap position: fixed and clip the modal to the card. */
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return { destroy: () => node.remove() };
+  }
+
   function onKeydown(e: KeyboardEvent) {
     if (e.key === "Escape" && stack.at(-1) === self) {
       e.stopPropagation();
@@ -41,7 +48,7 @@
 <svelte:window onkeydown={onKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="backdrop" onmousedown={(e) => e.target === e.currentTarget && onClose()}>
+<div class="backdrop" use:portal onmousedown={(e) => e.target === e.currentTarget && onClose()}>
   <div class="modal" role="dialog" aria-modal="true" aria-label={title} style:width="{width}px">
     <header>
       <h2>{title}</h2>

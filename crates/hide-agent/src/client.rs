@@ -14,6 +14,8 @@ use crate::{MAX_MESSAGE_LEN, PROTOCOL_VERSION, Request, RequestEnvelope, Respons
 pub enum ClientError {
     /// No agent is listening: the app isn't running.
     NotRunning,
+    /// Something is listening on the pipe, but another user created it.
+    Untrusted,
     Io(io::Error),
     Protocol(String),
 }
@@ -22,6 +24,9 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::NotRunning => f.write_str("the HideOS app isn't running"),
+            ClientError::Untrusted => f.write_str(
+                "another Windows account is answering on HideOS's pipe, so nothing was sent to it",
+            ),
             ClientError::Io(e) => write!(f, "couldn't talk to the HideOS app: {e}"),
             ClientError::Protocol(m) => write!(f, "unexpected reply from the HideOS app: {m}"),
         }
@@ -60,16 +65,29 @@ pub fn request_to(pipe: &str, req: &Request) -> Result<Response, ClientError> {
 
 #[cfg(windows)]
 fn open(pipe: &str) -> Result<std::fs::File, ClientError> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
+    /// The server may learn who we are but not act as us.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     // All instances can be briefly busy between connections; retry for ~2 s.
     for _ in 0..40 {
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(pipe)
         {
-            Ok(file) => return Ok(file),
+            Ok(file) => {
+                // Anyone can create a pipe with this name while the app isn't
+                // running. Only talk to one our own user made.
+                return match crate::win::owned_by_current_user(file.as_raw_handle().cast()) {
+                    Ok(true) => Ok(file),
+                    Ok(false) => Err(ClientError::Untrusted),
+                    Err(e) => Err(ClientError::Io(e)),
+                };
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
                 return Err(ClientError::NotRunning);
             }

@@ -100,7 +100,36 @@ pub(crate) fn reconstruct(
         deleted_profiles: theirs.deleted_profiles,
     };
     validate(&remote)?;
+    check_revs(local, &remote)?;
     Ok(remote)
+}
+
+/// A `rev` counts the edits to one record, so no honest device is ever this
+/// far ahead of us on a single record.
+const MAX_REV_LEAD: u64 = 1_000_000;
+
+/// Refuses a replica with a `rev` far beyond ours. The higher `rev` wins a
+/// merge, so a broken or hostile paired device could otherwise pin a record
+/// (or its deletion) at a `rev` no later edit can beat.
+fn check_revs(local: &Replica, remote: &Replica) -> Result<(), SyncError> {
+    fn revs(r: &Replica) -> impl Iterator<Item = (Uuid, u64)> + '_ {
+        let dead = r.deleted_entries.iter().chain(&r.deleted_profiles);
+        (r.entries.iter().map(|e| (e.id, e.rev)))
+            .chain(r.profiles.iter().map(|p| (p.id, p.rev)))
+            .chain(dead.map(|t| (t.id, t.rev)))
+    }
+    let mut ours: HashMap<Uuid, u64> = HashMap::new();
+    for (id, rev) in revs(local) {
+        let known = ours.entry(id).or_default();
+        *known = rev.max(*known);
+    }
+    for (id, rev) in revs(remote) {
+        let known = ours.get(&id).copied().unwrap_or(0);
+        if rev > known.saturating_add(MAX_REV_LEAD) {
+            return Err(SyncError::protocol("invalid data: revision number"));
+        }
+    }
+    Ok(())
 }
 
 /// What the other side sent must look like a vault this code would write.
@@ -200,6 +229,53 @@ mod tests {
         assert_eq!(titles, ["Changed", "Only there"]);
         let rebuilt = reconstruct(&here, Manifest::of(&there), to_here, None).unwrap();
         assert_eq!(rebuilt, there);
+    }
+
+    #[test]
+    fn revs_far_beyond_ours_are_refused() {
+        let mut mine = Entry::note("Bank", "1");
+        mine.rev = 4;
+        let here = Replica {
+            entries: vec![mine.clone()],
+            ..Default::default()
+        };
+        let rebuild = |there: &Replica| {
+            reconstruct(
+                &here,
+                Manifest::of(there),
+                needed(there, &Manifest::of(&here)),
+                None,
+            )
+        };
+
+        // A busy other device is fine, for a record we have and for a new one.
+        let mut edited = mine.clone();
+        edited.rev = 4 + MAX_REV_LEAD;
+        let mut new = Entry::note("New", "x");
+        new.rev = MAX_REV_LEAD;
+        let busy = Replica {
+            entries: vec![edited, new],
+            ..Default::default()
+        };
+        assert!(rebuild(&busy).is_ok());
+
+        // An entry no later edit could ever beat.
+        let mut pinned = mine.clone();
+        pinned.rev = u64::MAX;
+        let hostile = Replica {
+            entries: vec![pinned],
+            ..Default::default()
+        };
+        assert!(matches!(rebuild(&hostile), Err(SyncError::Protocol(_))));
+
+        // The same for a deletion.
+        let mut gone = hide_core::merge::Tombstone::of_entry(&mine, mine.updated);
+        gone.rev = 5 + MAX_REV_LEAD;
+        let wiping = Replica {
+            deleted_entries: vec![gone],
+            ..Default::default()
+        };
+        assert!(matches!(rebuild(&wiping), Err(SyncError::Protocol(_))));
     }
 
     #[test]

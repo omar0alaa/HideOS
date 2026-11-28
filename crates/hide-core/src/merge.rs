@@ -190,7 +190,7 @@ pub fn merge(
         let before = p.vars.len();
         p.vars.retain(|v| live.contains(&v.entry));
         if p.vars.len() != before {
-            p.rev += 1;
+            p.rev = p.rev.saturating_add(1);
         }
     }
     let renamed_profiles = dedupe_profile_names(&mut profiles);
@@ -321,7 +321,7 @@ fn merge_pair<T: Record>(a: &T, b: &T, conflicts: &mut usize) -> T {
     };
     let mut m = T::combine(w, l);
     if m != *w && m != *l {
-        m.set_rev(w.rev().max(l.rev()) + 1);
+        m.set_rev(w.rev().max(l.rev()).saturating_add(1));
     }
     m
 }
@@ -409,7 +409,7 @@ fn dedupe_profile_names(profiles: &mut [Profile]) -> usize {
         };
         let p = &mut profiles[i];
         p.name = name;
-        p.rev += 1;
+        p.rev = p.rev.saturating_add(1);
         renamed += 1;
     }
     renamed

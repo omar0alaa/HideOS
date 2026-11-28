@@ -523,6 +523,35 @@ impl PinState {
     }
 }
 
+/// When the master password last opened this vault, as far as this device
+/// knows: the PIN's record of it, or a password unlock since the app started.
+pub(crate) fn password_last_used(
+    app: &AppHandle,
+    vault_key: &[u8; crypto::KEY_LEN],
+) -> Option<DateTime<Utc>> {
+    let state = app.state::<AppState>();
+    let _busy = state.pin.busy();
+    let from_pin = read_blob_at(&blob_file(&state), &vault_path(&state)).and_then(|blob| {
+        let device = unprotect_device_secret(&protector(app), &blob).ok()?;
+        let tracked = read_tracked(&blob, &device).ok()?;
+        matches_vault(&tracked, vault_key).then_some(tracked.password_verified_at)
+    });
+    from_pin.max(*state.pin.password_at())
+}
+
+/// The date a new Windows Hello or fingerprint wrap counts from: the last
+/// master-password unlock, not the moment it's turned on. Otherwise turning
+/// it off and on again while unlocked that way would put the password off for
+/// good. `None` when that leaves no time on the clock (or the clock was moved
+/// back): the master password has to come first.
+pub(crate) fn quick_unlock_start(
+    password_last_used: Option<DateTime<Utc>>,
+    valid_for: TimeDelta,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    password_last_used.filter(|at| *at <= now + CLOCK_SLACK && *at + valid_for > now)
+}
+
 fn blob_file(shared: &Shared) -> PathBuf {
     shared.data_dir.join("pin.json")
 }
@@ -767,6 +796,22 @@ mod tests {
 
     fn cheap() -> KdfParams {
         KdfParams::new(1024, 1, 1).unwrap()
+    }
+
+    #[test]
+    fn quick_unlock_counts_from_the_last_password_unlock() {
+        let now = Utc::now();
+        let two_weeks = TimeDelta::days(14);
+        let start = |at| quick_unlock_start(at, two_weeks, now);
+        let recent = now - TimeDelta::days(13);
+        assert_eq!(start(Some(recent)), Some(recent), "keeps the old date");
+        assert_eq!(start(Some(now)), Some(now));
+        // Never used the password on this device, or too long ago.
+        assert_eq!(start(None), None);
+        assert_eq!(start(Some(now - two_weeks)), None);
+        assert_eq!(start(Some(DateTime::<Utc>::UNIX_EPOCH)), None);
+        // A date in the future: the clock was moved back.
+        assert_eq!(start(Some(now + TimeDelta::hours(1))), None);
     }
 
     fn blob(verified: DateTime<Utc>) -> Blob {

@@ -186,7 +186,7 @@ impl Vault {
         edit(&mut updated);
         updated.id = id;
         updated.updated = Utc::now();
-        updated.rev += 1;
+        updated.rev = updated.rev.saturating_add(1);
         self.validate_profile(&updated)?;
         let slot = self
             .data

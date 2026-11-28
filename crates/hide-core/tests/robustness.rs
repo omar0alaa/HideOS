@@ -138,7 +138,7 @@ impl Mutant<'_> {
 }
 
 /// A flip that leaves the KDF memory valid but over 128 MiB would make Argon2
-/// allocate up to 4 GiB just to fail. Those few cases skip the password path;
+/// allocate up to 1 GiB just to fail. Those few cases skip the password path;
 /// the key path still covers them (it checks the header without Argon2).
 fn expensive_kdf(bytes: &[u8]) -> bool {
     let field = &bytes[MEMORY_KIB_OFFSET..MEMORY_KIB_OFFSET + 4];
@@ -163,8 +163,9 @@ fn every_single_bit_flip_is_rejected() {
         .iter()
         .filter(|&&(pos, bit)| expensive_kdf(&flipped(&f.bytes, pos, bit)))
         .count();
-    // Only bits 1..=5 of the memory field's third byte land in that range.
-    assert_eq!(skipped, 5);
+    // Only bits 1..=3 of the memory field's third byte land in that range
+    // (bits 4 and up put it over the cap, which is refused before Argon2).
+    assert_eq!(skipped, 3);
     f.check_all(&flips, |m, &(pos, bit)| {
         let bytes = flipped(&f.bytes, pos, bit);
         let what = format!("flip of byte {pos} bit {bit}");

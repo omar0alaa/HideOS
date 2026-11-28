@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub const DEFAULT_BACKUP_COUNT: usize = 10;
+/// How many "before sync" copies are kept; at most one is made per day.
+pub const SYNC_BACKUP_COUNT: usize = 30;
 
 /// Decrypted payload. New fields must be `#[serde(default)]` so older vaults
 /// keep opening.
@@ -54,6 +56,9 @@ pub struct Vault {
     pub(crate) data: VaultData,
     pub(crate) dirty: bool,
     backup_count: usize,
+    /// The next save writes what a sync merged in, so the file it replaces is
+    /// also kept as a "before sync" copy.
+    synced: bool,
 }
 
 impl fmt::Debug for Vault {
@@ -89,6 +94,7 @@ impl Vault {
             },
             dirty: true,
             backup_count: DEFAULT_BACKUP_COUNT,
+            synced: false,
         };
         vault.persist(false)?;
         Ok(vault)
@@ -108,6 +114,7 @@ impl Vault {
             data,
             dirty: false,
             backup_count: DEFAULT_BACKUP_COUNT,
+            synced: false,
         })
     }
 
@@ -127,6 +134,7 @@ impl Vault {
             data,
             dirty: false,
             backup_count: DEFAULT_BACKUP_COUNT,
+            synced: false,
         })
     }
 
@@ -170,6 +178,7 @@ impl Vault {
         self.data = decrypt_payload(&self.vault_key, &header, bytes, ciphertext)?;
         self.header = header;
         self.dirty = false;
+        self.synced = false;
         Ok(())
     }
 
@@ -300,7 +309,7 @@ impl Vault {
         edit(entry);
         entry.id = id;
         entry.updated = Utc::now();
-        entry.rev = rev + 1;
+        entry.rev = rev.saturating_add(1);
         self.dirty = true;
         Ok(())
     }
@@ -319,7 +328,7 @@ impl Vault {
             profile.vars.retain(|v| v.entry != id);
             if profile.vars.len() != before {
                 profile.updated = now;
-                profile.rev += 1;
+                profile.rev = profile.rev.saturating_add(1);
             }
         }
         let entry = self.data.entries.remove(index);
@@ -399,6 +408,11 @@ impl Vault {
     /// Replaces everything that syncs with `replica`, usually the result of
     /// [`crate::merge::merge`]. Trusted project files stay. Marks the vault
     /// dirty only if something changed; save afterwards.
+    ///
+    /// That save also keeps the file it replaces as a "before sync" copy (the
+    /// first one each day, [`SYNC_BACKUP_COUNT`] of them). The other device
+    /// decides what gets merged in, deletions included, and the rolling backups
+    /// alone could all be replaced by a few more syncs.
     pub fn apply_replica(&mut self, replica: Replica) {
         let Replica {
             vault_id,
@@ -422,6 +436,7 @@ impl Vault {
         self.data.deleted = deleted_entries;
         self.data.deleted_profiles = deleted_profiles;
         self.dirty = true;
+        self.synced = true;
     }
 
     pub fn mark_used(&mut self, id: Uuid) -> Result<()> {
@@ -483,11 +498,15 @@ impl Vault {
 
         if let Some(old) = &existing {
             self.write_backup(old, self.header.revision)?;
+            if self.synced {
+                self.write_sync_backup(old)?;
+            }
         }
         atomic_write(&self.path, &file_bytes)?;
 
         self.header = header;
         self.dirty = false;
+        self.synced = false;
         self.prune_backups()?;
         Ok(())
     }
@@ -501,20 +520,41 @@ impl Vault {
         atomic_write(&dir.join(backup_name(revision)), bytes)
     }
 
+    /// Keeps `bytes` (the file a synced save is about to replace) as today's
+    /// "before sync" copy, unless today already has one: the day's first copy
+    /// is the one from before anything was merged in.
+    fn write_sync_backup(&self, bytes: &[u8]) -> Result<()> {
+        if self.backup_count == 0 {
+            return Ok(());
+        }
+        let dir = self.backup_dir();
+        fs::create_dir_all(&dir)?;
+        let today = dir.join(sync_backup_name(Utc::now()));
+        if !today.exists() {
+            atomic_write(&today, bytes)?;
+        }
+        Ok(())
+    }
+
     fn prune_backups(&self) -> Result<()> {
         let dir = self.backup_dir();
         if !dir.is_dir() {
             return Ok(());
         }
-        let mut backups: Vec<PathBuf> = fs::read_dir(&dir)?
+        let files: Vec<PathBuf> = fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| is_backup_name(p))
             .collect();
-        // Zero-padded revision numbers sort chronologically.
-        backups.sort();
-        let excess = backups.len().saturating_sub(self.backup_count);
-        for old in &backups[..excess] {
-            fs::remove_file(old)?;
+        // Zero-padded revision numbers and ISO dates both sort chronologically.
+        for (is_kind, keep) in [
+            (is_backup_name as fn(&Path) -> bool, self.backup_count),
+            (is_sync_backup_name, SYNC_BACKUP_COUNT),
+        ] {
+            let mut backups: Vec<&PathBuf> = files.iter().filter(|p| is_kind(p)).collect();
+            backups.sort();
+            let excess = backups.len().saturating_sub(keep);
+            for old in &backups[..excess] {
+                fs::remove_file(old)?;
+            }
         }
         Ok(())
     }
@@ -607,6 +647,16 @@ fn is_backup_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("rev") && n.ends_with(".hide"))
+}
+
+fn sync_backup_name(day: DateTime<Utc>) -> String {
+    format!("before-sync-{}.hide", day.format("%Y-%m-%d"))
+}
+
+fn is_sync_backup_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("before-sync-") && n.ends_with(".hide"))
 }
 
 /// Exclusive OS lock on a separate lock file, released when dropped. A separate

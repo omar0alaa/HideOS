@@ -313,8 +313,8 @@ mod mobile {
     use zeroize::Zeroizing;
 
     use super::{
-        BioError, BiometricCipher, INVALIDATED, open_with, read_blob, remove_blob, vault_path,
-        wrap, write_blob,
+        BioError, BiometricCipher, INVALIDATED, VALID_FOR, open_with, read_blob, remove_blob,
+        vault_path, wrap, write_blob,
     };
     use crate::{
         AppState, blocking,
@@ -432,6 +432,15 @@ mod mobile {
         let vault_key = state.with_vault(|v| Ok(v.vault_key_bytes()))?;
         blocking(move || {
             let state = app.state::<AppState>();
+            // The 14 days count from the last password unlock, not from now.
+            let last_password = crate::pin::password_last_used(&app, &vault_key);
+            let since = crate::pin::quick_unlock_start(last_password, VALID_FOR, Utc::now())
+                .ok_or_else(|| {
+                    CommandError::Invalid(
+                        "Unlock with your master password once, then turn on fingerprint unlock."
+                            .into(),
+                    )
+                })?;
             let blob = wrap(
                 &cipher(
                     &app,
@@ -440,7 +449,7 @@ mod mobile {
                 ),
                 &vault_key,
                 &vault_path(&state),
-                Utc::now(),
+                since,
             )?;
             write_blob(&state, &blob)?;
             // Only one quick-unlock method at a time.

@@ -1,5 +1,5 @@
 //! Small Win32 helpers: a current-user-only security descriptor for the pipe,
-//! and the path of the process on the other end of a pipe.
+//! who owns a pipe, and the path of the process on the other end of one.
 
 #![allow(dead_code)] // Parts are only used with the `server` feature.
 
@@ -10,9 +10,9 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
+            GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
         },
-        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::{
         Pipes::GetNamedPipeClientProcessId,
@@ -55,8 +55,15 @@ pub fn current_user_sid() -> io::Result<String> {
             return Err(last_error());
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        sid_string(user.User.Sid)
+    }
+}
+
+/// `sid` in its string form. `sid` must point to a valid SID.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+    unsafe {
         let mut sid_str = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid_str) == 0 {
+        if ConvertSidToStringSidW(sid, &mut sid_str) == 0 {
             return Err(last_error());
         }
         let mut n = 0;
@@ -69,6 +76,38 @@ pub fn current_user_sid() -> io::Result<String> {
     }
 }
 
+/// Whether the pipe behind `handle` was created by the user running this
+/// process. A client checks this before sending anything: the pipe's name is
+/// predictable, so another account could create it first while the app isn't
+/// running and collect what the CLI or the browser helper sends.
+pub fn owned_by_current_user(handle: HANDLE) -> io::Result<bool> {
+    unsafe {
+        let mut owner: PSID = ptr::null_mut();
+        let mut descriptor = ptr::null_mut();
+        let status = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // `owner` points into `descriptor`, so read it before freeing.
+        let owner = if owner.is_null() {
+            Ok(String::new())
+        } else {
+            sid_string(owner)
+        };
+        LocalFree(descriptor);
+        Ok(owner? == current_user_sid()?)
+    }
+}
+
 /// A security descriptor granting access only to the current user and SYSTEM.
 pub struct SecurityDescriptor(*mut c_void);
 
@@ -77,7 +116,11 @@ unsafe impl Send for SecurityDescriptor {}
 
 impl SecurityDescriptor {
     pub fn current_user_only() -> io::Result<Self> {
-        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?);
+        // The owner is set explicitly: an elevated process would otherwise
+        // create objects owned by the Administrators group, and clients only
+        // trust a pipe their own user owns (`owned_by_current_user`).
+        let sid = current_user_sid()?;
+        let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
         let mut sd = ptr::null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

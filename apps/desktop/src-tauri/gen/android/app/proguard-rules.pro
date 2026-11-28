@@ -24,3 +24,12 @@
 -keep class com.hideos.app.autofill.VaultBridge {
     native <methods>;
 }
+
+# QR scanner (tauri-plugin-barcode-scanner): ML Kit finds its components by
+# class name at runtime (MlKitComponentDiscoveryService), which R8 can't see.
+# Without these, InputImage.fromMediaImage crashes on the first camera frame.
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_** { *; }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+-keep class com.google.android.datatransport.** { *; }
+-keep class app.tauri.barcodescanner.** { *; }

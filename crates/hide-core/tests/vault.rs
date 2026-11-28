@@ -329,6 +329,52 @@ fn backups_are_kept_pruned_and_openable() {
 }
 
 #[test]
+fn a_synced_save_keeps_the_file_from_before_it() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.set_backup_count(2);
+    vault.add(Entry::note("keep me", "x")).unwrap();
+    vault.save().unwrap();
+    let before_sync = |vault: &Vault| -> Vec<_> {
+        let mut found: Vec<_> = fs::read_dir(vault.backup_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("before-sync-")
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert!(before_sync(&vault).is_empty(), "ordinary saves keep none");
+
+    // The other device deleted everything.
+    let mut wiped = vault.replica();
+    wiped.entries.clear();
+    vault.apply_replica(wiped);
+    vault.save().unwrap();
+    assert!(vault.entries().is_empty());
+    let kept = before_sync(&vault);
+    assert_eq!(kept.len(), 1);
+
+    // More saves and syncs the same day push out the rolling backups, but
+    // not that copy, and don't replace it with a later state.
+    for i in 0..5 {
+        vault.add(Entry::note(format!("later {i}"), "x")).unwrap();
+        vault.save().unwrap();
+        let mut again = vault.replica();
+        again.entries.clear();
+        vault.apply_replica(again);
+        vault.save().unwrap();
+    }
+    assert_eq!(before_sync(&vault), kept);
+    let restored = Vault::open(&kept[0], PW).unwrap();
+    assert_eq!(restored.entries().len(), 1);
+    assert_eq!(restored.entries()[0].title, "keep me");
+}
+
+#[test]
 fn backups_can_be_disabled() {
     let (_dir, path) = setup();
     let mut vault = Vault::create(&path, PW, cheap()).unwrap();

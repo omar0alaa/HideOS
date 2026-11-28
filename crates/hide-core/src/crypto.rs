@@ -60,11 +60,13 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    /// Upper bounds accepted when opening a vault, so a crafted header can't make
-    /// us allocate unbounded memory or spin forever.
-    pub const MAX_MEMORY_KIB: u32 = 4 * 1024 * 1024;
-    pub const MAX_ITERATIONS: u32 = 100;
-    pub const MAX_PARALLELISM: u32 = 64;
+    /// Upper bounds accepted when opening a vault, so a crafted header (say, a
+    /// backup file offered for import) can't make us allocate gigabytes or spin
+    /// for minutes on every password try. Well above the defaults, which are
+    /// the only values HideOS itself writes, and within reach of a phone.
+    pub const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+    pub const MAX_ITERATIONS: u32 = 16;
+    pub const MAX_PARALLELISM: u32 = 16;
 
     pub fn new(memory_kib: u32, iterations: u32, parallelism: u32) -> Result<Self> {
         let params = Self {
