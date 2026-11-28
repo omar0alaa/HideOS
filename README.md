@@ -158,6 +158,60 @@ Credentials that come in parts are checked with the entry's companion field when
 
 `hide env --profile p` prints variables as dotenv, PowerShell or JSON when a tool can't be wrapped in `hide run`.
 
+`hide passwd` gives the vault a new key, re-encrypts the backups next to the vault, and turns off PIN, Windows Hello and fingerprint unlock until you set them up again.
+
+### Trash and backups
+
+`hide rm` moves an entry to the Trash. It stays there for 30 days on this device. Entries removed by a sync land there too.
+
+```bash
+hide rm "Old key"
+hide trash                      # lists what's in the Trash
+hide trash restore "Old key"
+hide trash empty
+```
+
+The vault also keeps copies of itself next to the vault file: the last 10 saves, plus one "before sync" copy per day for 30 days.
+
+```bash
+hide backups                    # lists the copies
+hide backups restore <file>     # brings back what's missing
+hide backups restore <file> --replace   # goes back to that copy
+```
+
+`<file>` is the copy's file name, as `hide backups` shows it. Without `--replace`, only entries the vault no longer has come back. Either way, the current vault is kept as a backup first.
+
+### Recovery code
+
+A recovery code can replace a forgotten master password.
+
+```bash
+hide recovery new       # prints a 30-character code
+hide recovery use       # asks for the code and a new password
+```
+
+The code is 150 random bits. Anyone with it and the vault files can get in, so keep it on paper, away from the PC. `hide recovery show`, `off` and `status` do what they say.
+
+### Key file
+
+A key file makes the vault need that file as well as the master password.
+
+```bash
+hide keyfile new vault.key
+hide list --key-file vault.key
+```
+
+Instead of `--key-file` you can set `HIDE_KEY_FILE`. If you lose the file, only a recovery code opens the vault. `hide keyfile status` shows whether the vault needs one, and `hide keyfile remove` stops requiring it.
+
+### Encrypting files
+
+`hide encrypt` turns a file or folder into one file with its own password, separate from your master password. The result shows no name, type or contents and can't be told apart from random data. It uses Argon2id and XChaCha20-Poly1305 in 64 KiB chunks, and the size is rounded up. The original is left untouched.
+
+```bash
+hide encrypt "Tax documents"
+hide decrypt <file> -o restored      # -o is the folder to put the result in
+```
+
 ## Desktop app
 
 ```bash
@@ -180,7 +234,8 @@ Running `pnpm --dir apps/desktop dev` in a regular browser loads a mock backend 
 6-digit PIN, or Windows Hello. Turning one on turns the other off. The PIN works for 3 days after
 you last entered your master password; after that the app asks for the password once, and the PIN
 works again. Five wrong PINs in a row remove the PIN, so the master password is needed. PINs like
-`111111` or `123456` are turned down.
+`111111` or `123456` are turned down. On a PC with a security chip (TPM), the chip limits how fast
+PINs can be tried.
 
 A 6-digit PIN is only a million guesses, so it never protects the vault key on its own. The vault
 key is sealed under Argon2id(device secret ‖ PIN), where the device secret is 32 random bytes
@@ -217,6 +272,55 @@ and five for dark. The choice applies instantly to every window, including the q
 and is remembered between runs. Every preset is checked against WCAG contrast ratios, so body text
 stays readable.
 
+### More kinds of entries
+
+Beside logins, API keys, tokens, 2FA codes and notes, you can store payment cards, identities (name
+and address), SSH keys, passkeys and file keys. Any entry can hold attachments: up to 1 MiB each, 10
+per entry and 25 MiB per vault.
+
+### Trash and restoring a backup
+
+Deleting an entry moves it to the Trash, where it stays for 30 days. Entries removed by a sync land
+there too. To use one of the copies the vault keeps of itself, go to
+**Settings → Backup & import → Restore from a backup**.
+
+### Activity
+
+Activity is a log of every time a secret left the vault for a browser, a program or another device,
+plus unlocks and failed tries. It's kept on this device and encrypted. No secret values are recorded.
+
+### Files
+
+Encrypt a file or folder with its own password, or with a key kept in the vault, so there's nothing
+to remember. Decrypt tries the vault's keys first.
+
+### Recovery code and emergency kit
+
+**Settings → Security** sets up a recovery code and prints the emergency kit. If you forget your
+master password, choose **Forgot your master password?** on the unlock screen.
+
+### Key file
+
+**Settings → Security** can also require a key file besides the master password. This is for the PC
+only.
+
+### Auto-type
+
+In quick search, **Ctrl+Shift+Enter** types the selected login into the window you were in. A custom
+field named `autotype` on an entry changes the sequence. It understands `{USERNAME}`, `{PASSWORD}`,
+`{TOTP}`, `{TAB}`, `{ENTER}` and `{DELAY 500}`. It never types into HideOS itself or into a window running as administrator.
+
+### SSH agent
+
+**Settings → Developer → SSH agent** is off by default. When it's on, `ssh` and `git` sign with the
+SSH keys in the vault, and HideOS asks the first time each program uses each key. It listens on
+`\\.\pipe\hideos-ssh-agent`, and also on Windows' default `\\.\pipe\openssh-ssh-agent` when that is
+free. If it isn't free, point your tools at HideOS:
+
+```powershell
+$env:SSH_AUTH_SOCK = '\\.\pipe\hideos-ssh-agent'
+```
+
 ## Browser extension
 
 The HideOS extension (`apps/extension`) fills and saves website logins in Chrome, Opera, Edge and
@@ -235,6 +339,18 @@ as the CLI. Nothing listens on a network port. The design and protocol are in
   using the public suffix list, and never sends passwords to `http:` pages for `https:` logins),
   fill one when you ask, offer to save or update a login after you sign in, and generate passwords.
   Listing, filling and saving need HideOS unlocked.
+- **Which logins are offered:** a login is offered only on the exact host it was saved for. `www.`
+  counts as the same host, and ports must match. To offer a login on every subdomain, set its website
+  to just the domain, for example `example.com`.
+- **Asking first:** the first fill on each site, per browser, asks once in the HideOS window:
+  **Fill once** or **Always allow**.
+- **Passkeys:** sites can save a passkey in HideOS and sign in with it. **Use this device instead**
+  hands the request to the browser.
+- **Cards and identities:** it fills payment cards and identities. A card asks once per site in the
+  app, never fills the PIN, and doesn't fill inside payment frames from another site, such as
+  Stripe's.
+- **2FA and new passwords:** after filling a login it can copy the 2FA code (**Settings → Browser**),
+  it fills one-time-code fields when you click them, and it offers a strong password on sign-up forms.
 - **Registration:** at every start, and from **Settings → Browser → Repair**, the app writes the
   native host manifests to `%LOCALAPPDATA%\HideOS\native-messaging` and points the browsers'
   per-user registry keys at them. **Allow the browser extension** in the same tab turns it all off.
@@ -264,6 +380,16 @@ is the hub; phones connect to it. The design is in [docs/sync.md](docs/sync.md).
 - **Without a phone yet:** `cargo run -p hide-sync --example phone -- <dir> pair "<QR code text>"` acts as
   one, for testing.
 
+A paired device can delete entries by syncing. Those land in the Trash, and a copy from before each
+day's first sync is kept for 30 days.
+
+### Between PCs: a cloud folder
+
+**Settings → Devices → Cloud folder** keeps one encrypted file, `HideOS sync.hide`, in a folder your
+cloud app syncs, such as OneDrive, Google Drive, Dropbox or Syncthing. The file has its own
+passphrase. On the second PC, pick the same folder and enter the passphrase. This is for PCs only;
+the phone keeps syncing with a PC over Wi-Fi.
+
 ## Tests
 
 ```bash
@@ -273,3 +399,5 @@ cargo test --workspace
 ```bash
 pnpm --dir apps/desktop check
 ```
+
+Set `HIDE_DATA_DIR` together with `HIDE_VAULT` to run the app against a test vault without touching your real settings, PIN or pairings.
