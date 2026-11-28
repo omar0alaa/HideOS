@@ -1,27 +1,47 @@
-// The inline HideOS icon in login fields and its dropdown of matching logins.
+// The inline HideOS icon in form fields and its dropdown: matching logins in
+// login fields, "Use a strong password" in sign-up fields, 2FA codes in
+// one-time-code fields, cards in payment forms and identities in address
+// forms.
 //
 // Everything lives in one host element attached to <html> with a *closed*
-// shadow root: the page can't read the logins listed in it, restyle it, or
+// shadow root: the page can't read what's listed in it, restyle it, or
 // reach its buttons to click them programmatically (and clicks must be
 // trusted anyway). The host is a zero-size fixed layer; icons are positioned
 // over the right edge of each field and follow it on scroll and resize.
-// Filling happens only when the user picks a login here.
+// Filling happens only when the user picks something here.
 
-import type { ListValue, Reply } from "../shared/messages";
+import type { CardListValue, IdentityListValue, ListValue, Reply } from "../shared/messages";
 import { logo } from "../shared/logo";
-import type { LoginMatch } from "../shared/protocol";
 import { uiIntact } from "./clickguard";
 import { iconFields, type LoginForm } from "./detect";
+import type { CardForm, IdentityForm, OtpField } from "./forms";
+import { brandName } from "./split";
 import { INLINE_CSS } from "./ui-style";
 import { isVisible } from "./visibility";
 
-/** How a pick ended: filled (or no form to fill), or HideOS's error. */
-export type PickResult = { ok: true; filled: boolean } | { ok: false; code: string; message: string };
+/** How a pick ended: filled (or nothing to fill), or HideOS's error. `notice`: say this before closing. */
+export type PickResult = { ok: true; filled: boolean; notice?: string } | { ok: false; code: string; message: string };
+
+/** What a field's icon offers. */
+export type IconTarget =
+  | { kind: "login"; form: LoginForm }
+  /** A sign-up or change-password form's new password. */
+  | { kind: "new_password"; form: LoginForm }
+  | { kind: "otp"; otp: OtpField }
+  | { kind: "card"; form: CardForm }
+  | { kind: "identity"; form: IdentityForm };
 
 export interface InlineCallbacks {
   list(): Promise<Reply<ListValue>>;
   pick(form: LoginForm, id: string): Promise<PickResult>;
   openApp(): void;
+  generate?(form: LoginForm): Promise<PickResult>;
+  totpList?(): Promise<Reply<ListValue>>;
+  totpPick?(otp: OtpField, id: string): Promise<PickResult>;
+  cardList?(): Promise<Reply<CardListValue>>;
+  cardPick?(form: CardForm, id: string): Promise<PickResult>;
+  identityList?(): Promise<Reply<IdentityListValue>>;
+  identityPick?(form: IdentityForm, id: string): Promise<PickResult>;
   /** Tests turn this off; jsdom events are never trusted. */
   requireTrusted?: boolean;
 }
@@ -51,16 +71,42 @@ const ICON = 18;
 const MIN_FIELD_WIDTH = 90;
 /** A fill that takes longer than this is probably waiting for approval in HideOS. */
 const APPROVAL_HINT_MS = 700;
+/** How long a notice ("2FA code copied") stays. */
+const NOTICE_MS = 2500;
 
 interface IconEntry {
   button: HTMLButtonElement;
-  form: LoginForm;
+  target: IconTarget;
+  /** Sits just right of the field (the last box of a split code field). */
+  outside: boolean;
 }
 
-export function errorText(reply: Extract<Reply<unknown>, { ok: false }>): { text: string; openApp: boolean } {
+/** One row of the dropdown. */
+interface MenuItem {
+  id: string;
+  title: string;
+  sub: string;
+  avatar: string;
+  needsApproval?: boolean;
+}
+
+type Loaded = { ok: true; items: MenuItem[]; empty: string } | { ok: false; reply: Extract<Reply<unknown>, { ok: false }> };
+
+/** What the dropdown does for one kind of field. */
+interface MenuSpec {
+  /** "login", "card", …: for messages. */
+  noun: string;
+  loading: string;
+  load(): Promise<Loaded>;
+  pick(id: string): Promise<PickResult>;
+  /** Shown while HideOS may be asking the user; null where it never asks. */
+  waiting: string | null;
+}
+
+export function errorText(reply: Extract<Reply<unknown>, { ok: false }>, noun = "login"): { text: string; openApp: boolean } {
   switch (reply.error.code) {
     case "locked":
-      return { text: "HideOS is locked. Unlock it to fill this login.", openApp: true };
+      return { text: `HideOS is locked. Unlock it to fill this ${noun}.`, openApp: true };
     case "unpaired":
       return { text: "This browser isn't paired with HideOS yet. Click the HideOS button in the toolbar to pair it.", openApp: false };
     case "disabled":
@@ -70,12 +116,12 @@ export function errorText(reply: Extract<Reply<unknown>, { ok: false }>): { text
         ? { text: "The HideOS browser helper isn't set up. In HideOS, open Settings, Browser, Repair.", openApp: false }
         : { text: "HideOS isn't running. Start it, then try again.", openApp: false };
     default:
-      return { text: `Couldn't get logins from HideOS (${reply.error.message}).`, openApp: false };
+      return { text: `Couldn't get ${noun === "2FA code" ? "2FA codes" : `${noun}s`} from HideOS (${reply.error.message}).`, openApp: false };
   }
 }
 
-/** What the menu says when a picked login wasn't filled. */
-export function pickErrorText(code: string, message: string): { text: string; openApp: boolean } {
+/** What the menu says when a pick wasn't filled. */
+export function pickErrorText(code: string, message: string, noun = "login"): { text: string; openApp: boolean } {
   switch (code) {
     case "denied":
       return { text: "Filling was denied in HideOS.", openApp: false };
@@ -85,18 +131,20 @@ export function pickErrorText(code: string, message: string): { text: string; op
     case "unpaired":
     case "disabled":
     case "app_not_running":
-      return errorText({ ok: false, error: { code, message }, status: { kind: "checking" } });
+      return errorText({ ok: false, error: { code, message }, status: { kind: "checking" } }, noun);
     default:
-      return { text: `Couldn't fill this login (${message}).`, openApp: false };
+      return { text: `Couldn't fill this ${noun} (${message}).`, openApp: false };
   }
 }
+
+const initial = (s: string) => (s || "?").trim().charAt(0).toUpperCase() || "?";
 
 export class InlineUi {
   private host: HTMLElement | null = null;
   private root: ShadowRoot | null = null;
   private layer: HTMLDivElement | null = null;
   private readonly icons = new Map<HTMLInputElement, IconEntry>();
-  private menu: { el: HTMLDivElement; field: HTMLInputElement; form: LoginForm } | null = null;
+  private menu: { el: HTMLDivElement; field: HTMLInputElement } | null = null;
   private frame = 0;
   private interval: ReturnType<typeof setInterval> | null = null;
   private readonly resizeObserver: ResizeObserver | null;
@@ -122,22 +170,27 @@ export class InlineUi {
     return this.host;
   }
 
+  /** Icons for login forms only. */
   setForms(forms: LoginForm[]): void {
-    const wanted = new Map<HTMLInputElement, LoginForm>();
-    for (const form of forms) for (const field of iconFields(form)) wanted.set(field, form);
+    this.setTargets(loginTargets(forms));
+  }
 
+  /** Puts an icon in each field of `targets` and removes the others. */
+  setTargets(targets: Map<HTMLInputElement, IconTarget>): void {
     for (const [field, entry] of this.icons) {
-      if (!wanted.has(field)) {
+      if (!targets.has(field)) {
         entry.button.remove();
         this.resizeObserver?.unobserve(field);
         this.icons.delete(field);
         if (this.menu?.field === field) this.closeMenu();
       }
     }
-    for (const [field, form] of wanted) {
+    for (const [field, target] of targets) {
+      const outside = target.kind === "otp" && target.otp.boxes.length > 1;
       const existing = this.icons.get(field);
       if (existing) {
-        existing.form = form;
+        existing.target = target;
+        existing.outside = outside;
         continue;
       }
       this.ensureHost();
@@ -157,10 +210,10 @@ export class InlineUi {
         const entry = this.icons.get(field);
         if (!entry || !this.uiIntact(button)) return;
         if (this.menu?.field === field) this.closeMenu();
-        else void this.openMenu(field, entry.form);
+        else void this.openMenu(field, entry.target);
       });
       this.layer!.append(button);
-      this.icons.set(field, { button, form });
+      this.icons.set(field, { button, target, outside });
       this.resizeObserver?.observe(field);
     }
 
@@ -192,59 +245,161 @@ export class InlineUi {
     this.layer = null;
   }
 
-  /** Opens the dropdown for a field (also used by tests). */
-  async openMenu(field: HTMLInputElement, form: LoginForm): Promise<void> {
-    this.closeMenu();
-    this.ensureHost();
-    const el = this.doc.createElement("div");
-    el.className = "menu";
-    el.setAttribute("role", "listbox");
-    const head = this.doc.createElement("div");
-    head.className = "head";
-    head.append(logo(this.doc, 16, "gm"), "HideOS");
-    el.append(head);
-    const msg = this.message("Looking for logins…");
-    el.append(msg);
-    this.layer!.append(el);
-    this.menu = { el, field, form };
+  /** What the dropdown lists and does for a target. */
+  private spec(target: IconTarget): MenuSpec {
+    const cb = this.cb;
+    const unsupported = (noun: string): MenuSpec => ({
+      noun,
+      loading: "",
+      load: async () => ({ ok: true, items: [], empty: "Update HideOS to fill this from the browser." }),
+      pick: async () => ({ ok: false, code: "invalid", message: "not supported" }),
+      waiting: null,
+    });
+    switch (target.kind) {
+      case "login":
+        return {
+          noun: "login",
+          loading: "Looking for logins…",
+          load: async () => {
+            const reply = await cb.list();
+            if (!reply.ok) return { ok: false, reply };
+            return {
+              ok: true,
+              empty: `No saved logins for ${reply.value.host || "this site"}.`,
+              items: reply.value.logins.map((l) => ({
+                id: l.id,
+                title: l.title || reply.value.host,
+                sub: l.username || "(no username)",
+                avatar: initial(l.title || l.username),
+                needsApproval: l.needsApproval === true,
+              })),
+            };
+          },
+          pick: (id) => cb.pick(target.form, id),
+          waiting: "Approve in HideOS. It's asking whether this browser may fill this login.",
+        };
+      case "new_password": {
+        const generate = cb.generate;
+        if (!generate) return unsupported("password");
+        return {
+          noun: "password",
+          loading: "",
+          load: async () => ({
+            ok: true,
+            empty: "",
+            items: [{ id: "generate", title: "Use a strong password", sub: "HideOS makes one and fills it in", avatar: "*" }],
+          }),
+          pick: () => generate(target.form),
+          waiting: null,
+        };
+      }
+      case "otp": {
+        const { totpList, totpPick } = cb;
+        if (!totpList || !totpPick) return unsupported("2FA code");
+        return {
+          noun: "2FA code",
+          loading: "Looking for 2FA codes…",
+          load: async () => {
+            const reply = await totpList();
+            if (!reply.ok) return { ok: false, reply };
+            return {
+              ok: true,
+              empty: `No saved 2FA codes for ${reply.value.host || "this site"}.`,
+              items: reply.value.logins.map((l) => ({
+                id: l.id,
+                title: `2FA code for ${l.title || reply.value.host}`,
+                sub: l.username || "(no username)",
+                avatar: initial(l.title || l.username),
+                needsApproval: l.needsApproval === true,
+              })),
+            };
+          },
+          pick: (id) => totpPick(target.otp, id),
+          waiting: "Approve in HideOS. It's asking whether this browser may fill this 2FA code.",
+        };
+      }
+      case "card": {
+        const { cardList, cardPick } = cb;
+        if (!cardList || !cardPick) return unsupported("card");
+        return {
+          noun: "card",
+          loading: "Looking for cards…",
+          load: async () => {
+            const reply = await cardList();
+            if (!reply.ok) return { ok: false, reply };
+            return {
+              ok: true,
+              empty: "No cards in HideOS yet.",
+              // Brand, last 4 digits and holder: nothing else until one is picked.
+              items: reply.value.cards.map((c) => ({
+                id: c.id,
+                title: `${brandName(c.brand)} •••• ${c.last4}`,
+                sub: c.holder || "(no name on card)",
+                avatar: initial(brandName(c.brand)),
+                needsApproval: c.needsApproval === true,
+              })),
+            };
+          },
+          pick: (id) => cardPick(target.form, id),
+          waiting: "Approve in HideOS. It's asking whether this browser may fill this card.",
+        };
+      }
+      case "identity": {
+        const { identityList, identityPick } = cb;
+        if (!identityList || !identityPick) return unsupported("identity");
+        return {
+          noun: "identity",
+          loading: "Looking for identities…",
+          load: async () => {
+            const reply = await identityList();
+            if (!reply.ok) return { ok: false, reply };
+            return {
+              ok: true,
+              empty: "No identities in HideOS yet.",
+              items: reply.value.identities.map((i) => ({ id: i.id, title: i.label, sub: "Identity", avatar: initial(i.label) })),
+            };
+          },
+          pick: (id) => identityPick(target.form, id),
+          waiting: null,
+        };
+      }
+    }
+  }
+
+  /** Opens the dropdown for a field (also used by tests, with a login form or a target). */
+  async openMenu(field: HTMLInputElement, target: LoginForm | IconTarget): Promise<void> {
+    const t: IconTarget = "kind" in target ? target : { kind: "login", form: target };
+    const spec = this.spec(t);
+    const el = this.newMenu(field);
+    const msg = spec.loading ? this.message(spec.loading) : null;
+    if (msg) el.append(msg);
     this.position();
 
-    const reply = await this.cb.list();
+    const loaded = await spec.load();
     if (this.menu?.el !== el) return; // closed or replaced meanwhile
-    msg.remove();
-    if (!reply.ok) {
-      const { text, openApp } = errorText(reply);
-      const m = this.message(text);
-      if (openApp) {
-        const b = this.button("Open HideOS", "btn primary");
-        b.addEventListener("click", (e) => {
-          if (!this.trusted(e)) return;
-          this.cb.openApp();
-          this.closeMenu();
-        });
-        m.append(this.doc.createElement("br"), b);
-      }
-      el.append(m);
-    } else if (reply.value.logins.length === 0) {
-      el.append(this.message(`No saved logins for ${reply.value.host || "this site"}.`));
+    msg?.remove();
+    if (!loaded.ok) {
+      el.append(this.withOpenApp(errorText(loaded.reply, spec.noun)));
+    } else if (loaded.items.length === 0) {
+      el.append(this.message(loaded.empty));
     } else {
-      for (const login of reply.value.logins) {
+      for (const entry of loaded.items) {
         const item = this.doc.createElement("button");
         item.type = "button";
         item.className = "item";
         item.setAttribute("role", "option");
         const avatar = this.doc.createElement("span");
         avatar.className = "avatar";
-        avatar.textContent = (login.title || login.username || "?").trim().charAt(0).toUpperCase();
+        avatar.textContent = entry.avatar;
         const lines = this.doc.createElement("span");
         lines.className = "lines";
         const title = this.doc.createElement("span");
         title.className = "title";
-        title.textContent = login.title || reply.value.host;
-        const user = this.doc.createElement("span");
-        user.className = "user";
-        user.textContent = login.username || "(no username)";
-        lines.append(title, user);
+        title.textContent = entry.title;
+        const sub = this.doc.createElement("span");
+        sub.className = "user";
+        sub.textContent = entry.sub;
+        lines.append(title, sub);
         item.append(avatar, lines);
         item.addEventListener("mousedown", (e) => e.preventDefault());
         item.addEventListener("click", (e) => {
@@ -254,8 +409,7 @@ export class InlineUi {
             this.closeMenu();
             return;
           }
-          const current = this.menu;
-          if (current?.el === el) void this.pick(current, login);
+          if (this.menu?.el === el) void this.pick(el, spec, entry);
         });
         el.append(item);
       }
@@ -264,28 +418,60 @@ export class InlineUi {
   }
 
   /**
-   * Fills the picked login. The menu stays open until HideOS answers: a first
+   * Fills the picked entry. The menu stays open until HideOS answers: a first
    * fill on a site waits for the user to approve it in the app, which the
    * menu says (right away when the list said so, else after a moment).
    */
-  private async pick(menu: { el: HTMLDivElement; form: LoginForm }, login: LoginMatch): Promise<void> {
-    const { el } = menu;
+  private async pick(el: HTMLDivElement, spec: MenuSpec, item: MenuItem): Promise<void> {
     let waiting = false;
     const showWaiting = () => {
-      if (waiting || this.menu?.el !== el) return;
+      if (waiting || !spec.waiting || this.menu?.el !== el) return;
       waiting = true;
-      this.replaceBody(el, this.message("Approve in HideOS. It's asking whether this browser may fill this login."));
+      this.replaceBody(el, this.message(spec.waiting));
     };
-    if (login.needsApproval) showWaiting();
+    if (item.needsApproval) showWaiting();
     const timer = setTimeout(showWaiting, APPROVAL_HINT_MS);
-    const result = await this.cb.pick(menu.form, login.id);
+    const result = await spec.pick(item.id);
     clearTimeout(timer);
     if (this.menu?.el !== el) return; // closed meanwhile
     if (result.ok) {
-      this.closeMenu();
+      if (result.notice) this.showNotice(el, result.notice);
+      else this.closeMenu();
       return;
     }
-    const { text, openApp } = pickErrorText(result.code, result.message);
+    this.replaceBody(el, this.withOpenApp(pickErrorText(result.code, result.message, spec.noun)));
+  }
+
+  /** Says something by a field for a moment, e.g. "2FA code copied" after a popup fill. */
+  flash(field: HTMLInputElement, text: string): void {
+    this.showNotice(this.newMenu(field), text);
+  }
+
+  private showNotice(el: HTMLDivElement, text: string): void {
+    const m = this.message(text);
+    m.classList.add("notice");
+    this.replaceBody(el, m);
+    setTimeout(() => {
+      if (this.menu?.el === el) this.closeMenu();
+    }, NOTICE_MS);
+  }
+
+  private newMenu(field: HTMLInputElement): HTMLDivElement {
+    this.closeMenu();
+    this.ensureHost();
+    const el = this.doc.createElement("div");
+    el.className = "menu";
+    el.setAttribute("role", "listbox");
+    const head = this.doc.createElement("div");
+    head.className = "head";
+    head.append(logo(this.doc, 16, "gm"), "HideOS");
+    el.append(head);
+    this.layer!.append(el);
+    this.menu = { el, field };
+    return el;
+  }
+
+  private withOpenApp({ text, openApp }: { text: string; openApp: boolean }): HTMLDivElement {
     const m = this.message(text);
     if (openApp) {
       const b = this.button("Open HideOS", "btn primary");
@@ -296,7 +482,7 @@ export class InlineUi {
       });
       m.append(this.doc.createElement("br"), b);
     }
-    this.replaceBody(el, m);
+    return m;
   }
 
   /** Keeps the menu's header, replacing the rest with `content`. */
@@ -387,20 +573,26 @@ export class InlineUi {
     if (this.host?.isConnected && this.host.nextElementSibling) this.doc.documentElement.append(this.host);
     const vw = this.win.innerWidth;
     const vh = this.win.innerHeight;
-    for (const [field, { button }] of this.icons) {
+    const size = ICON + 4;
+    for (const [field, { button, outside }] of this.icons) {
       const r = field.getBoundingClientRect();
-      const show = isVisible(field) && r.width >= MIN_FIELD_WIDTH && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      const wide = outside || r.width >= MIN_FIELD_WIDTH;
+      const left = outside ? r.right + 6 : 0;
+      const show = isVisible(field) && wide && r.bottom > 0 && r.top < vh && r.right > 0 && (outside ? left + size < vw : r.left < vw);
       if (!show) {
         button.style.display = "none";
         continue;
       }
-      const style = this.win.getComputedStyle(field);
-      const padRight = Number.parseFloat(style.paddingRight) || 0;
-      // If the page reserved room on the right (its own eye icon), sit left of it.
-      const inset = padRight > 24 ? padRight + 2 : 6;
-      const size = ICON + 4;
       button.style.display = "grid";
-      button.style.left = `${Math.round(r.right - inset - size)}px`;
+      if (outside) {
+        button.style.left = `${Math.round(left)}px`;
+      } else {
+        const style = this.win.getComputedStyle(field);
+        const padRight = Number.parseFloat(style.paddingRight) || 0;
+        // If the page reserved room on the right (its own eye icon), sit left of it.
+        const inset = padRight > 24 ? padRight + 2 : 6;
+        button.style.left = `${Math.round(r.right - inset - size)}px`;
+      }
       button.style.top = `${Math.round(r.top + (r.height - size) / 2)}px`;
     }
     if (this.menu) {
@@ -415,4 +607,11 @@ export class InlineUi {
       this.menu.el.style.width = `${Math.round(width)}px`;
     }
   }
+}
+
+/** Login icons: username and password fields of login forms. */
+export function loginTargets(forms: LoginForm[]): Map<HTMLInputElement, IconTarget> {
+  const targets = new Map<HTMLInputElement, IconTarget>();
+  for (const form of forms) for (const field of iconFields(form)) targets.set(field, { kind: "login", form });
+  return targets;
 }

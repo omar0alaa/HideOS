@@ -3,9 +3,9 @@
 // are registered synchronously at top level so the browser can wake us for them.
 
 import { browserName, ext, restrictStorage } from "../shared/api";
-import type { ContentMessage, FillValue, ListValue, PopupMessage, Reply, Status, TabMessage } from "../shared/messages";
+import type { CardListValue, ContentMessage, FillValue, IdentityListValue, ListValue, PopupMessage, Reply, Status, TabMessage } from "../shared/messages";
 import { NATIVE_HOST, toWireError } from "../shared/protocol";
-import { displayHost, isWebUrl, originOf, sameOrigin } from "../shared/url";
+import { displayHost, isWebUrl, originOf, parseWebUrl, sameOrigin } from "../shared/url";
 import { Controller, type KeyValueStore } from "./controller";
 import { FrameRegistry } from "./frames";
 import { NativeClient, type PortLike } from "./native";
@@ -67,6 +67,18 @@ async function sendToFrame(tabId: number, frameId: number, message: TabMessage):
   }
 }
 
+const isHttps = (url: string | undefined) => parseWebUrl(url)?.protocol === "https:";
+
+/**
+ * Fills a login, asking the app to copy its 2FA code to the clipboard (the
+ * code never comes here), and remembers it for the tab's 2FA code menu.
+ */
+async function fillLogin(tabId: number, url: string, id: string): Promise<{ username: string; password: string; totpCopied: boolean }> {
+  const { username, password, totpCopied } = await controller.call({ type: "fill", url, id, copyTotp: true });
+  controller.noteFilled(tabId, url, id);
+  return { username, password, totpCopied: totpCopied === true };
+}
+
 /** The fill rule, from the browser's own sender info: same origin as the tab, http(s) only. */
 function allowedFrame(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & { tab: chrome.tabs.Tab & { id: number; url: string } } {
   const tab = sender.tab;
@@ -96,8 +108,62 @@ async function onContent(msg: ContentMessage, sender: chrome.runtime.MessageSend
       // The user picked a login in the inline dropdown of this frame.
       if (typeof msg.id !== "string") return invalid("Missing id.");
       try {
-        const { username, password } = await controller.call({ type: "fill", url, id: msg.id });
-        return ok<FillValue>({ username, password });
+        const { username, password, totpCopied } = await fillLogin(tabId, url, msg.id);
+        return ok<FillValue>({ username, password, totpCopied });
+      } catch (e) {
+        return fail(e);
+      }
+    case "features":
+      return controller.features();
+    case "generate":
+      // "Use a strong password" in a sign-up form of this frame.
+      try {
+        return ok(await controller.call({ type: "generate", length: 20 }));
+      } catch (e) {
+        return fail(e);
+      }
+    case "totp_list":
+      try {
+        const { logins } = await controller.call({ type: "list", url });
+        const first = controller.filledLogin(tabId, url);
+        // The login just filled in this tab first: its code is the one wanted.
+        const withCodes = logins.filter((l) => l.hasTotp).sort((a, b) => Number(b.id === first) - Number(a.id === first));
+        return ok<ListValue>({ logins: withCodes, host: displayHost(url) });
+      } catch (e) {
+        return fail(e);
+      }
+    case "totp_fill":
+      if (typeof msg.id !== "string") return invalid("Missing id.");
+      try {
+        return ok(await controller.call({ type: "totp", url, id: msg.id }));
+      } catch (e) {
+        return fail(e);
+      }
+    case "card_list":
+    case "card_fill":
+      // Cards only on https pages, from an https frame.
+      if (!isHttps(url) || !isHttps(sender.url)) return invalid("Cards are only filled on https pages.");
+      try {
+        if (msg.type === "card_list") {
+          const { cards } = await controller.call({ type: "card_list", url });
+          return ok<CardListValue>({ cards, host: displayHost(url) });
+        }
+        if (typeof msg.id !== "string") return invalid("Missing id.");
+        return ok(await controller.call({ type: "card_fill", url, id: msg.id }));
+      } catch (e) {
+        return fail(e);
+      }
+    case "identity_list":
+      try {
+        const { identities } = await controller.call({ type: "identity_list", url });
+        return ok<IdentityListValue>({ identities, host: displayHost(url) });
+      } catch (e) {
+        return fail(e);
+      }
+    case "identity_fill":
+      if (typeof msg.id !== "string") return invalid("Missing id.");
+      try {
+        return ok(await controller.call({ type: "identity_fill", url, id: msg.id }));
       } catch (e) {
         return fail(e);
       }
@@ -171,7 +237,8 @@ async function tabUrl(tabId: number): Promise<string | null> {
 
 /** Sends credentials to one frame: the best same-origin login frame, else the top frame. */
 async function deliver(tabId: number, url: string, creds: FillValue): Promise<boolean> {
-  const message: TabMessage = { type: "do_fill", ...creds, origin: originOf(url) ?? "" };
+  const message: TabMessage = { type: "do_fill", username: creds.username, password: creds.password, origin: originOf(url) ?? "" };
+  if (creds.totpCopied) message.notice = "2FA code copied";
   const order = frames.candidates(tabId, url);
   if (!order.includes(0)) order.push(0);
   let topAnswered = false;
@@ -222,8 +289,8 @@ async function onPopup(msg: PopupMessage): Promise<unknown> {
       const url = await tabUrl(msg.tabId);
       if (!url) return invalid("HideOS works on http and https pages.");
       try {
-        const creds = await controller.call({ type: "fill", url, id: msg.id });
-        return ok({ filled: await deliver(msg.tabId, url, { username: creds.username, password: creds.password }) });
+        const creds = await fillLogin(msg.tabId, url, msg.id);
+        return ok({ filled: await deliver(msg.tabId, url, creds), totpCopied: creds.totpCopied });
       } catch (e) {
         return fail(e);
       }
@@ -270,8 +337,7 @@ async function fillFromShortcut(tab: chrome.tabs.Tab | undefined): Promise<void>
     const { logins } = await controller.call({ type: "list", url });
     const first = logins[0];
     if (!first) return;
-    const creds = await controller.call({ type: "fill", url, id: first.id });
-    await deliver(tab.id, url, { username: creds.username, password: creds.password });
+    await deliver(tab.id, url, await fillLogin(tab.id, url, first.id));
   } catch {
     // Locked, unpaired or not running: open the popup so the user sees why.
     try {

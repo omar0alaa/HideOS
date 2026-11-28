@@ -63,3 +63,33 @@ export function isVisible(el: Element): boolean {
   }
   return true;
 }
+
+/**
+ * The stricter test before a card, an identity or a generated password goes
+ * into a field: visible as above, enabled and editable, and (with layout)
+ * not cut off by an ancestor that hides its overflow, nor placed beyond the
+ * page's scrollable area. A page mustn't be able to collect a card through
+ * fields the user can't see.
+ */
+export function isFillable(el: Element): boolean {
+  if (!isVisible(el)) return false;
+  const f = el as HTMLInputElement;
+  if (f.disabled || f.readOnly) return false;
+  if (!layoutAvailable) return true;
+  const win = el.ownerDocument.defaultView!;
+  const rect = el.getBoundingClientRect();
+  const page = el.ownerDocument.documentElement;
+  const width = Math.max(page.scrollWidth, win.innerWidth);
+  const height = Math.max(page.scrollHeight, win.innerHeight);
+  if (rect.left + win.scrollX >= width || rect.top + win.scrollY >= height) return false;
+  let node = el.parentElement;
+  for (let i = 0; node && node !== page && i < MAX_ANCESTORS; i++, node = node.parentElement) {
+    const s = win.getComputedStyle(node);
+    if (!/hidden|clip/.test(`${s.overflowX} ${s.overflowY}`)) continue;
+    const box = node.getBoundingClientRect();
+    const visibleWidth = Math.min(rect.right, box.right) - Math.max(rect.left, box.left);
+    const visibleHeight = Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top);
+    if (visibleWidth < 4 || visibleHeight < 4) return false;
+  }
+  return true;
+}

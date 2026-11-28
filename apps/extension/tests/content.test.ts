@@ -232,6 +232,17 @@ describe("content script", () => {
     expect(c.bar!.visible).toBe(false);
   });
 
+  it("no card icons on an http page, even when the app fills cards", async () => {
+    loadFixture("card-split.html");
+    replies.features = { totp: true, cards: true, identities: true };
+    const c = start();
+    await flush();
+    await flush();
+    expect(c.scanner.page.cards).toHaveLength(1);
+    expect(sent.some((m) => m.type === "features")).toBe(false);
+    expect(c.ui.hostElement).toBeNull();
+  });
+
   it("our own UI mutations don't trigger rescans", async () => {
     vi.useFakeTimers();
     try {

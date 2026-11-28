@@ -18,6 +18,14 @@ pub(crate) enum Kind {
     BrowserFilled,
     /// The extension saved a new login or a changed password.
     BrowserSaved,
+    /// The extension filled a login's 2FA code into a page.
+    BrowserCodeFilled,
+    /// HideOS copied a login's 2FA code after the extension filled it.
+    BrowserCodeCopied,
+    /// The extension filled a card (`what` the entry, `site` the page).
+    BrowserCardFilled,
+    /// The extension filled an identity.
+    BrowserIdentityFilled,
     /// The user said no to a browser's first fill on a site.
     BrowserDenied,
     /// Nobody answered a browser's first fill on a site.

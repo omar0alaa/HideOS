@@ -329,7 +329,7 @@ fn copy_text(state: State<'_, AppState>, value: String) -> CmdResult<()> {
     copy_and_schedule_clear(&state, value)
 }
 
-fn copy_and_schedule_clear(state: &AppState, value: Zeroizing<String>) -> CmdResult<()> {
+pub(crate) fn copy_and_schedule_clear(state: &AppState, value: Zeroizing<String>) -> CmdResult<()> {
     clipboard::copy_secret(&value)
         .map_err(|e| CommandError::Failed(format!("Couldn't copy: {e}")))?;
     let to_clear = value.clone();
@@ -870,6 +870,8 @@ pub fn run() {
             browser::browser_fill_decision,
             #[cfg(desktop)]
             browser::browser_forget_sites,
+            #[cfg(desktop)]
+            browser::browser_set_copy_totp,
             profiles::list_profiles,
             profiles::save_profile,
             profiles::delete_profile,

@@ -9,7 +9,7 @@
     {
       id: "out",
       label: "Secrets out",
-      kinds: ["browser_filled", "browser_saved", "passkey_created", "passkey_used", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
+      kinds: ["browser_filled", "browser_saved", "browser_code_filled", "browser_code_copied", "browser_card_filled", "browser_identity_filled", "passkey_created", "passkey_used", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
     },
     { id: "refused", label: "Refused", kinds: ["browser_denied", "browser_timed_out", "browser_locked", "cli_denied", "cli_timed_out", "ssh_denied", "ssh_timed_out"] },
     { id: "unlocks", label: "Unlocks", kinds: ["unlocked", "wrong_password", "wrong_pin", "auto_locked"] },
@@ -62,6 +62,22 @@
       case "browser_saved":
         [icon, tone] = ["globe", "out"];
         parts = [b(e.who, "A browser"), t(" saved "), b(e.what, "a login"), ...(e.site ? [t(" for "), b(e.site, "")] : [])];
+        break;
+      case "browser_code_filled":
+        [icon, tone] = ["globe", "out"];
+        parts = [b(e.who, "A browser"), t(" filled the 2FA code of "), b(e.what, "a login"), ...where];
+        break;
+      case "browser_code_copied":
+        [icon, tone] = ["globe", "out"];
+        parts = [t("Copied the 2FA code of "), b(e.what, "a login"), t(" after "), b(e.who, "a browser"), t(" filled it"), ...where];
+        break;
+      case "browser_card_filled":
+        [icon, tone] = ["globe", "out"];
+        parts = [b(e.who, "A browser"), t(" filled the card "), b(e.what, "a card"), ...where];
+        break;
+      case "browser_identity_filled":
+        [icon, tone] = ["globe", "out"];
+        parts = [b(e.who, "A browser"), t(" filled the identity "), b(e.what, "an identity"), ...where];
         break;
       case "browser_denied":
         [icon, tone] = ["globe", "refused"];

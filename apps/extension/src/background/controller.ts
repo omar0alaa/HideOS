@@ -18,7 +18,7 @@
 // never touch storage or logs; a captured login is held in memory for at most
 // two minutes or until its save bar closes, whichever is first.
 
-import type { SaveBarInfo, Status } from "../shared/messages";
+import type { Features, SaveBarInfo, Status } from "../shared/messages";
 import { HideError, isHideError, NOT_PAIRED_MESSAGE, TOKENLESS_OPS, type Op, type OpType, type Results } from "../shared/protocol";
 import { displayHost, randomPairingCode, siteKey } from "../shared/url";
 
@@ -46,7 +46,22 @@ export const CAPTURE_TTL_MS = 2 * 60_000;
 export const TOKEN_KEY = "token";
 export const NEVER_KEY = "neverSave";
 /** Ops that only succeed while the vault is unlocked. */
-const UNLOCKED_OPS: ReadonlySet<OpType> = new Set(["list", "fill", "check_save", "save", "passkey_list", "passkey_create", "passkey_get"]);
+const UNLOCKED_OPS: ReadonlySet<OpType> = new Set([
+  "list",
+  "fill",
+  "check_save",
+  "save",
+  "passkey_list",
+  "passkey_create",
+  "passkey_get",
+  "totp",
+  "card_list",
+  "card_fill",
+  "identity_list",
+  "identity_fill",
+]);
+/** How long the login just filled in a tab comes first in its 2FA code menu. */
+export const LAST_FILLED_TTL_MS = 5 * 60_000;
 
 interface Capture {
   url: string;
@@ -66,6 +81,9 @@ interface RememberedUser {
 export class Controller {
   private _status: Status = { kind: "checking" };
   private _passkeys = false;
+  private _features: Features = { totp: false, cards: false, identities: false };
+  /** The login last filled in each tab (an id and its site, never a secret). */
+  private readonly lastFilled = new Map<number, { id: string; site: string; timer: unknown }>();
   private token: string | null | undefined = undefined; // undefined: not loaded yet
   /** The `pair` request waiting in the app, if any. */
   private pairing: { code: string; done: Promise<Status> } | null = null;
@@ -89,6 +107,32 @@ export class Controller {
   /** The app said (in its last `hello`) that it takes the passkey ops. */
   get supportsPasskeys(): boolean {
     return this._passkeys;
+  }
+
+  /**
+   * What the app fills besides logins, from its last `hello` (asked now if
+   * there was none yet). All false for an app before 0.10, which then never
+   * gets the new ops.
+   */
+  async features(): Promise<Features> {
+    if (this._status.kind === "checking" || this._status.kind === "app_not_running") await this.refresh();
+    return { ...this._features };
+  }
+
+  /** Remembers the login just filled in a tab, for its 2FA code menu. */
+  noteFilled(tabId: number, url: string, id: string): void {
+    const site = siteKey(url);
+    if (!site) return;
+    const old = this.lastFilled.get(tabId);
+    if (old) this.clearTimer(old.timer);
+    const timer = this.setTimer(() => this.lastFilled.delete(tabId), LAST_FILLED_TTL_MS);
+    this.lastFilled.set(tabId, { id, site, timer });
+  }
+
+  /** The login last filled in this tab on this site, if recent. */
+  filledLogin(tabId: number, url: string): string | null {
+    const last = this.lastFilled.get(tabId);
+    return last && last.site === siteKey(url) ? last.id : null;
   }
 
   /** Whether a pairing token is stored. */
@@ -132,6 +176,7 @@ export class Controller {
       const hello = await this.deps.request({ type: "hello" }, token);
       if (this.showingPairing) return this._status; // pairing started meanwhile
       this._passkeys = hello.passkeys === true;
+      this._features = { totp: hello.totp === true, cards: hello.cards === true, identities: hello.identities === true };
       if (!hello.enabled) this.setStatus({ kind: "disabled" });
       else if (!token || !hello.paired) {
         if (token) await this.storeToken(null);
@@ -367,5 +412,8 @@ export class Controller {
     const u = this.users.get(tabId);
     if (u) this.clearTimer(u.timer);
     this.users.delete(tabId);
+    const f = this.lastFilled.get(tabId);
+    if (f) this.clearTimer(f.timer);
+    this.lastFilled.delete(tabId);
   }
 }

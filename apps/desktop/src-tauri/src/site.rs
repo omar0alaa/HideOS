@@ -109,6 +109,11 @@ impl Site {
         &self.origin
     }
 
+    /// Whether the page is `https:`, the only kind cards are filled on.
+    pub(crate) fn is_https(&self) -> bool {
+        self.https
+    }
+
     /// A short name for the site: `github.com`, `localhost:3000`. Titles new
     /// logins, and names the site a browser is allowed to fill on.
     pub(crate) fn display_host(&self) -> String {

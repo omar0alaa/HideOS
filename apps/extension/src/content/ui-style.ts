@@ -78,6 +78,7 @@ ${BASE_CSS}
 .user { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg { padding: 6px 10px 10px; color: var(--text-2); }
 .msg .btn { margin-top: 10px; }
+.msg.notice { color: var(--text); font-weight: 600; }
 `;
 
 export const BAR_CSS = `

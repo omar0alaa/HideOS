@@ -53,6 +53,31 @@
     }
   }
 
+  async function toggleCopyTotp(e: Event) {
+    const enabled = (e.currentTarget as HTMLInputElement).checked;
+    busy = "copy-totp";
+    try {
+      await api.browserSetCopyTotp(enabled);
+      toast(enabled ? "HideOS copies the 2FA code after filling a login" : "HideOS no longer copies 2FA codes");
+    } catch (err) {
+      fail(err);
+    } finally {
+      busy = null;
+      await reload().catch(onError);
+    }
+  }
+
+  /** What a paired browser may fill without asking, in plain words. */
+  function approvedText(b: PairedBrowser): string {
+    const sites = (n: number) => `${n} site${n === 1 ? "" : "s"}`;
+    const logins = b.approvedSites;
+    const cards = b.approvedCardSites ?? 0;
+    if (logins === 0 && cards === 0) return "asks before filling logins or cards on any site";
+    if (cards === 0) return `fills logins on ${sites(logins)} without asking`;
+    if (logins === 0) return `fills cards on ${sites(cards)} without asking`;
+    return `fills logins on ${sites(logins)} and cards on ${sites(cards)} without asking`;
+  }
+
   async function repair() {
     busy = "repair";
     try {
@@ -83,7 +108,7 @@
     busy = b.id;
     try {
       await api.browserForgetSites(b.id);
-      paired = paired.map((x) => (x.id === b.id ? { ...x, approvedSites: 0 } : x));
+      paired = paired.map((x) => (x.id === b.id ? { ...x, approvedSites: 0, approvedCardSites: 0 } : x));
       toast(`${b.name} asks again before filling on any site`);
     } catch (err) {
       fail(err);
@@ -119,6 +144,24 @@
         </span>
       </span>
       <input class="switch" type="checkbox" checked={status.enabled} onchange={toggle} disabled={busy === "toggle"} />
+    </label>
+
+    <label class="setting">
+      <span class="tile raised round"><Icon name="clock" size={16} /></span>
+      <span class="setting-text">
+        <strong>Copy the 2FA code after filling a login</strong>
+        <span>
+          When a filled login has a 2FA code, HideOS copies it so you can paste it on the next page. The browser never
+          gets the code, and it's cleared from the clipboard like any other copy.
+        </span>
+      </span>
+      <input
+        class="switch"
+        type="checkbox"
+        checked={status.copyTotp}
+        onchange={toggleCopyTotp}
+        disabled={busy === "copy-totp" || !status.enabled}
+      />
     </label>
 
     <section>
@@ -170,8 +213,8 @@
         <div>
           <h3 class="card-title">Paired browsers</h3>
           <p class="card-hint">
-            Pair from the extension's popup; HideOS asks you to confirm the code. The first fill on each site asks
-            again.
+            Pair from the extension's popup; HideOS asks you to confirm the code. The first fill of a login or a card
+            on each site asks again. Identities fill without asking.
           </p>
         </div>
       </header>
@@ -191,19 +234,17 @@
                 {:else}
                   <span>
                     Paired {fmtDate(b.pairedAt)} · {b.lastUsedAt ? `last used ${relativeTime(b.lastUsedAt)}` : "not used yet"}
-                    · {b.approvedSites === 0
-                      ? "asks before filling on any site"
-                      : `fills on ${b.approvedSites} approved site${b.approvedSites === 1 ? "" : "s"}`}
+                    · {approvedText(b)}
                   </span>
                   {#if b.program}<span class="mono small" title={b.program}>{b.program}</span>{/if}
                 {/if}
               </span>
-              {#if !b.needsRepair && b.approvedSites > 0}
+              {#if !b.needsRepair && (b.approvedSites > 0 || (b.approvedCardSites ?? 0) > 0)}
                 <button
                   class="btn soft pill small"
                   onclick={() => forgetSites(b)}
                   disabled={busy === b.id}
-                  title="{b.name} asks again before filling on any site"
+                  title="{b.name} asks again before filling logins or cards on any site"
                 >
                   Forget approved sites
                 </button>

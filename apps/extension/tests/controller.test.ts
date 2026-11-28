@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CAPTURE_TTL_MS, Controller, NEVER_KEY, TOKEN_KEY, type KeyValueStore } from "../src/background/controller";
+import { CAPTURE_TTL_MS, Controller, LAST_FILLED_TTL_MS, NEVER_KEY, TOKEN_KEY, type KeyValueStore } from "../src/background/controller";
 import type { Status } from "../src/shared/messages";
 import { HideError, NOT_PAIRED_MESSAGE, type Op } from "../src/shared/protocol";
 
@@ -365,5 +365,35 @@ describe("save capture", () => {
     await controller.capture(2, "https://example.org/", "user", "TOP-SECRET-PW");
     await controller.resolveBar(2, "save");
     expect(JSON.stringify([...store.data])).not.toContain("TOP-SECRET-PW");
+  });
+});
+
+describe("what the app fills besides logins", () => {
+  it("comes from hello; an app before 0.10 fills none of it", async () => {
+    store.data.set(TOKEN_KEY, "tok");
+    handler = () => ({ ...hello({}), totp: true, cards: true, identities: false });
+    expect(await controller.features()).toEqual({ totp: true, cards: true, identities: false });
+    expect(calls.filter((c) => c.op.type === "hello")).toHaveLength(1);
+    // Known now: no second hello.
+    await controller.features();
+    expect(calls.filter((c) => c.op.type === "hello")).toHaveLength(1);
+
+    const old = make();
+    handler = () => hello({});
+    expect(await old.features()).toEqual({ totp: false, cards: false, identities: false });
+  });
+
+  it("the login just filled in a tab comes first for its 2FA code, on that site only, for a while", () => {
+    vi.useFakeTimers();
+    controller = make();
+    controller.noteFilled(7, "https://github.com/login", "gh-1");
+    expect(controller.filledLogin(7, "https://github.com/sessions/two-factor")).toBe("gh-1");
+    expect(controller.filledLogin(7, "https://gitlab.com/")).toBeNull();
+    expect(controller.filledLogin(8, "https://github.com/")).toBeNull();
+    vi.advanceTimersByTime(LAST_FILLED_TTL_MS + 1);
+    expect(controller.filledLogin(7, "https://github.com/")).toBeNull();
+    controller.noteFilled(7, "https://github.com/", "gh-2");
+    controller.forgetTab(7);
+    expect(controller.filledLogin(7, "https://github.com/")).toBeNull();
   });
 });

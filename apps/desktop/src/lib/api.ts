@@ -550,6 +550,8 @@ export const api = {
     subscribe<number>("browser-fill-done", handler),
   /** The browser asks again before filling on any site. Needs the vault unlocked. */
   browserForgetSites: (id: string) => call<void>("browser_forget_sites", { id }),
+  /** "Copy the 2FA code after filling a login": the app copies it, the extension never gets it. */
+  browserSetCopyTotp: (enabled: boolean) => call<boolean>("browser_set_copy_totp", { enabled }),
   // --- end Browser extension ---
 
   // --- Sync with phones (types: SyncStatus below) ---
@@ -782,22 +784,26 @@ export interface PairedBrowser {
   lastUsedAt: string | null;
   /** The browser program it was paired with, e.g. "chrome.exe in C:\…"; null until first used (0.9.0 pairings). */
   program: string | null;
-  /** Sites it may fill on without asking. */
+  /** Sites it may fill logins on without asking. */
   approvedSites: number;
+  /** Sites it may fill cards on without asking. */
+  approvedCardSites: number;
   /** The pairing failed HideOS's check and is ignored: pair the browser again. */
   needsRepair: boolean;
 }
 
-/** A paired browser asking to fill a login on a site for the first time. */
+/** A paired browser asking to fill a login, a login's 2FA code or a card on a site for the first time. */
 export interface FillRequest {
   requestId: number;
+  kind: "login" | "code" | "card";
   /** The paired browser's name, e.g. "Chrome". */
   browser: string;
-  /** The site the login is for, e.g. "github.com". */
+  /** The site the login is for, e.g. "github.com"; for a card, the page's site. */
   site: string;
   /** The page asking, e.g. "gist.github.com". */
   page: string;
   title: string;
+  /** The login's username, or a card's "Visa ending in 4242". */
   username: string;
 }
 
@@ -815,6 +821,8 @@ export interface BrowserRegistration {
 
 export interface BrowserStatus {
   enabled: boolean;
+  /** "Copy the 2FA code after filling a login". */
+  copyTotp: boolean;
   /** Where hideos-native-host.exe should be: next to the app. */
   hostPath: string;
   hostFound: boolean;
@@ -1029,6 +1037,7 @@ export interface SshAgentStatus {
 // --- Activity log ---
 export type ActivityKind =
   | "browser_filled" | "browser_saved" | "browser_denied" | "browser_timed_out" | "browser_locked"
+  | "browser_code_filled" | "browser_code_copied" | "browser_card_filled" | "browser_identity_filled"
   | "passkey_created" | "passkey_used"
   | "cli_read" | "cli_denied" | "cli_timed_out"
   | "ssh_signed" | "ssh_denied" | "ssh_timed_out"

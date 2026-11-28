@@ -34,6 +34,9 @@ pub struct Settings {
     pub clipboard_clear_secs: u64,
     /// "Allow the browser extension": off turns every browser request into `disabled`.
     pub browser_extension: bool,
+    /// "Copy the 2FA code after filling a login": the app copies a filled
+    /// login's code to the clipboard, never handing it to the extension.
+    pub browser_copy_totp: bool,
     /// "Sync with phones": the sync listener only runs while this is on.
     pub sync_enabled: bool,
     pub sync_port: u16,
@@ -51,6 +54,7 @@ impl Default for Settings {
             auto_lock_secs: crate::DEFAULT_AUTO_LOCK.as_secs(),
             clipboard_clear_secs: crate::DEFAULT_CLIPBOARD_CLEAR.as_secs(),
             browser_extension: true,
+            browser_copy_totp: true,
             sync_enabled: false,
             sync_port: hide_sync::DEFAULT_PORT,
             auto_type: true,

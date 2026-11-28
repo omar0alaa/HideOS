@@ -1,0 +1,19 @@
+<form id="billing" action="/account/addresses" method="post">
+  <h2>Billing details</h2>
+  <p><label for="billing_first_name">First name</label><input type="text" id="billing_first_name" name="billing_first_name" /></p>
+  <p><label for="billing_last_name">Last name</label><input type="text" id="billing_last_name" name="billing_last_name" /></p>
+  <p>
+    <label for="billing_country">Country</label>
+    <select id="billing_country" name="billing_country">
+      <option value="">Select a country…</option>
+      <option value="EG">Egypt</option>
+      <option value="SA">Saudi Arabia</option>
+      <option value="AE">United Arab Emirates</option>
+    </select>
+  </p>
+  <p><label for="billing_address_1">Street address</label><input type="text" id="billing_address_1" name="billing_address_1" placeholder="House number and street name" /></p>
+  <p><label for="billing_city">Town / City</label><input type="text" id="billing_city" name="billing_city" /></p>
+  <p><label for="billing_postcode">Postcode / ZIP</label><input type="text" id="billing_postcode" name="billing_postcode" /></p>
+  <p><label for="billing_phone">Phone</label><input type="tel" id="billing_phone" name="billing_phone" /></p>
+  <button type="submit" name="save_address">Save address</button>
+</form>
