@@ -189,20 +189,25 @@
   let backupPw = $state("");
   let backupPw2 = $state("");
   let backupBusy = $state(false);
+  let backupMaster = $state("");
+  let backupError = $state<string | null>(null);
 
   async function backUp(e: SubmitEvent) {
     e.preventDefault();
-    if (backupPw.length < 8 || backupPw !== backupPw2) return;
+    if (!backupMaster || backupPw.length < 8 || backupPw !== backupPw2) return;
     backupBusy = true;
+    backupError = null;
     try {
-      const path = await api.exportBackup(backupPw);
+      const path = await api.exportBackup(backupPw, backupMaster);
       if (path) {
         toast("Encrypted backup saved");
         backupOpen = false;
-        backupPw = backupPw2 = "";
+        backupPw = backupPw2 = backupMaster = "";
+        backupError = null;
       }
     } catch (err) {
-      onError(err);
+      if (err instanceof ApiError && err.kind === "wrongPassword") backupError = "That's not the master password.";
+      else onError(err);
     } finally {
       backupBusy = false;
     }
@@ -436,14 +441,16 @@
         </div>
         {#if backupOpen}
           <form class="pw-form indent" onsubmit={backUp}>
+            <input class="input mono" type="password" bind:value={backupMaster} placeholder="Your master password" autocomplete="current-password" />
             <div class="two">
               <input class="input mono" type="password" bind:value={backupPw} placeholder="Backup password (8+ characters)" autocomplete="new-password" />
               <input class="input mono" type="password" bind:value={backupPw2} placeholder="Confirm backup password" autocomplete="new-password" />
             </div>
             {#if backupPw2 && backupPw !== backupPw2}<p class="error-text">Passwords don't match.</p>{/if}
+            {#if backupError}<p class="error-text">{backupError}</p>{/if}
             <div class="row-buttons">
-              <button class="btn small" type="button" onclick={() => (backupOpen = false)}>Cancel</button>
-              <button class="btn primary small" type="submit" disabled={backupBusy || backupPw.length < 8 || backupPw !== backupPw2}>
+              <button class="btn small" type="button" onclick={() => { backupOpen = false; backupMaster = ""; backupError = null; }}>Cancel</button>
+              <button class="btn primary small" type="submit" disabled={backupBusy || !backupMaster || backupPw.length < 8 || backupPw !== backupPw2}>
                 {backupBusy ? "Encrypting…" : "Choose where to save"}
               </button>
             </div>

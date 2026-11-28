@@ -38,12 +38,17 @@ pub struct ImportState {
     last_source: Mutex<Option<PathBuf>>,
     /// The last Google/Apple CSV exported: the only file `shred_password_csv` may delete.
     last_export: Mutex<Option<PathBuf>>,
+    /// The file `pick_import_file` last returned: the only one `import_preview` reads.
+    picked: Mutex<Option<PathBuf>>,
     /// Android: the picked documents (`content://`) behind the private copies
     /// that were imported, and the document the last CSV went to.
     #[cfg(mobile)]
     documents: Mutex<std::collections::HashMap<PathBuf, String>>,
     #[cfg(mobile)]
     last_export_uri: Mutex<Option<String>>,
+    /// Android: the app's cache folder, swept on lock.
+    #[cfg(mobile)]
+    cache_dir: std::sync::OnceLock<PathBuf>,
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -103,6 +108,17 @@ impl Target {
         }
     }
 
+    /// Drops the private temporary copy after a failed write.
+    fn discard(&self) {
+        match self {
+            Target::Path(_) => {}
+            #[cfg(mobile)]
+            Target::Document { temp, .. } => {
+                let _ = import::shred(temp);
+            }
+        }
+    }
+
     /// Returns what to show as "saved to" and the file's name.
     fn finish(&self, app: &AppHandle) -> CmdResult<(String, String)> {
         let _ = app;
@@ -126,6 +142,22 @@ impl ImportState {
     /// Called on lock: a parsed import holds secrets.
     pub fn reset(&self) {
         lock(&self.pending).take();
+        lock(&self.picked).take();
+        #[cfg(mobile)]
+        if let Some(dir) = self.cache_dir.get() {
+            android::sweep(dir);
+            lock(&self.documents).clear();
+        }
+    }
+}
+
+/// Android: removes plaintext copies left in the cache by an interrupted
+/// import or export.
+#[cfg(mobile)]
+pub fn sweep_cache(app: &AppHandle) {
+    if let Ok(dir) = app.path().app_cache_dir() {
+        android::sweep(&dir);
+        let _ = app.state::<AppState>().import.cache_dir.set(dir);
     }
 }
 
@@ -157,6 +189,7 @@ pub async fn pick_import_file(app: AppHandle) -> CmdResult<Option<PickedFile>> {
             return Ok(None);
         };
         let (path, name) = readable(&app, picked)?;
+        *lock(&app.state::<AppState>().import.picked) = Some(path.clone());
         let mut head = Vec::new();
         fs::File::open(&path)
             .and_then(|f| f.take(64 * 1024).read_to_end(&mut head))
@@ -195,6 +228,9 @@ pub async fn import_preview(
                 .filter(|p| !p.is_empty()),
         };
         let path = PathBuf::from(path);
+        if lock(&state.import.picked).as_ref() != Some(&path) {
+            return Err(CommandError::Invalid("Pick the file again.".into()));
+        }
         let plan = import::load(&path, format, &options)?;
         let preview = state.with_vault(|v| Ok(plan.preview(v)))?;
         let token = state.import.next.fetch_add(1, Ordering::SeqCst) + 1;
@@ -249,12 +285,20 @@ pub async fn shred_import_source(app: AppHandle) -> CmdResult<()> {
 /// Asks where to save, then writes an encrypted backup under `password`.
 /// Returns the path, or `None` if the user cancelled.
 #[tauri::command]
-pub async fn export_backup(app: AppHandle, password: String) -> CmdResult<Option<String>> {
+pub async fn export_backup(
+    app: AppHandle,
+    password: String,
+    master: String,
+) -> CmdResult<Option<String>> {
+    let master = Zeroizing::new(master);
     let password = Zeroizing::new(password);
     if password.chars().count() < 8 {
         return Err(CommandError::Invalid("Use at least 8 characters.".into()));
     }
     blocking(move || {
+        // Someone at an unlocked PC could otherwise save the whole vault under a password of their choice.
+        app.state::<AppState>()
+            .with_vault(|v| Ok(v.verify_password(&master)?))?;
         let Some(picked) = app
             .dialog()
             .file()
@@ -274,8 +318,13 @@ pub async fn export_backup(app: AppHandle, password: String) -> CmdResult<Option
             // The dialog already confirmed replacing it.
             fs::remove_file(path).map_err(|e| CommandError::Failed(e.to_string()))?;
         }
-        app.state::<AppState>()
-            .with_vault(|v| Ok(v.export_encrypted(path, &password, KdfParams::default())?))?;
+        if let Err(e) = app
+            .state::<AppState>()
+            .with_vault(|v| Ok(v.export_encrypted(path, &password, KdfParams::default())?))
+        {
+            target.discard();
+            return Err(e);
+        }
         Ok(Some(target.finish(&app)?.0))
     })
     .await
@@ -317,8 +366,10 @@ pub async fn export_password_csv(
         let target = Target::new(&app, picked)?;
         let (text, stats) = state.with_vault(|v| Ok(v.export_password_csv(format)))?;
         // The dialog already confirmed replacing an existing file.
-        fs::write(target.write_path(), text.as_bytes())
-            .map_err(|e| CommandError::Failed(format!("Couldn't save the file: {e}")))?;
+        if let Err(e) = fs::write(target.write_path(), text.as_bytes()) {
+            target.discard();
+            return Err(CommandError::Failed(format!("Couldn't save the file: {e}")));
+        }
         let (path, name) = target.finish(&app)?;
         match target {
             Target::Path(p) => *lock(&state.import.last_export) = Some(p),
@@ -380,6 +431,17 @@ mod android {
     fn random_name() -> CmdResult<String> {
         let bytes = hide_core::crypto::random_array::<8>()?;
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Plaintext copies from an interrupted import or export.
+    pub(super) fn sweep(cache: &std::path::Path) {
+        for name in ["import", "export"] {
+            if let Ok(entries) = fs::read_dir(cache.join(name)) {
+                for entry in entries.flatten() {
+                    let _ = import::shred(&entry.path());
+                }
+            }
+        }
     }
 
     /// Overwrites and removes every earlier copy: only one import at a time.
