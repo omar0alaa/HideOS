@@ -23,6 +23,7 @@ pub mod health;
 pub mod import;
 pub mod keyfile;
 pub mod merge;
+pub mod passkey;
 pub mod paths;
 pub mod profile;
 pub mod project;

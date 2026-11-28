@@ -14,6 +14,7 @@ dirs = "7.0.0"
 dunce = "1.0.5"
 getrandom = "0.4.3"
 hmac = "0.13"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 regex = "1.13.1"
 roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }

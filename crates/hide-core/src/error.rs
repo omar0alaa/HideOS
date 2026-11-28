@@ -49,6 +49,9 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("passkey: {0}")]
+    Passkey(&'static str),
+
     #[error("this vault also needs its key file")]
     KeyFileRequired,
 
