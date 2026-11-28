@@ -521,6 +521,18 @@ export const api = {
   backupsRestore: (fileName: string, replace: boolean, password: string) =>
     call<RestoreSummary>("backups_restore", { fileName, replace, password }),
   // --- end Trash ---
+  // --- Auto-type (types: AutoTypeTarget below) ---
+  /** Windows only: quick search can type a login into the window you were in. */
+  autotypeStatus: () => call<AutoTypeStatus>("autotype_status"),
+  autotypeSetEnabled: (enabled: boolean) => call<boolean>("autotype_set_enabled", { enabled }),
+  /** The window that had the focus when quick search opened, or null (off, locked, or it was HideOS). */
+  autotypeTarget: () => call<AutoTypeTarget | null>("autotype_target"),
+  /**
+   * Hides the palette and types the login into that window. The values never reach the webview.
+   * Rejects (palette still open) for anything known up front; later problems become a notification.
+   */
+  autotype: (id: string, handle: number) => call<void>("autotype_type", { id, handle }),
+  // --- end Auto-type ---
 
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
@@ -797,6 +809,23 @@ export interface PairResult {
   syncError: string | null;
 }
 // --- end Android ---
+
+// --- Auto-type ---
+export interface AutoTypeStatus {
+  supported: boolean;
+  enabled: boolean;
+}
+
+/** A window quick search can type into. `handle` goes back to `autotype` as is. */
+export interface AutoTypeTarget {
+  handle: number;
+  /** Shortened to fit a button. */
+  title: string;
+}
+
+/** The palette's key for "type into the window"; Ctrl + Enter already copies the 2FA code. */
+export const AUTOTYPE_SHORTCUT = "Ctrl + Shift + Enter";
+// --- end Auto-type ---
 
 /** Which window this page is running in. In a plain browser, `?palette` previews the palette. */
 export async function windowLabel(): Promise<string> {
