@@ -1,0 +1,29 @@
+<form id="shipping" action="/checkout/shipping" method="post">
+  <h2>Shipping address</h2>
+  <label>First name <input name="firstName" autocomplete="shipping given-name" /></label>
+  <label>Last name <input name="lastName" autocomplete="shipping family-name" /></label>
+  <label>Company (optional) <input name="company" autocomplete="shipping organization" /></label>
+  <label>Address <input name="address1" autocomplete="shipping address-line1" /></label>
+  <label>Apartment, suite, etc. <input name="address2" autocomplete="shipping address-line2" /></label>
+  <label>City <input name="city" autocomplete="shipping address-level2" /></label>
+  <label>State
+    <select name="province" autocomplete="shipping address-level1">
+      <option value="">State</option>
+      <option value="CA">California</option>
+      <option value="NY">New York</option>
+      <option value="TX">Texas</option>
+    </select>
+  </label>
+  <label>ZIP code <input name="zip" autocomplete="shipping postal-code" /></label>
+  <label>Country/region
+    <select name="countryCode" autocomplete="shipping country">
+      <option value="CA">Canada</option>
+      <option value="SA">Saudi Arabia</option>
+      <option value="GB">United Kingdom</option>
+      <option value="US" selected>United States</option>
+    </select>
+  </label>
+  <label>Phone <input name="phone" type="tel" autocomplete="shipping tel" /></label>
+  <label>Email <input name="email" type="email" autocomplete="email" /></label>
+  <button type="submit">Continue to shipping</button>
+</form>

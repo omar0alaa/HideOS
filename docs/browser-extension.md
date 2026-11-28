@@ -1,8 +1,9 @@
 # Browser extension: design and protocol
 
-The HideOS browser extension fills and saves website logins in Chrome, Opera, Edge and Firefox.
-It has no password store of its own: every login lives in the vault, so there is nothing to keep in
-sync. The extension asks the desktop app for what it needs, request by request.
+The HideOS browser extension fills and saves website logins in Chrome, Opera, Edge and Firefox, and
+also fills 2FA codes, strong passwords on sign-up forms, payment cards and addresses. It has no
+store of its own: everything lives in the vault, so there is nothing to keep in sync. The extension
+asks the desktop app for what it needs, request by request.
 
 ```
 extension (Manifest V3)                native host                     desktop app
@@ -87,12 +88,12 @@ Every reply: `{"id": number, "result": {...}}` or `{"id": number, "error": {"cod
 
 | op | Needs token | Request fields | Result |
 |---|---|---|---|
-| `hello` | no | | `{ paired, unlocked, enabled, appVersion, problem?, passkeys }` (`paired`: the token is accepted; `problem`: why a token the app has seen isn't, e.g. "…Pair this browser again."; `passkeys`: the app takes the passkey ops) |
+| `hello` | no | | `{ paired, unlocked, enabled, appVersion, problem?, passkeys, totp, cards, identities }` (`paired`: the token is accepted; `problem`: why a token the app has seen isn't, e.g. "…Pair this browser again."; `passkeys`, `totp`, `cards`, `identities`: the app takes those ops) |
 | `pair` | no | `browserName` (e.g. "Chrome"), `code` (6 digits the extension shows) | `{ token }` once the user approves in the app; error `denied` or `timeout` (2 minutes) |
 | `pair_cancel` | no | `code` (of the `pair` to withdraw) | `{}`; closes that pairing dialog, and the waiting `pair` gets `denied`. `{}` too if nothing matches |
 | `unpair` | yes | | `{}`; works while the vault is locked |
 | `list` | yes | `url` (the page's top-level URL) | `{ logins: [{ id, title, username, hasTotp, needsApproval }] }`, matches only, never passwords |
-| `fill` | yes | `url`, `id` | `{ username, password, totp }` (`totp` is the current code or null); the first fill on a site waits for approval (see below) |
+| `fill` | yes | `url`, `id`, optional `copyTotp` | `{ username, password, totp, totpCopied }` (`totp` is the current code or null, and always null with `copyTotp`; `totpCopied`: the app copied the code to the clipboard); the first fill on a site waits for approval (see below) |
 | `check_save` | yes | `url`, `username`, `password` | `{ status: "new" \| "changed" \| "same", id? }`, compared inside the app |
 | `save` | yes | `url`, `username`, `password`, optional `id` (update that entry), optional `title` | `{ id, outcome: "created" \| "updated" }` |
 | `generate` | yes | optional `length` (default 20) | `{ password }` |
@@ -100,6 +101,11 @@ Every reply: `{"id": number, "result": {...}}` or `{"id": number, "error": {"cod
 | `passkey_list` | yes | `origin`, optional `rpId`, optional `allowCredentials` (base64url ids) | `{ passkeys: [{ id, userName, userDisplayName }] }`, the passkeys this page may use, never keys |
 | `passkey_create` | yes | `origin`, `crossOrigin`, optional `rpId`, `rpName`, `userId`, `userName`, `userDisplayName`, `challenge`, `excludeCredentials` | `{ credentialId, clientDataJSON, attestationObject, authenticatorData, publicKey, publicKeyAlgorithm }`; makes a Passkey entry |
 | `passkey_get` | yes | `origin`, `crossOrigin`, optional `rpId`, `id` (the entry), `challenge`, optional `allowCredentials` | `{ credentialId, clientDataJSON, authenticatorData, signature, userHandle }` |
+| `totp` | yes | `url`, `id` (a login of this site) | `{ code }`, the login's current 2FA code; approved like `fill` |
+| `card_list` | yes | `url` | `{ cards: [{ id, brand, last4, holder, needsApproval }] }`, never numbers; `[]` on a page that isn't `https:` |
+| `card_fill` | yes | `url` (`https:` only), `id` | `{ holder, number, expiry, cvv, brand }` (`expiry` is `MM/YY` or empty; never the PIN); the first card fill on a site waits for approval |
+| `identity_list` | yes | `url` | `{ identities: [{ id, label }] }` (`label`: the title, else the name) |
+| `identity_fill` | yes | `url`, `id` | `{ fullName, email, phone, company, address1, address2, city, region, postalCode, country }` |
 
 Error codes: `app_not_running`, `disabled` (turned off in Settings), `unpaired` (missing or unknown
 token, or a pairing that failed a check; the message then says to pair again), `locked`, `denied`,
@@ -112,6 +118,15 @@ extension from before 0.10 never sends them and ignores `passkeys`. A 0.10 exten
 older app sees no `passkeys: true` and leaves every passkey request to the browser; if one is sent
 anyway, the host's answer for an op it doesn't know is `invalid` "This version of HideOS doesn't
 know "passkey_get". Update HideOS." (from 0.10 on; an older host says "The request isn't valid.").
+
+Also added in 0.10, the same way: `totp`, `card_list`, `card_fill`, `identity_list` and
+`identity_fill`; `totp`, `cards` and `identities` in `hello`; `copyTotp` on `fill` and
+`totpCopied` in its reply. An older extension never sends them, and its `fill` (without
+`copyTotp`) gets the code in `totp` as before, with nothing copied. A newer extension against an
+older app sees none of the three flags and puts no icon in code, card or address fields; an older
+app ignores `copyTotp` (it sends `totp`, which the background drops) and leaves out `totpCopied`.
+If a card or identity op reaches an app that doesn't know it, the menu shows the host's "This
+version of HideOS doesn't know "card_list". Update HideOS."
 
 Added in 0.9.1, all additive: `needsApproval` in `list`, `problem` in `hello`, and `rate_limited`.
 An extension from 0.9.0 ignores the new fields, shows the message of an unknown code, and times a
@@ -133,7 +148,20 @@ Details as implemented by the app:
 - `list` on a page that isn't `http:`/`https:` returns `{ logins: [] }`; `fill`, `check_save` and
   `save` get `invalid` for such a URL. Exact host matches come first, then the most recently used.
 - `fill`: `totp` is null when the login has no 2FA secret. See "First fill on a site" for when it
-  waits for the user.
+  waits for the user. With `copyTotp`, the app copies the code through its own clipboard code
+  (flagged to stay out of Windows' clipboard history and cloud clipboard, cleared after the user's
+  clipboard timeout and on lock) if **Settings → Browser → Copy the 2FA code after filling a
+  login** is on (it is by default), and says so with `totpCopied: true`. `totp` is null either way:
+  the code never reaches the extension for this.
+- `totp`: `not_found` when the login has no 2FA secret; otherwise checked, approved and recorded
+  like `fill` (the dialog says "Fill this 2FA code in Chrome?"; **Always allow** allows the login's
+  site, as for a login).
+- `card_list` and `card_fill`: only for `https:` pages (`card_fill` gets `invalid` "Cards are only
+  filled on https pages." otherwise). Cards aren't tied to sites: any page may list them, by brand,
+  last 4 digits and holder. A card's PIN is never sent. A non-card `id` gets `mismatch`.
+- `identity_list` and `identity_fill`: any `http:`/`https:` page; no approval (an identity holds no
+  secret), but paired, caller-checked, unlocked, and only after a click. A non-identity `id` gets
+  `mismatch`.
 - `check_save` matches the username trimmed and case-insensitively among this site's logins:
   `same` if one has this password, else `changed` (its `id`) if one has this username, else `new`.
 - `save` without `id` titles the login after the page host (`github.com`, `localhost:3000`),
@@ -157,14 +185,18 @@ Details as implemented by the app:
 3. On **Pair**, the app makes a 32-byte random token, stores only its SHA-256 with the browser name,
    origin, browser program, pairing date and last-used date in `browsers.json` in the app config
    folder, and returns the token. The extension keeps it in `storage.local`.
-4. **Settings → Browser** lists paired browsers with their program, how many sites each may fill on
-   without asking, **Forget approved sites** and **Revoke**. A revoked or unknown token gets
-   `unpaired`, and the extension shows the pairing screen again.
+4. **Settings → Browser** lists paired browsers with their program, what each may fill without
+   asking in plain words ("fills logins on 3 sites and cards on 1 site without asking", or "asks
+   before filling logins or cards on any site"), **Forget approved sites** (logins and cards) and
+   **Revoke**. A revoked or unknown token gets `unpaired`, and the extension shows the pairing
+   screen again.
 
 ### `browsers.json` can't be edited by other programs
 
 Any program running as the user can write `browsers.json`, so each record carries an HMAC-SHA256
-(`mac`) over everything but `lastUsedAt`, keyed with `Vault::local_key(b"hideos browser pairings")`:
+(`mac`) over everything but `lastUsedAt` (the sites approved for logins, `sites`, and for cards,
+`cardSites`, included; `cardSites` is left out of the signed text while empty, so records signed by
+0.9.1 still verify), keyed with `Vault::local_key(b"hideos browser pairings")`:
 a secret in the vault that isn't synced or exported. The app learns the key on every unlock and
 keeps it in memory until it quits, so tokens are checked while locked too. Every token check
 verifies the record's MAC; a record that fails is ignored (`unpaired`, "HideOS can't verify this
@@ -202,6 +234,18 @@ denies them. **Always allow** stores the site in that pairing's record (inside t
 per browser and site; **Forget approved sites** and revoking clear them. `list` marks logins whose
 site isn't approved yet with `needsApproval: true`, so the extension can say "Approve in HideOS"
 straight away. A denial gets `denied` "Filling was denied in HideOS." and fills nothing.
+
+Cards work the same way, remembered apart from logins: the first `card_fill` by a pairing on a site
+(the page's host, as cards have no site of their own) asks "Fill this card in Chrome?" with the
+card's title and "Visa ending in 4242", the site, and a note that the PIN is never filled.
+**Always allow** adds the site to the pairing's `cardSites`; allowing logins on a site doesn't allow
+cards there, nor the other way round. `card_list` marks cards with `needsApproval` for the page's
+site. Identities never ask.
+
+The access log records each of these: **filled** (a login), **filled the 2FA code of**, **copied
+the 2FA code of … after Chrome filled it**, **filled the card**, **filled the identity**, with the
+browser, the entry's title and the page's site, and denials and timeouts as for logins. Filling
+counts as user activity for auto-lock; listing doesn't.
 
 ## Passkeys
 
@@ -319,12 +363,19 @@ passkey_vectors`.
   sits next to the app's own executable. Anything else gets `denied` for browser ops. Token ops
   also need the host to have been started by the paired browser program, and the pairing record to
   pass its MAC (see "Pairing").
-- A pairing may fill on a site without asking only after the user chose **Always allow** for it.
+- A pairing may fill logins (or cards) on a site without asking only after the user chose **Always
+  allow** for logins (or cards) there.
+- Cards only on `https:` pages, in the top frame or same-origin frames: the content script shows no
+  card icon elsewhere, the background refuses `card_*` from a page or frame that isn't `https:`,
+  and the app refuses `card_fill` for a non-`https:` URL. A card's PIN never leaves the app.
 - **Settings → Browser → Allow the browser extension** (on by default) turns every browser op into
   `disabled` when off.
 - `fill` counts as user activity for auto-lock; `list` doesn't.
-- Passwords only travel in `fill` replies and `save`/`check_save` requests. The extension never
-  stores them: no caching, no `storage`, nothing in logs.
+- Passwords only travel in `fill` and `generate` replies and `save`/`check_save` requests, 2FA codes
+  only in `totp` replies (and in `fill` replies to an extension that doesn't send `copyTotp`), card
+  numbers and security codes only in `card_fill` replies. The extension never stores them: no
+  caching, no `storage`, nothing in logs. The background keeps only the id of the login last filled
+  in each tab (5 minutes), to list its 2FA code first.
 - The background calls `storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })` where the
   browser has it (Chrome), so content scripts can't read the token. No content script reads storage.
 - Clickjacking: clicking the inline icon or a login in its menu is refused if the page could be
@@ -334,10 +385,15 @@ passkey_vectors`.
   `pointer-events: none` overlays, which hit testing skips), or anything in the top layer (modal
   dialogs, open popovers, fullscreen) overlapping. The host moves itself back to the end of
   `<html>` when the page appends after it.
-- The extension fills only on a user action: clicking the HideOS icon in a login field, choosing a
-  login in the popup, or the keyboard shortcut (Ctrl+Shift+L). It never fills on page load.
+- The extension fills only on a user action: clicking the HideOS icon in a field and picking from
+  its menu, choosing a login in the popup, or the keyboard shortcut (Ctrl+Shift+L). It never fills
+  on page load.
 - It fills only into frames whose origin is the same as the top-level page, and only into visible
-  fields.
+  fields. Cards, identities, codes and generated passwords are checked again field by field just
+  before filling (`isFillable` in `visibility.ts`): visible (not `display: none`, `hidden`,
+  invisible, transparent, clipped, tiny or off-screen), enabled, not read-only, and with layout not
+  cut off by an ancestor that hides its overflow nor beyond the page's scrollable area. A page can't
+  collect a card or an address through fields the user can't see.
 
 ## Extension behaviour
 
@@ -347,6 +403,42 @@ passkey_vectors`.
   that needs approval (or a fill that takes over 0.7 s) turns the menu into "Approve in HideOS…"
   until the app answers; a denial or timeout is shown there. The popup's **Fill** button reads
   "Approve in HideOS" meanwhile. `fill` gets the same long timeout as `pair`.
+- **2FA codes:** every login fill (icon, popup, shortcut) sends `copyTotp`; when the app copied the
+  code, the page shows "2FA code copied" by the field for a moment. A one-time-code field
+  (`autocomplete="one-time-code"`; a field labelled like one, such as "Verification code" or
+  "Authentication code"; a field named "code", "token" or "pin" that takes six digits; or a row of
+  4 to 8 one-character boxes, whose icon sits right of the last box) gets an icon listing this
+  site's logins that have a 2FA code, the one just filled in this tab first. Picking one sends
+  `totp` and fills the code, one digit per box for a row. Shown only when `hello` says `totp`.
+- **Sign-up:** the new password field of a sign-up form (`autocomplete="new-password"`, or a
+  password with a confirmation next to it) or of a change-password form gets an icon offering **Use
+  a strong password**: the extension sends `generate` (20 characters) and fills the password and its
+  confirmation, never the current password. Nothing is saved then; submitting the form brings up
+  the usual save bar.
+- **Cards:** fields with `autocomplete` `cc-name`, `cc-given-name`, `cc-family-name`, `cc-number`,
+  `cc-exp`, `cc-exp-month`, `cc-exp-year`, `cc-csc` or `cc-type` (also after `section-…`,
+  `shipping` or `billing`), and next to a card number, fields whose name, id, placeholder or label
+  is unmistakable ("card number", "name on card", "CVC", "MM / YY", "expiry month"…). A payment
+  form needs a card number. Its icons list the vault's cards as "Visa •••• 4242" and the holder;
+  picking one sends `card_fill` and fills: the holder (split into given and family names where the
+  form asks so), the number, the expiry in the shape each field wants (one field in the format its
+  placeholder shows, `MM/YY` by default, `MMYY` for 4 characters, `MM/YYYY` for 7, `YYYY-MM` for
+  `type=month`; month and year fields with 2 or 4 digits; `<select>`s matched by `04`, `4`, `April`,
+  `Apr`, `2029` or `29`), the security code and the card type. Shown only on `https:` pages and
+  when `hello` says `cards`.
+- **Identities:** fields with `autocomplete` `name`, `given-name`, `additional-name`,
+  `family-name`, `email`, `tel`, `tel-national`, `organization`, `street-address`,
+  `address-line1` to `3`, `address-level2`, `address-level1`, `postal-code`, `country` or
+  `country-name` (also after `section-…`, `shipping`, `billing`), plus plain names and labels
+  ("first name", "street address", "town / city", "postcode"…). A group counts with an
+  autocomplete token and a second kind of field, or with three kinds from names alone, one of them
+  an address; fields of login forms (a login's email) and payment forms are left out. Its icons list
+  identities by label; picking one sends `identity_fill` and fills: the name split into given,
+  middle and family names (the last word is the family name, with particles like "van" or "bin"
+  before it and "Jr." after it; "Last, First" read as written; without a middle-name field the
+  middle names go with the given name), the street in one field or two, and `<select>`s for the
+  country (by code or English name) and the state (by name, or US state code). Shown only when
+  `hello` says `identities`.
 - **Shortcut:** Ctrl+Shift+L fills the first match into the focused form.
 - **Saving:** when a form with a password field is submitted (submit event, a click on its submit
   button, or Enter in the password field), the content script captures the username and password
@@ -415,3 +507,10 @@ passkey_vectors`.
   username from step 1 is kept in memory for 2 minutes and used for the step-2 capture.
 - Development without the app: `apps/extension/tools/mock-host.mjs` implements this protocol
   against sample data; see `apps/extension/README.md`.
+- What the app fills besides logins: the content script asks the background (`features`) once a
+  page has a code field, a payment form (on `https:`) or an address form; the background answers
+  from its last `hello`. An answer of "nothing" is asked again after 15 seconds at the earliest, in
+  case HideOS was started or updated meanwhile.
+- Known limits: payment fields inside a payment provider's cross-origin frame (Stripe Elements,
+  Braintree hosted fields, Adyen) are out of reach, like any cross-origin frame. Field detection is
+  heuristic and only checked against sample markup in tests (`tests/forms.test.ts`).

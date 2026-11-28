@@ -1,0 +1,11 @@
+<main>
+  <h1>Two-factor authentication</h1>
+  <form action="/sessions/two-factor" method="post" id="otp-form">
+    <input type="hidden" name="authenticity_token" value="abc123" />
+    <label for="app_totp">Authentication code</label>
+    <input type="text" name="app_otp" id="app_totp" autocomplete="one-time-code" inputmode="numeric" maxlength="6" placeholder="XXXXXX" />
+    <button type="submit">Verify</button>
+    <p>Open your two-factor authenticator (TOTP) app or browser extension to view your authentication code.</p>
+  </form>
+  <form action="/search"><input type="search" name="q" placeholder="Search" /></form>
+</main>

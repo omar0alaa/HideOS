@@ -59,6 +59,28 @@ const logins = [
   { id: "pt-1", title: "Practice Test Automation", url: "https://practicetestautomation.com/practice-test-login/", username: "student", password: "Password123", totp: false },
   { id: "lh-1", title: "Local dev", url: "http://localhost:3000", username: "dev", password: "dev", totp: false },
 ];
+// Test card numbers only.
+const cards = [
+  { id: "card-1", title: "Visa", holder: "Omar Khater", number: "4242424242424242", expiry: "04/29", cvv: "123", brand: "visa" },
+  { id: "card-2", title: "Work Mastercard", holder: "Omar Khater", number: "5555555555554444", expiry: "11/27", cvv: "321", brand: "mastercard" },
+];
+const identities = [
+  {
+    id: "id-1",
+    label: "Home",
+    fullName: "Omar Alaa Khater",
+    email: "omar@example.com",
+    phone: "+966 55 123 4567",
+    company: "",
+    address1: "12 King Fahd Road",
+    address2: "Apt 4",
+    city: "Riyadh",
+    region: "Riyadh Province",
+    postalCode: "12345",
+    country: "SA",
+  },
+];
+const code = () => String(randomInt(0, 1_000_000)).padStart(6, "0");
 
 // ------------------------------------------------------------------ matching (docs: "Which logins match a page")
 
@@ -119,7 +141,7 @@ async function handle(req) {
 
   switch (op.type) {
     case "hello":
-      return { paired, unlocked: !state.locked, enabled: true, appVersion: "0.8.0-mock" };
+      return { paired, unlocked: !state.locked, enabled: true, appVersion: "0.10.0-mock", totp: true, cards: true, identities: true };
     case "pair": {
       if (!/^\d{6}$/.test(op.code ?? "")) throw new OpError("invalid", "The pairing code must be 6 digits.");
       log(`pair request from ${op.browserName} with code ${op.code}; auto-${process.env.HIDEOS_MOCK_DENY === "1" ? "denying" : "approving"} in ${PAIR_DELAY} ms`);
@@ -145,8 +167,32 @@ async function handle(req) {
       const l = logins.find((x) => x.id === op.id);
       if (!l) throw new OpError("not_found", "No such login.");
       if (!matches(l.url, op.url)) throw new OpError("mismatch", "That login doesn't belong to this site.");
-      const code = l.totp ? String(randomInt(0, 1_000_000)).padStart(6, "0") : null;
-      return { username: l.username, password: l.password, totp: code };
+      // With copyTotp the real app copies the code to the clipboard; the mock only says so.
+      if (op.copyTotp) return { username: l.username, password: l.password, totp: null, totpCopied: l.totp };
+      return { username: l.username, password: l.password, totp: l.totp ? code() : null, totpCopied: false };
+    }
+    case "totp": {
+      const l = logins.find((x) => x.id === op.id);
+      if (!l || !l.totp) throw new OpError("not_found", "That login has no 2FA code.");
+      if (!matches(l.url, op.url)) throw new OpError("mismatch", "That login isn't for this site.");
+      return { code: code() };
+    }
+    case "card_list":
+      if (!String(op.url).startsWith("https:")) return { cards: [] };
+      return { cards: cards.map(({ id, brand, number, holder }) => ({ id, brand, last4: number.slice(-4), holder, needsApproval: false })) };
+    case "card_fill": {
+      if (!String(op.url).startsWith("https:")) throw new OpError("invalid", "Cards are only filled on https pages.");
+      const c = cards.find((x) => x.id === op.id);
+      if (!c) throw new OpError("not_found", "That entry no longer exists.");
+      return { holder: c.holder, number: c.number, expiry: c.expiry, cvv: c.cvv, brand: c.brand };
+    }
+    case "identity_list":
+      return { identities: identities.map(({ id, label }) => ({ id, label })) };
+    case "identity_fill": {
+      const i = identities.find((x) => x.id === op.id);
+      if (!i) throw new OpError("not_found", "That entry no longer exists.");
+      const { id: _id, label: _label, ...values } = i;
+      return values;
     }
     case "check_save": {
       if (typeof op.username !== "string" || typeof op.password !== "string") throw new OpError("invalid", "username and password are required.");

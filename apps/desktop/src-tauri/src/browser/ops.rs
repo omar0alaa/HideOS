@@ -123,9 +123,39 @@ pub(crate) fn fill(vault: &mut Vault, page: &Site, id: Uuid) -> Result<FillResul
             .totp()
             .and_then(|t| t.now().ok())
             .map(|c| SecretString::new(c.code)),
+        totp_copied: false,
     };
     vault.mark_used(id)?;
     Ok(result)
+}
+
+/// Checks a `totp` without doing it: the login belongs to the page and has
+/// a 2FA secret.
+pub(crate) fn totp_target(
+    vault: &Vault,
+    page: &Site,
+    id: Uuid,
+) -> Result<FillTarget, BrowserError> {
+    let (entry, _) = checked(vault, page, id)?;
+    if entry.totp().is_none() {
+        return Err(BrowserError::new(
+            ErrorCode::NotFound,
+            "That login has no 2FA code.",
+        ));
+    }
+    fill_target(vault, page, id)
+}
+
+/// The login's current 2FA code; records the use.
+pub(crate) fn totp(vault: &mut Vault, page: &Site, id: Uuid) -> Result<SecretString, BrowserError> {
+    let (entry, _) = checked(vault, page, id)?;
+    let code = entry
+        .totp()
+        .ok_or_else(|| BrowserError::new(ErrorCode::NotFound, "That login has no 2FA code."))?
+        .now()
+        .map_err(BrowserError::from)?;
+    vault.mark_used(id)?;
+    Ok(SecretString::new(code.code))
 }
 
 /// Whether a submitted login is new here, a changed password, or already saved.

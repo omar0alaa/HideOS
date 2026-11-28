@@ -12,6 +12,10 @@
 
   let denyButton = $state<HTMLButtonElement>();
 
+  /** "login", "2FA code" or "card": what the browser asks to fill. */
+  const what = $derived(request.kind === "card" ? "card" : request.kind === "code" ? "2FA code" : "login");
+  const plural = $derived(request.kind === "card" ? "cards" : "logins");
+
   // Deny is the default: focusing it means Enter can't fill by accident.
   $effect(() => {
     void request.requestId;
@@ -19,20 +23,20 @@
   });
 </script>
 
-<Modal title="Fill this login in {request.browser}?" onClose={() => onDecide("deny")} width={480}>
+<Modal title="Fill this {what} in {request.browser}?" onClose={() => onDecide("deny")} width={480}>
   <div class="fill">
     <div class="who">
       <span class="avatar">{(request.title || request.site).trim().charAt(0).toUpperCase()}</span>
       <div class="who-text">
         <strong>{request.title || request.site}</strong>
-        <span>{request.username || "No username"}</span>
+        <span>{request.username || (request.kind === "card" ? "Card" : "No username")}</span>
       </div>
     </div>
 
     <dl>
       <dt>Browser</dt>
       <dd>{request.browser}</dd>
-      <dt>Login for</dt>
+      <dt>{request.kind === "card" ? "Site" : "Login for"}</dt>
       <dd class="mono">{request.site}</dd>
       {#if request.page !== request.site}
         <dt>Page</dt>
@@ -41,8 +45,13 @@
     </dl>
 
     <p class="explain">
-      This is the first time {request.browser} asks to fill a login on {request.site}. Allow it only if you just picked
-      this login in the browser.
+      {#if request.kind === "card"}
+        This is the first time {request.browser} asks to fill a card on {request.site}. Allow it only if you just picked
+        this card in the browser. The card's PIN is never filled.
+      {:else}
+        This is the first time {request.browser} asks to fill a login on {request.site}. Allow it only if you just
+        picked this {what} in the browser.
+      {/if}
     </p>
 
     <p class="hint">
@@ -58,7 +67,7 @@
     <button
       class="btn primary pill"
       onclick={() => onDecide("always")}
-      title="{request.browser} fills logins on {request.site} without asking from now on"
+      title="{request.browser} fills {plural} on {request.site} without asking from now on"
     >
       <Icon name="check" size={15} /> Always allow
     </button>

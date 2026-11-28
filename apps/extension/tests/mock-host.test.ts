@@ -127,6 +127,19 @@ describe("mock host over real framing", () => {
       await expect(client.request({ type: "check_save", url, username: "me", password: "b" }, token)).resolves.toEqual({ status: "changed", id: saved.id });
       await expect(client.request({ type: "save", url, username: "me", password: "b", id: saved.id }, token)).resolves.toEqual({ id: saved.id, outcome: "updated" });
 
+      // 0.10: the code goes to the clipboard, not here; cards and identities.
+      await expect(client.request({ type: "fill", url: "https://github.com/", id: "gh-1", copyTotp: true }, token)).resolves.toMatchObject({ totp: null, totpCopied: true });
+      await expect(client.request({ type: "totp", url: "https://github.com/", id: "gh-1" }, token)).resolves.toMatchObject({ code: expect.stringMatching(/^\d{6}$/) });
+      const { cards } = await client.request({ type: "card_list", url: "https://shop.example/" }, token);
+      expect(cards[0]).toEqual({ id: "card-1", brand: "visa", last4: "4242", holder: "Omar Khater", needsApproval: false });
+      expect(JSON.stringify(cards)).not.toContain("4242424242424242");
+      await expect(client.request({ type: "card_fill", url: "http://shop.example/", id: "card-1" }, token)).rejects.toMatchObject({ code: "invalid" });
+      const card = await client.request({ type: "card_fill", url: "https://shop.example/", id: "card-1" }, token);
+      expect(card).toEqual({ holder: "Omar Khater", number: "4242424242424242", expiry: "04/29", cvv: "123", brand: "visa" });
+      const { identities } = await client.request({ type: "identity_list", url: "https://shop.example/" }, token);
+      const home = await client.request({ type: "identity_fill", url: "https://shop.example/", id: identities[0]!.id }, token);
+      expect(home.city).toBe("Riyadh");
+
       const { password } = await client.request({ type: "generate", length: 32 }, token);
       expect(password).toHaveLength(32);
       await expect(client.request({ type: "open_app" }, null)).resolves.toEqual({});
@@ -165,7 +178,8 @@ describe("mock host over real framing", () => {
     const controller = new Controller({ request: (op, token) => client.request(op, token), store, browserName: () => "Edge" });
     try {
       expect(await controller.refresh()).toEqual({ kind: "unpaired" });
-      expect(await controller.startPairing().done).toEqual({ kind: "unlocked", appVersion: "0.8.0-mock" });
+      expect(await controller.startPairing().done).toEqual({ kind: "unlocked", appVersion: "0.10.0-mock" });
+      expect(await controller.features()).toEqual({ totp: true, cards: true, identities: true });
       const { logins } = await controller.call({ type: "list", url: "https://the-internet.herokuapp.com/login" });
       expect(logins[0]?.username).toBe("tomsmith");
 

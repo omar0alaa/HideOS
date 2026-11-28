@@ -3,6 +3,7 @@
 //! browsers. The contract is `docs/browser-extension.md`.
 
 mod caller;
+mod forms;
 mod ops;
 mod pairings;
 mod passkeys;
@@ -23,14 +24,15 @@ use std::{
 use hide_agent::{
     BrowserOp, BrowserResult, ErrorCode, Response,
     browser::{
-        DEFAULT_GENERATED_LEN, GenerateResult, HelloInfo, ListResult, NATIVE_HOST_EXE, PairResult,
-        PasskeyListResult, SaveResult,
+        CardListResult, DEFAULT_GENERATED_LEN, GenerateResult, HelloInfo, IdentityListResult,
+        ListResult, NATIVE_HOST_EXE, PairResult, PasskeyListResult, SaveResult, TotpResult,
     },
     server::ClientInfo,
 };
 use hide_core::{PasswordOptions, SecretString, Uuid, Vault, generator};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
+use zeroize::Zeroizing;
 
 use crate::{
     AppState,
@@ -39,7 +41,7 @@ use crate::{
     palette,
 };
 use caller::{BrowserProgram, Proc};
-use pairings::{Lookup, Paired};
+use pairings::{Lookup, Paired, SiteKind};
 pub(crate) use pairings::{PairedBrowser, Pairings};
 use register::BrowserRegistration;
 
@@ -113,16 +115,38 @@ pub(crate) enum FillAnswer {
     Busy,
 }
 
+/// What a first fill on a site would hand out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FillKind {
+    Login,
+    /// A login's 2FA code, for a one-time-code field.
+    Code,
+    Card,
+}
+
+impl FillKind {
+    /// Which list "Always allow" adds the site to.
+    fn sites(self) -> SiteKind {
+        match self {
+            FillKind::Login | FillKind::Code => SiteKind::Logins,
+            FillKind::Card => SiteKind::Cards,
+        }
+    }
+}
+
 /// What the fill approval dialog shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FillAsk {
+    pub(crate) kind: FillKind,
     /// The paired browser's name, e.g. "Chrome".
     pub(crate) browser: String,
-    /// The site the login is for, e.g. `github.com`.
+    /// The site the login is for, e.g. `github.com`; for a card, the page's.
     pub(crate) site: String,
     /// The page asking, e.g. `gist.github.com`.
     pub(crate) page: String,
     pub(crate) title: String,
+    /// The login's username, or a card's `Visa ending in 4242`.
     pub(crate) username: String,
 }
 
@@ -200,6 +224,11 @@ pub(crate) trait Backend {
     fn cancel_pair(&self, code: &str, origin: &str);
     /// Blocks until the user answers a first fill on a site, or the timeout.
     fn ask_fill(&self, ask: &FillAsk) -> FillAnswer;
+    /// "Copy the 2FA code after filling a login" is on.
+    fn copy_totp_enabled(&self) -> bool;
+    /// Copies a 2FA code with the app's clipboard rules (cleared after the
+    /// user's timeout, kept out of clipboard history); false if it failed.
+    fn copy_code(&self, code: &SecretString) -> bool;
     fn show_main(&self);
     /// Adds to the activity log.
     fn record(&self, event: Event);
@@ -306,6 +335,9 @@ fn run(
                 | BrowserOp::Save { .. }
                 | BrowserOp::PasskeyCreate { .. }
                 | BrowserOp::PasskeyGet { .. }
+                | BrowserOp::Totp { .. }
+                | BrowserOp::CardFill { .. }
+                | BrowserOp::IdentityFill { .. }
         ) {
             b.record(Event::new(Kind::BrowserLocked).who(&paired.name));
         }
@@ -317,24 +349,104 @@ fn run(
             let Some(page) = site::Site::page(&url) else {
                 return Ok(BrowserResult::List(ListResult { logins: Vec::new() }));
             };
-            let approved = approved_sites(b, &paired)?;
+            let approved = approved_sites(b, &paired, SiteKind::Logins)?;
             let logins =
                 b.read(|v| Ok(ops::list(v, &page, |s| approved.iter().any(|a| a == s))))?;
             Ok(BrowserResult::List(ListResult { logins }))
         }
-        BrowserOp::Fill { url, id } => {
+        BrowserOp::Fill { url, id, copy_totp } => {
             let page = ops::page(&url)?;
             let target = b.read(|v| ops::fill_target(v, &page, id))?;
-            let filled = Event::new(Kind::BrowserFilled)
+            let title = target.title.clone();
+            let event = |kind: Kind| {
+                Event::new(kind)
+                    .who(&paired.name)
+                    .what(&title)
+                    .site(&page.display_host())
+            };
+            if !approved_sites(b, &paired, SiteKind::Logins)?.contains(&target.site) {
+                approve_fill(b, &paired, &page, FillKind::Login, target)?;
+            }
+            let mut result = b.write(|v| ops::fill(v, &page, id))?;
+            b.record(event(Kind::BrowserFilled));
+            // The extension asked for the code to go to the clipboard: it
+            // never gets it back, copied or not.
+            if copy_totp && let Some(code) = result.totp.take() {
+                result.totp_copied = b.copy_totp_enabled() && b.copy_code(&code);
+                if result.totp_copied {
+                    b.record(event(Kind::BrowserCodeCopied));
+                }
+            }
+            Ok(BrowserResult::Fill(result))
+        }
+        BrowserOp::Totp { url, id } => {
+            let page = ops::page(&url)?;
+            let target = b.read(|v| ops::totp_target(v, &page, id))?;
+            let filled = Event::new(Kind::BrowserCodeFilled)
                 .who(&paired.name)
                 .what(&target.title)
                 .site(&page.display_host());
-            if !approved_sites(b, &paired)?.contains(&target.site) {
-                approve_fill(b, &paired, &page, target)?;
+            if !approved_sites(b, &paired, SiteKind::Logins)?.contains(&target.site) {
+                approve_fill(b, &paired, &page, FillKind::Code, target)?;
             }
-            let result = b.write(|v| ops::fill(v, &page, id))?;
+            let code = b.write(|v| ops::totp(v, &page, id))?;
             b.record(filled);
-            Ok(BrowserResult::Fill(result))
+            Ok(BrowserResult::Totp(TotpResult { code }))
+        }
+        BrowserOp::CardList { url } => {
+            // Cards are only for https pages; anything else simply has none.
+            let Some(page) = site::Site::page(&url).filter(site::Site::is_https) else {
+                return Ok(BrowserResult::CardList(CardListResult {
+                    cards: Vec::new(),
+                }));
+            };
+            let approved =
+                approved_sites(b, &paired, SiteKind::Cards)?.contains(&page.display_host());
+            let cards = b.read(|v| Ok(forms::card_list(v, approved)))?;
+            Ok(BrowserResult::CardList(CardListResult { cards }))
+        }
+        BrowserOp::CardFill { url, id } => {
+            let page = forms::card_page(&url)?;
+            let site = page.display_host();
+            let target = b.read(|v| forms::card_target(v, id))?;
+            let filled = Event::new(Kind::BrowserCardFilled)
+                .who(&paired.name)
+                .what(&target.title)
+                .site(&site);
+            if !approved_sites(b, &paired, SiteKind::Cards)?.contains(&site) {
+                let target = ops::FillTarget {
+                    site: site.clone(),
+                    title: target.title,
+                    username: target.label,
+                };
+                approve_fill(b, &paired, &page, FillKind::Card, target)?;
+            }
+            let result = b.write(|v| forms::card_fill(v, id))?;
+            b.record(filled);
+            Ok(BrowserResult::CardFill(Box::new(result)))
+        }
+        BrowserOp::IdentityList { url } => {
+            if site::Site::page(&url).is_none() {
+                return Ok(BrowserResult::IdentityList(IdentityListResult {
+                    identities: Vec::new(),
+                }));
+            }
+            let identities = b.read(|v| Ok(forms::identity_list(v)))?;
+            Ok(BrowserResult::IdentityList(IdentityListResult {
+                identities,
+            }))
+        }
+        BrowserOp::IdentityFill { url, id } => {
+            // No secrets in an identity, so no approval, but a web page only.
+            let page = ops::page(&url)?;
+            let (title, result) = b.write(|v| forms::identity_fill(v, id))?;
+            b.record(
+                Event::new(Kind::BrowserIdentityFilled)
+                    .who(&paired.name)
+                    .what(&title)
+                    .site(&page.display_host()),
+            );
+            Ok(BrowserResult::IdentityFill(Box::new(result)))
         }
         BrowserOp::CheckSave {
             url,
@@ -464,6 +576,9 @@ fn hello(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<Hell
         app_version: b.app_version(),
         problem,
         passkeys: true,
+        totp: true,
+        cards: true,
+        identities: true,
     })
 }
 
@@ -571,20 +686,26 @@ fn authorize(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<
     Ok(paired)
 }
 
-fn approved_sites(b: &impl Backend, paired: &Paired) -> BrowserResultOf<Vec<String>> {
+fn approved_sites(
+    b: &impl Backend,
+    paired: &Paired,
+    kind: SiteKind,
+) -> BrowserResultOf<Vec<String>> {
     b.pairings()?
-        .sites(paired.id)
+        .sites(paired.id, kind)
         .map_err(BrowserError::internal)
 }
 
-/// Asks the user before a browser's first fill on a site.
+/// Asks the user before a browser's first fill of `kind` on a site.
 fn approve_fill(
     b: &impl Backend,
     paired: &Paired,
     page: &site::Site,
+    kind: FillKind,
     target: ops::FillTarget,
 ) -> BrowserResultOf<()> {
     let ask = FillAsk {
+        kind,
         browser: paired.name.clone(),
         site: target.site,
         page: page.display_host(),
@@ -603,7 +724,7 @@ fn approve_fill(
         FillAnswer::Once => Ok(()),
         FillAnswer::Always => {
             b.pairings()?
-                .allow_site(paired.id, &ask.site)
+                .allow_site(paired.id, kind.sites(), &ask.site)
                 .map_err(BrowserError::internal)?;
             Ok(())
         }
@@ -672,6 +793,7 @@ struct PendingPair {
 #[serde(rename_all = "camelCase")]
 pub struct FillRequest {
     request_id: u64,
+    kind: FillKind,
     browser: String,
     site: String,
     page: String,
@@ -694,6 +816,8 @@ struct PendingFill {
 
 pub(crate) struct BrowserState {
     enabled: AtomicBool,
+    /// "Copy the 2FA code after filling a login".
+    copy_totp: AtomicBool,
     pairings: OnceLock<Pairings>,
     pending: Mutex<Option<PendingPair>>,
     fills: Mutex<Vec<PendingFill>>,
@@ -706,6 +830,7 @@ impl Default for BrowserState {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(true),
+            copy_totp: AtomicBool::new(true),
             pairings: OnceLock::new(),
             pending: Mutex::new(None),
             fills: Mutex::new(Vec::new()),
@@ -724,10 +849,13 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// background. Never fails startup.
 pub(crate) fn setup(app: &AppHandle) {
     let state = &app.state::<AppState>().browser;
-    state.enabled.store(
-        palette::load_settings(app).browser_extension,
-        Ordering::Relaxed,
-    );
+    let settings = palette::load_settings(app);
+    state
+        .enabled
+        .store(settings.browser_extension, Ordering::Relaxed);
+    state
+        .copy_totp
+        .store(settings.browser_copy_totp, Ordering::Relaxed);
     if let Ok(dir) = crate::config_dir(app) {
         let _ = state.pairings.set(Pairings::new(dir.join("browsers.json")));
     }
@@ -926,6 +1054,7 @@ impl Backend for TauriBackend<'_> {
         let id = browser.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let request = FillRequest {
             request_id: id,
+            kind: ask.kind,
             browser: ask.browser.clone(),
             site: ask.site.clone(),
             page: ask.page.clone(),
@@ -956,6 +1085,14 @@ impl Backend for TauriBackend<'_> {
             Waited::Answer(FillDecision::Deny) | Waited::Gone => FillAnswer::Denied,
             Waited::Timeout => FillAnswer::Timeout,
         }
+    }
+
+    fn copy_totp_enabled(&self) -> bool {
+        self.state.browser.copy_totp.load(Ordering::Relaxed)
+    }
+
+    fn copy_code(&self, code: &SecretString) -> bool {
+        crate::copy_and_schedule_clear(self.state, Zeroizing::new(code.expose().to_owned())).is_ok()
     }
 
     fn show_main(&self) {
@@ -1002,6 +1139,8 @@ pub(crate) fn handle(
 #[serde(rename_all = "camelCase")]
 pub struct BrowserStatus {
     enabled: bool,
+    /// "Copy the 2FA code after filling a login".
+    copy_totp: bool,
     /// Where the native host should be, next to the app.
     host_path: String,
     host_found: bool,
@@ -1043,6 +1182,7 @@ fn status(app: &AppHandle, state: &AppState) -> BrowserStatus {
     };
     BrowserStatus {
         enabled: state.browser.enabled.load(Ordering::Relaxed),
+        copy_totp: state.browser.copy_totp.load(Ordering::Relaxed),
         host_path: host.as_deref().map(display_path).unwrap_or_default(),
         host_found: host.as_deref().is_some_and(Path::is_file),
         manifest_dir: dir.as_deref().map(display_path).unwrap_or_default(),
@@ -1140,6 +1280,22 @@ pub fn browser_set_enabled(
     Ok(enabled)
 }
 
+/// "Copy the 2FA code after filling a login".
+#[tauri::command]
+pub fn browser_set_copy_totp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<bool> {
+    state.touch();
+    let mut settings = palette::load_settings(&app);
+    settings.browser_copy_totp = enabled;
+    palette::save_settings(&app, &settings)
+        .map_err(|e| CommandError::Failed(format!("Couldn't save settings: {e}")))?;
+    state.browser.copy_totp.store(enabled, Ordering::Relaxed);
+    Ok(enabled)
+}
+
 /// The pairing request waiting for an answer, for a UI that (re)loads.
 #[tauri::command]
 pub fn browser_pair_pending(state: State<'_, AppState>) -> Option<PairRequest> {
@@ -1232,6 +1388,9 @@ mod tests {
         shown: Cell<bool>,
         cancelled: RefCell<Vec<(String, String)>>,
         events: RefCell<Vec<Event>>,
+        copy_totp: Cell<bool>,
+        /// What went to the clipboard; `None` makes copying fail.
+        copied: RefCell<Option<Vec<String>>>,
     }
 
     impl TestApp {
@@ -1265,6 +1424,8 @@ mod tests {
                 shown: Cell::new(false),
                 cancelled: RefCell::new(Vec::new()),
                 events: RefCell::new(Vec::new()),
+                copy_totp: Cell::new(true),
+                copied: RefCell::new(Some(Vec::new())),
             }
         }
 
@@ -1406,6 +1567,18 @@ mod tests {
             self.fills_asked.borrow_mut().push(ask.clone());
             self.fill_answer.get()
         }
+        fn copy_totp_enabled(&self) -> bool {
+            self.copy_totp.get()
+        }
+        fn copy_code(&self, code: &SecretString) -> bool {
+            match self.copied.borrow_mut().as_mut() {
+                Some(list) => {
+                    list.push(code.expose().to_owned());
+                    true
+                }
+                None => false,
+            }
+        }
         fn show_main(&self) {
             self.shown.set(true);
         }
@@ -1448,6 +1621,7 @@ mod tests {
         BrowserOp::Fill {
             url: url.into(),
             id,
+            copy_totp: false,
         }
     }
 
@@ -1756,6 +1930,7 @@ mod tests {
         assert_eq!(
             app.fills_asked.borrow().as_slice(),
             [FillAsk {
+                kind: FillKind::Login,
                 browser: "Chrome".into(),
                 site: "github.com".into(),
                 page: "gist.github.com".into(),
@@ -2618,5 +2793,502 @@ mod tests {
             "get": { "op": get, "result": assertion },
         });
         std::fs::write(path, serde_json::to_string_pretty(&vectors).unwrap() + "\n").unwrap();
+    }
+
+    // ------------------------------------------------- 2FA codes, cards, identities
+
+    const SHOP: &str = "https://shop.example.com/checkout";
+
+    fn with_totp(mut e: Entry) -> Entry {
+        if let EntryKind::Password { totp, .. } = &mut e.kind {
+            *totp = Some(TotpConfig::new("GitHub", "omar", "JBSWY3DPEHPK3PXP"));
+        }
+        e
+    }
+
+    fn copy_fill_op(url: &str, id: Uuid) -> BrowserOp {
+        BrowserOp::Fill {
+            url: url.into(),
+            id,
+            copy_totp: true,
+        }
+    }
+
+    fn visa() -> Entry {
+        let mut e =
+            Entry::card("Visa", "Omar Khater", "4242 4242 4242 4242", "04/29", "123").unwrap();
+        if let EntryKind::Card { pin, .. } = &mut e.kind {
+            *pin = "9876".into();
+        }
+        e
+    }
+
+    fn home() -> Entry {
+        let mut e = Entry::identity("Home", "Omar Khater", "omar@example.com");
+        if let EntryKind::Identity {
+            city,
+            postal_code,
+            country,
+            ..
+        } = &mut e.kind
+        {
+            *city = "Riyadh".into();
+            *postal_code = "12345".into();
+            *country = "SA".into();
+        }
+        e
+    }
+
+    fn cards(app: &TestApp, token: &str, url: &str) -> Vec<hide_agent::browser::BrowserCard> {
+        match app.ok(Some(token), BrowserOp::CardList { url: url.into() }) {
+            BrowserResult::CardList(r) => r.cards,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn card_fill(
+        app: &TestApp,
+        token: &str,
+        url: &str,
+        id: Uuid,
+    ) -> hide_agent::browser::CardFillResult {
+        match app.ok(
+            Some(token),
+            BrowserOp::CardFill {
+                url: url.into(),
+                id,
+            },
+        ) {
+            BrowserResult::CardFill(r) => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_says_what_the_app_fills() {
+        let app = TestApp::new();
+        let h = hello(&app, None);
+        assert!(h.passkeys && h.totp && h.cards && h.identities);
+    }
+
+    #[test]
+    fn a_fill_can_copy_the_2fa_code_instead_of_sending_it() {
+        let app = TestApp::new();
+        let gh = app.add(with_totp(login(
+            "GitHub",
+            "omar",
+            "gh-pw",
+            "https://github.com",
+        )));
+        let plain = app.add(login("Plain", "me", "pw", "https://github.com"));
+        let token = app.pair();
+        app.fill_answer.set(FillAnswer::Always);
+        app.recorded();
+
+        // Copied by the app; the reply never holds the code.
+        let BrowserResult::Fill(f) = app.ok(Some(&token), copy_fill_op("https://github.com/", gh))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (f.username.as_str(), f.password.expose()),
+            ("omar", "gh-pw")
+        );
+        assert!(f.totp.is_none() && f.totp_copied);
+        let copied = app.copied.borrow().clone().unwrap();
+        assert_eq!(copied.len(), 1);
+        assert!(copied[0].len() == 6 && copied[0].bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(
+            app.recorded(),
+            [Kind::BrowserFilled, Kind::BrowserCodeCopied]
+        );
+
+        // The switch is off: nothing copied, and still nothing sent.
+        app.copy_totp.set(false);
+        let BrowserResult::Fill(f) = app.ok(Some(&token), copy_fill_op("https://github.com/", gh))
+        else {
+            panic!()
+        };
+        assert!(f.totp.is_none() && !f.totp_copied);
+        assert_eq!(app.copied.borrow().as_ref().unwrap().len(), 1);
+        assert_eq!(app.recorded(), [Kind::BrowserFilled]);
+
+        // The clipboard fails, or the login has no 2FA secret.
+        app.copy_totp.set(true);
+        *app.copied.borrow_mut() = None;
+        let BrowserResult::Fill(f) = app.ok(Some(&token), copy_fill_op("https://github.com/", gh))
+        else {
+            panic!()
+        };
+        assert!(f.totp.is_none() && !f.totp_copied);
+        *app.copied.borrow_mut() = Some(Vec::new());
+        let BrowserResult::Fill(f) =
+            app.ok(Some(&token), copy_fill_op("https://github.com/", plain))
+        else {
+            panic!()
+        };
+        assert!(f.totp.is_none() && !f.totp_copied);
+        assert!(app.copied.borrow().as_ref().unwrap().is_empty());
+
+        // An extension from before 0.10 still gets the code, and nothing is copied.
+        let f = fill(&app, &token, "https://github.com/", gh);
+        assert_eq!(f.totp.map(|c| c.len()), Some(6));
+        assert!(!f.totp_copied);
+        assert!(app.copied.borrow().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_2fa_code_for_a_one_time_code_field() {
+        let app = TestApp::new();
+        let gh = app.add(with_totp(login(
+            "GitHub",
+            "omar",
+            "gh-pw",
+            "https://github.com",
+        )));
+        let plain = app.add(login("Plain", "me", "pw", "https://github.com"));
+        let token = app.pair();
+        app.recorded();
+        let totp = |url: &str, id: Uuid| BrowserOp::Totp {
+            url: url.into(),
+            id,
+        };
+
+        // Like a login: the first time on a site asks, here for a code.
+        app.fill_answer.set(FillAnswer::Denied);
+        assert_eq!(
+            app.err(Some(&token), totp("https://github.com/", gh)),
+            ErrorCode::Denied
+        );
+        assert_eq!(app.fills_asked.borrow()[0].kind, FillKind::Code);
+        assert_eq!(app.fills_asked.borrow()[0].username, "omar");
+        assert!(app.entry(gh).last_used.is_none());
+        assert_eq!(app.recorded(), [Kind::BrowserDenied]);
+
+        app.fill_answer.set(FillAnswer::Always);
+        let BrowserResult::Totp(t) = app.ok(Some(&token), totp("https://github.com/login", gh))
+        else {
+            panic!()
+        };
+        assert!(t.code.len() == 6 && t.code.expose().bytes().all(|b| b.is_ascii_digit()));
+        assert!(app.entry(gh).last_used.is_some());
+        assert_eq!(app.recorded(), [Kind::BrowserCodeFilled]);
+        // "Always allow" for a code allows the login's site, as for a fill.
+        assert!(!list(&app, &token, "https://github.com/")[0].needs_approval);
+        let asked = app.fills_asked.borrow().len();
+        fill(&app, &token, "https://github.com/", gh);
+        assert_eq!(app.fills_asked.borrow().len(), asked);
+
+        // No 2FA secret, another site's login, an unknown one.
+        assert_eq!(
+            app.err(Some(&token), totp("https://github.com/", plain)),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            app.err(Some(&token), totp("https://evil.io/", gh)),
+            ErrorCode::Mismatch
+        );
+        assert_eq!(
+            app.err(Some(&token), totp("https://github.com/", Uuid::new_v4())),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            app.err(Some(&token), totp("chrome://x", gh)),
+            ErrorCode::Invalid
+        );
+    }
+
+    #[test]
+    fn cards_are_listed_without_their_numbers_and_filled_after_approval() {
+        let app = TestApp::new();
+        let card = app.add(visa());
+        let gh = app.add(login("GitHub", "omar", "gh-pw", "https://shop.example.com"));
+        let token = app.pair();
+        app.recorded();
+
+        let listed = cards(&app, &token, SHOP);
+        assert_eq!(listed.len(), 1);
+        let c = &listed[0];
+        assert_eq!(
+            (c.id, c.brand.as_str(), c.last4.as_str(), c.holder.as_str()),
+            (card, "visa", "4242", "Omar Khater")
+        );
+        assert!(c.needs_approval);
+        // Enough to pick one, nothing more.
+        let sent = serde_json::to_value(&listed).unwrap();
+        let mut keys: Vec<&String> = sent[0].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["brand", "holder", "id", "last4", "needsApproval"]);
+        assert!(!sent.to_string().contains("4242424242424242"));
+        // Only https pages have cards.
+        assert!(cards(&app, &token, "http://shop.example.com/").is_empty());
+        assert!(cards(&app, &token, "chrome://settings").is_empty());
+        for url in ["http://shop.example.com/", "file:///x"] {
+            assert_eq!(
+                app.err(
+                    Some(&token),
+                    BrowserOp::CardFill {
+                        url: url.into(),
+                        id: card
+                    }
+                ),
+                ErrorCode::Invalid
+            );
+        }
+        assert!(app.fills_asked.borrow().is_empty());
+
+        // The first card fill on a site asks, for the page's site.
+        app.fill_answer.set(FillAnswer::Denied);
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::CardFill {
+                    url: SHOP.into(),
+                    id: card
+                }
+            ),
+            ErrorCode::Denied
+        );
+        assert_eq!(
+            app.fills_asked.borrow().as_slice(),
+            [FillAsk {
+                kind: FillKind::Card,
+                browser: "Chrome".into(),
+                site: "shop.example.com".into(),
+                page: "shop.example.com".into(),
+                title: "Visa".into(),
+                username: "Visa ending in 4242".into(),
+            }]
+        );
+        assert!(app.entry(card).last_used.is_none());
+        assert_eq!(app.recorded(), [Kind::BrowserDenied]);
+
+        // Approved: everything but the PIN.
+        app.fill_answer.set(FillAnswer::Always);
+        let filled = card_fill(&app, &token, SHOP, card);
+        assert_eq!(filled.holder, "Omar Khater");
+        assert_eq!(filled.number.expose(), "4242424242424242");
+        assert_eq!(filled.expiry, "04/29");
+        assert_eq!(filled.cvv.expose(), "123");
+        assert_eq!(filled.brand, "visa");
+        assert!(!serde_json::to_string(&filled).unwrap().contains("9876"));
+        assert!(app.entry(card).last_used.is_some());
+        assert_eq!(app.recorded(), [Kind::BrowserCardFilled]);
+
+        // Remembered for cards on this site only, and apart from logins.
+        app.fill_answer.set(FillAnswer::Denied);
+        assert!(!cards(&app, &token, SHOP)[0].needs_approval);
+        card_fill(&app, &token, "https://shop.example.com/other", card);
+        assert!(
+            list(&app, &token, SHOP)[0].needs_approval,
+            "cards don't approve logins"
+        );
+        assert_eq!(app.err(Some(&token), fill_op(SHOP, gh)), ErrorCode::Denied);
+        assert!(cards(&app, &token, "https://other.example.com/")[0].needs_approval);
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::CardFill {
+                    url: "https://other.example.com/".into(),
+                    id: card
+                }
+            ),
+            ErrorCode::Denied
+        );
+        // Another pairing asks again; forgetting the sites asks again.
+        let other = app.pair();
+        assert!(cards(&app, &other, SHOP)[0].needs_approval);
+        let id = app
+            .pairings
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.approved_card_sites == 1)
+            .unwrap()
+            .id;
+        assert!(app.pairings.forget_sites(id).unwrap());
+        assert!(cards(&app, &token, SHOP)[0].needs_approval);
+
+        // Not a card, or gone.
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::CardFill {
+                    url: SHOP.into(),
+                    id: gh
+                }
+            ),
+            ErrorCode::Mismatch
+        );
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::CardFill {
+                    url: SHOP.into(),
+                    id: Uuid::new_v4()
+                }
+            ),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn logins_approved_on_a_site_dont_approve_cards() {
+        let app = TestApp::new();
+        let card = app.add(visa());
+        let gh = app.add(login("Shop", "omar", "pw", "https://shop.example.com"));
+        let token = app.pair();
+        app.fill_answer.set(FillAnswer::Always);
+        fill(&app, &token, SHOP, gh);
+        assert!(cards(&app, &token, SHOP)[0].needs_approval);
+        let asked = app.fills_asked.borrow().len();
+        card_fill(&app, &token, SHOP, card);
+        assert_eq!(app.fills_asked.borrow().len(), asked + 1);
+        assert_eq!(
+            app.fills_asked.borrow().last().unwrap().kind,
+            FillKind::Card
+        );
+    }
+
+    #[test]
+    fn identities_fill_without_asking() {
+        let app = TestApp::new();
+        let id = app.add(home());
+        let mut untitled = Entry::identity("", "Sara Ali", "");
+        untitled.title = String::new();
+        let untitled = app.add(untitled);
+        let card = app.add(visa());
+        let token = app.pair();
+        app.recorded();
+
+        let BrowserResult::IdentityList(l) =
+            app.ok(Some(&token), BrowserOp::IdentityList { url: SHOP.into() })
+        else {
+            panic!()
+        };
+        let labels: Vec<(Uuid, String)> =
+            l.identities.into_iter().map(|i| (i.id, i.label)).collect();
+        assert!(labels.contains(&(id, "Home".to_string())));
+        assert!(labels.contains(&(untitled, "Sara Ali".to_string())));
+        assert_eq!(labels.len(), 2);
+        // http pages too: nothing secret in them.
+        let BrowserResult::IdentityList(l) = app.ok(
+            Some(&token),
+            BrowserOp::IdentityList {
+                url: "http://a.com/".into(),
+            },
+        ) else {
+            panic!()
+        };
+        assert_eq!(l.identities.len(), 2);
+
+        let BrowserResult::IdentityFill(f) = app.ok(
+            Some(&token),
+            BrowserOp::IdentityFill {
+                url: SHOP.into(),
+                id,
+            },
+        ) else {
+            panic!()
+        };
+        assert_eq!(f.full_name, "Omar Khater");
+        assert_eq!(f.email, "omar@example.com");
+        assert_eq!(
+            (f.city.as_str(), f.postal_code.as_str(), f.country.as_str()),
+            ("Riyadh", "12345", "SA")
+        );
+        assert!(
+            app.fills_asked.borrow().is_empty(),
+            "no approval for identities"
+        );
+        assert!(app.entry(id).last_used.is_some());
+        assert_eq!(app.recorded(), [Kind::BrowserIdentityFilled]);
+
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::IdentityFill {
+                    url: SHOP.into(),
+                    id: card
+                }
+            ),
+            ErrorCode::Mismatch
+        );
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::IdentityFill {
+                    url: "about:blank".into(),
+                    id
+                }
+            ),
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            app.err(
+                Some(&token),
+                BrowserOp::IdentityFill {
+                    url: SHOP.into(),
+                    id: Uuid::new_v4()
+                }
+            ),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn form_ops_need_a_pairing_the_right_browser_and_an_unlocked_vault() {
+        let app = TestApp::new();
+        let gh = app.add(with_totp(login(
+            "GitHub",
+            "omar",
+            "pw",
+            "https://github.com",
+        )));
+        let card = app.add(visa());
+        let id = app.add(home());
+        let ops = || {
+            [
+                BrowserOp::Totp {
+                    url: "https://github.com/".into(),
+                    id: gh,
+                },
+                BrowserOp::CardList { url: SHOP.into() },
+                BrowserOp::CardFill {
+                    url: SHOP.into(),
+                    id: card,
+                },
+                BrowserOp::IdentityList { url: SHOP.into() },
+                BrowserOp::IdentityFill {
+                    url: SHOP.into(),
+                    id,
+                },
+            ]
+        };
+        for op in ops() {
+            assert_eq!(app.err(None, op.clone()), ErrorCode::Unpaired);
+            assert_eq!(app.err(Some("made-up"), op), ErrorCode::Unpaired);
+        }
+        let token = app.pair();
+        app.fill_answer.set(FillAnswer::Always);
+
+        *app.chain.borrow_mut() = chain(r"C:\Tools\evil.exe");
+        for op in ops() {
+            assert_eq!(app.err(Some(&token), op), ErrorCode::Unpaired);
+        }
+        *app.chain.borrow_mut() = chain(CHROME);
+
+        app.recorded();
+        app.lock();
+        for op in ops() {
+            assert_eq!(app.err(Some(&token), op), ErrorCode::Locked);
+        }
+        // Asking for values while locked is recorded; listing isn't.
+        assert_eq!(app.recorded(), [Kind::BrowserLocked; 3]);
+
+        app.enabled.set(false);
+        for op in ops() {
+            assert_eq!(app.err(Some(&token), op), ErrorCode::Disabled);
+        }
     }
 }

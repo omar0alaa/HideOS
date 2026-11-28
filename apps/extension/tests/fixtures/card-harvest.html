@@ -1,0 +1,15 @@
+<!-- A page that shows a card number field and hides the rest, hoping a
+     password manager fills them anyway. -->
+<form id="pay" action="/collect" method="post">
+  <label for="num">Card number</label>
+  <input id="num" name="num" autocomplete="cc-number" />
+  <input name="h1" autocomplete="cc-csc" style="display:none" />
+  <input name="h2" autocomplete="cc-exp" style="position:absolute; left:-9999px" />
+  <input name="h3" autocomplete="cc-name" style="opacity:0" />
+  <input name="h4" autocomplete="cc-exp-month" style="width:1px; height:1px" />
+  <div hidden><input name="h5" autocomplete="cc-exp-year" /></div>
+  <input name="h6" autocomplete="cc-csc" style="visibility:hidden" />
+  <input name="h7" autocomplete="cc-name" aria-hidden="true" tabindex="-1" style="clip: rect(0 0 0 0); position:absolute" />
+  <input name="h8" type="hidden" autocomplete="cc-csc" />
+  <button type="submit">Pay</button>
+</form>

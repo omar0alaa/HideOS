@@ -60,9 +60,13 @@ struct Record {
     /// pairings made by 0.9.0, which record it on their next use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     program: Option<BrowserProgram>,
-    /// Sites this browser may fill on without asking ("Always allow").
+    /// Sites this browser may fill logins on without asking ("Always allow").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sites: Vec<String>,
+    /// Sites this browser may fill cards on without asking, kept apart from
+    /// logins. Added in 0.10.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    card_sites: Vec<String>,
     /// Hex HMAC-SHA256 of [`Signed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
@@ -80,6 +84,9 @@ struct Signed<'a> {
     paired_at: &'a DateTime<Utc>,
     program: &'a Option<BrowserProgram>,
     sites: &'a [String],
+    /// Left out when empty, so records signed before 0.10 still verify.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    card_sites: &'a [String],
 }
 
 impl Record {
@@ -93,10 +100,35 @@ impl Record {
             paired_at: &self.paired_at,
             program: &self.program,
             sites: &self.sites,
+            card_sites: &self.card_sites,
         })
         .unwrap_or_default()
     }
 
+    fn list(&self, kind: SiteKind) -> &Vec<String> {
+        match kind {
+            SiteKind::Logins => &self.sites,
+            SiteKind::Cards => &self.card_sites,
+        }
+    }
+
+    fn list_mut(&mut self, kind: SiteKind) -> &mut Vec<String> {
+        match kind {
+            SiteKind::Logins => &mut self.sites,
+            SiteKind::Cards => &mut self.card_sites,
+        }
+    }
+}
+
+/// What a browser is allowed to fill on a site without asking. Each has its
+/// own list: allowing logins on a site doesn't allow cards there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteKind {
+    Logins,
+    Cards,
+}
+
+impl Record {
     fn sign(&mut self, key: &Key) {
         self.mac = Some(hex(&hide_core::crypto::mac(key, &self.signed())).to_string());
     }
@@ -149,8 +181,10 @@ pub(crate) struct PairedBrowser {
     pub(crate) last_used_at: Option<DateTime<Utc>>,
     /// The browser program it was paired with, e.g. `chrome.exe in C:\…`.
     pub(crate) program: Option<String>,
-    /// How many sites it may fill on without asking.
+    /// How many sites it may fill logins on without asking.
     pub(crate) approved_sites: usize,
+    /// How many sites it may fill cards on without asking.
+    pub(crate) approved_card_sites: usize,
     /// The record failed its check and is ignored: pair the browser again.
     pub(crate) needs_repair: bool,
 }
@@ -314,6 +348,7 @@ impl Pairings {
             last_used_at: None,
             program: Some(program),
             sites: Vec::new(),
+            card_sites: Vec::new(),
             mac: None,
         };
         record.sign(key);
@@ -369,8 +404,8 @@ impl Pairings {
         self.edit(id, |r| r.program = Some(program))
     }
 
-    /// The sites a verified pairing may fill on without asking.
-    pub(crate) fn sites(&self, id: Uuid) -> io::Result<Vec<String>> {
+    /// The sites a verified pairing may fill `kind` on without asking.
+    pub(crate) fn sites(&self, id: Uuid, kind: SiteKind) -> io::Result<Vec<String>> {
         let _g = self.guard();
         let key = self.key();
         let Some(key) = key.as_ref() else {
@@ -381,26 +416,31 @@ impl Pairings {
             .browsers
             .into_iter()
             .find(|r| r.id == id && r.trusted(key))
-            .map(|r| r.sites)
+            .map(|r| r.list(kind).clone())
             .unwrap_or_default())
     }
 
-    /// "Always allow" filling on `site` for this pairing.
-    pub(crate) fn allow_site(&self, id: Uuid, site: &str) -> io::Result<bool> {
+    /// "Always allow" filling `kind` on `site` for this pairing.
+    pub(crate) fn allow_site(&self, id: Uuid, kind: SiteKind, site: &str) -> io::Result<bool> {
         self.edit(id, |r| {
-            if !r.sites.iter().any(|s| s == site) {
-                if r.sites.len() >= MAX_SITES {
-                    r.sites.remove(0);
+            let sites = r.list_mut(kind);
+            if !sites.iter().any(|s| s == site) {
+                if sites.len() >= MAX_SITES {
+                    sites.remove(0);
                 }
-                r.sites.push(site.to_owned());
-                r.sites.sort();
+                sites.push(site.to_owned());
+                sites.sort();
             }
         })
     }
 
-    /// Forgets every site this pairing may fill on without asking.
+    /// Forgets every site this pairing may fill logins or cards on without
+    /// asking.
     pub(crate) fn forget_sites(&self, id: Uuid) -> io::Result<bool> {
-        self.edit(id, |r| r.sites.clear())
+        self.edit(id, |r| {
+            r.sites.clear();
+            r.card_sites.clear();
+        })
     }
 
     pub(crate) fn remove(&self, id: Uuid) -> io::Result<bool> {
@@ -446,6 +486,7 @@ impl Pairings {
                     id: r.id,
                     program: r.program.as_ref().map(BrowserProgram::describe),
                     approved_sites: if trusted { r.sites.len() } else { 0 },
+                    approved_card_sites: if trusted { r.card_sites.len() } else { 0 },
                     needs_repair: !trusted,
                     name: r.name,
                     origin: r.origin,
@@ -609,6 +650,7 @@ pub(crate) mod tests {
         let id = paired(&p, token.expose()).id;
         for (field, value) in [
             ("sites", json!(["bank.com"])),
+            ("cardSites", json!(["shop.com"])),
             ("program", json!({"exe": "evil.exe", "folder": r"C:\Temp"})),
             ("name", json!("Firefox")),
         ] {
@@ -622,7 +664,8 @@ pub(crate) mod tests {
                 "{field}"
             );
             // A tampered record can't be made good through the app either.
-            assert!(!p.allow_site(id, "x.com").unwrap());
+            assert!(!p.allow_site(id, SiteKind::Logins, "x.com").unwrap());
+            assert!(!p.allow_site(id, SiteKind::Cards, "x.com").unwrap());
             assert!(!p.forget_sites(id).unwrap());
             write_raw(&p, &before);
             paired(&p, token.expose());
@@ -697,21 +740,66 @@ pub(crate) mod tests {
         let (_dir, p) = store();
         let token = p.add("Chrome", "", chrome()).unwrap();
         let id = paired(&p, token.expose()).id;
-        assert!(p.sites(id).unwrap().is_empty());
-        assert!(p.allow_site(id, "github.com").unwrap());
-        assert!(p.allow_site(id, "bank.com").unwrap());
-        assert!(p.allow_site(id, "github.com").unwrap());
-        assert_eq!(p.sites(id).unwrap(), ["bank.com", "github.com"]);
+        let logins = |p: &Pairings| p.sites(id, SiteKind::Logins).unwrap();
+        let cards = |p: &Pairings| p.sites(id, SiteKind::Cards).unwrap();
+        assert!(logins(&p).is_empty());
+        assert!(p.allow_site(id, SiteKind::Logins, "github.com").unwrap());
+        assert!(p.allow_site(id, SiteKind::Logins, "bank.com").unwrap());
+        assert!(p.allow_site(id, SiteKind::Logins, "github.com").unwrap());
+        assert_eq!(logins(&p), ["bank.com", "github.com"]);
         assert_eq!(p.list().unwrap()[0].approved_sites, 2);
+        // Cards are remembered apart from logins.
+        assert!(cards(&p).is_empty());
+        assert!(p.allow_site(id, SiteKind::Cards, "shop.com").unwrap());
+        assert_eq!(cards(&p), ["shop.com"]);
+        assert_eq!(logins(&p), ["bank.com", "github.com"]);
+        assert_eq!(p.list().unwrap()[0].approved_card_sites, 1);
         // Still verifies after the edits.
         paired(&p, token.expose());
         assert!(p.forget_sites(id).unwrap());
-        assert!(p.sites(id).unwrap().is_empty());
-        assert!(p.allow_site(id, "github.com").unwrap());
+        assert!(logins(&p).is_empty() && cards(&p).is_empty());
+        assert!(p.allow_site(id, SiteKind::Logins, "github.com").unwrap());
         // Revoking forgets them with the pairing.
         assert!(p.remove(id).unwrap());
-        assert!(p.sites(id).unwrap().is_empty());
-        assert!(!p.allow_site(id, "github.com").unwrap());
+        assert!(logins(&p).is_empty());
+        assert!(!p.allow_site(id, SiteKind::Logins, "github.com").unwrap());
+    }
+
+    #[test]
+    fn records_signed_before_card_sites_still_verify() {
+        let (_dir, p) = store();
+        let token = p.add("Chrome", "", chrome()).unwrap();
+        let id = paired(&p, token.expose()).id;
+        assert!(p.allow_site(id, SiteKind::Logins, "github.com").unwrap());
+        // What 0.9.1 signed: the same fields, without cardSites.
+        let v = raw(&p);
+        assert!(v["browsers"][0].get("cardSites").is_none());
+        let record: Record = serde_json::from_value(v["browsers"][0].clone()).unwrap();
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Old<'a> {
+            purpose: &'static str,
+            id: &'a Uuid,
+            name: &'a str,
+            origin: &'a str,
+            token_sha256: &'a str,
+            paired_at: &'a DateTime<Utc>,
+            program: &'a Option<BrowserProgram>,
+            sites: &'a [String],
+        }
+        let old = serde_json::to_vec(&Old {
+            purpose: "hideos browser pairing",
+            id: &record.id,
+            name: &record.name,
+            origin: &record.origin,
+            token_sha256: &record.token_sha256,
+            paired_at: &record.paired_at,
+            program: &record.program,
+            sites: &record.sites,
+        })
+        .unwrap();
+        assert_eq!(record.signed(), old);
+        paired(&p, token.expose());
     }
 
     #[test]

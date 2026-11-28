@@ -1,10 +1,12 @@
 // Messages between the extension's own parts (content scripts, popup,
 // background). These never leave the browser. Passwords appear only in
 // `capture` (content -> background), the reply to `fill`, `do_fill`
-// (background -> one content frame) and the reply to `generate`.
+// (background -> one content frame) and the reply to `generate`; a 2FA code
+// only in the reply to `totp_fill`, card values only in the reply to
+// `card_fill`.
 
 import type { CreateRequest, DomErrorName, GetRequest } from "./passkey";
-import type { LoginMatch, NativeError, PasskeyMatch } from "./protocol";
+import type { CardMatch, CardValues, IdentityMatch, IdentityValues, LoginMatch, NativeError, PasskeyMatch } from "./protocol";
 
 export type Status =
   | { kind: "checking" }
@@ -38,6 +40,17 @@ export type ContentMessage =
   | { type: "pending_save" }
   | { type: "save_bar"; action: "save" | "not_now" | "never" }
   | { type: "open_app" }
+  /** What the app fills besides logins, from its last `hello`. */
+  | { type: "features" }
+  /** "Use a strong password" in a sign-up form's menu. */
+  | { type: "generate" }
+  /** Logins of this site with a 2FA code, for a one-time-code field. */
+  | { type: "totp_list" }
+  | { type: "totp_fill"; id: string }
+  | { type: "card_list" }
+  | { type: "card_fill"; id: string }
+  | { type: "identity_list" }
+  | { type: "identity_fill"; id: string }
   /** A page asked for a passkey: may HideOS answer, and with which ones? */
   | { type: "passkey_begin"; kind: "create"; request: CreateRequest }
   | { type: "passkey_begin"; kind: "get"; request: GetRequest }
@@ -70,8 +83,11 @@ export type PopupMessage =
 
 // background -> content
 export type TabMessage =
-  /** origin: the page origin the login was fetched for; the frame refuses if it has navigated away. */
-  | { type: "do_fill"; username: string; password: string; origin: string }
+  /**
+   * origin: the page origin the login was fetched for; the frame refuses if it has navigated away.
+   * notice: what to say by the filled field, e.g. "2FA code copied".
+   */
+  | { type: "do_fill"; username: string; password: string; origin: string; notice?: string }
   | { type: "show_save_bar"; info: SaveBarInfo }
   | { type: "hide_save_bar" };
 
@@ -86,4 +102,25 @@ export interface ListValue {
 export interface FillValue {
   username: string;
   password: string;
+  /** HideOS copied the login's 2FA code to the clipboard. */
+  totpCopied?: boolean;
 }
+
+/** What the app fills besides logins. All false for an app before 0.10. */
+export interface Features {
+  totp: boolean;
+  cards: boolean;
+  identities: boolean;
+}
+
+export interface CardListValue {
+  cards: CardMatch[];
+  host: string;
+}
+
+export interface IdentityListValue {
+  identities: IdentityMatch[];
+  host: string;
+}
+
+export type { CardValues, IdentityValues };

@@ -2,15 +2,34 @@
 // thing can run under jsdom in tests. Runs in every http(s) frame, but does
 // nothing at all in frames that aren't same-origin with the top page.
 
-import type { ContentMessage, FillValue, ListValue, Reply, SaveBarInfo, TabMessage } from "../shared/messages";
+import type {
+  CardListValue,
+  CardValues,
+  ContentMessage,
+  Features,
+  FillValue,
+  IdentityListValue,
+  IdentityValues,
+  ListValue,
+  Reply,
+  SaveBarInfo,
+  TabMessage,
+} from "../shared/messages";
 import { installCapture } from "./capture";
 import { formFields, type LoginForm } from "./detect";
 import { fillForm } from "./fill";
+import { fillCard, fillIdentity, fillNewPassword, fillOtp } from "./formfill";
+import type { PageForms } from "./forms";
 import { frameAllowed, isTopFrame, type FrameLike } from "./frames";
-import { InlineUi } from "./inline";
+import { InlineUi, loginTargets, type IconTarget, type PickResult } from "./inline";
 import { SaveBar, type BarAction } from "./savebar";
 import { Scanner } from "./scanner";
 import { isVisible } from "./visibility";
+
+/** What the in-page UI says after a login fill when HideOS copied the 2FA code. */
+export const CODE_COPIED = "2FA code copied";
+/** How often to ask again what the app fills, after it said "nothing" (it may have been updated or started). */
+const FEATURES_RETRY_MS = 15_000;
 
 export interface ContentEnv {
   win: Window;
@@ -68,17 +87,76 @@ export function startContent(env: ContentEnv): ContentInstance | null {
     status: { kind: "checking" },
   });
 
+  const listOf = <T>(message: ContentMessage) => send<Reply<T>>(message).catch(() => failReply("the extension was reloaded"));
+  /** Asks the background for values, then fills them with `use`, which says whether anything was filled. */
+  const fillWith = async <T>(message: ContentMessage, use: (value: T) => boolean, notice?: (value: T) => string | undefined): Promise<PickResult> => {
+    const reply = await send<Reply<T>>(message).catch(() => null);
+    if (!reply) return { ok: false, code: "internal", message: "the extension was reloaded" };
+    if (!reply.ok) return { ok: false, code: String(reply.error.code), message: reply.error.message };
+    const filled = use(reply.value);
+    const said = filled ? notice?.(reply.value) : undefined;
+    return said ? { ok: true, filled, notice: said } : { ok: true, filled };
+  };
+
   const ui = new InlineUi(doc, {
-    list: () => send<Reply<ListValue>>({ type: "list" }).catch(() => failReply("the extension was reloaded")),
-    pick: async (form, id) => {
-      const reply = await send<Reply<FillValue>>({ type: "fill", id }).catch(() => null);
-      if (!reply) return { ok: false, code: "internal", message: "the extension was reloaded" };
-      if (!reply.ok) return { ok: false, code: String(reply.error.code), message: reply.error.message };
-      return { ok: true, filled: fillForm(form, reply.value) };
-    },
+    list: () => listOf<ListValue>({ type: "list" }),
+    pick: (form, id) =>
+      fillWith<FillValue>(
+        { type: "fill", id },
+        (v) => fillForm(form, v),
+        (v) => (v.totpCopied ? CODE_COPIED : undefined),
+      ),
     openApp: () => void send({ type: "open_app" }).catch(() => undefined),
+    generate: (form) => fillWith<{ password: string }>({ type: "generate" }, (v) => fillNewPassword(form, v.password)),
+    totpList: () => listOf<ListValue>({ type: "totp_list" }),
+    totpPick: (otp, id) => fillWith<{ code: string }>({ type: "totp_fill", id }, (v) => fillOtp(otp, v.code)),
+    cardList: () => listOf<CardListValue>({ type: "card_list" }),
+    cardPick: (form, id) => fillWith<CardValues>({ type: "card_fill", id }, (v) => fillCard(form, v) > 0),
+    identityList: () => listOf<IdentityListValue>({ type: "identity_list" }),
+    identityPick: (form, id) => fillWith<IdentityValues>({ type: "identity_fill", id }, (v) => fillIdentity(form, v) > 0),
     requireTrusted: env.requireTrusted ?? true,
   });
+
+  // What the app fills besides logins: asked once a page has something for it.
+  let features: Features | null = null;
+  let featuresAt = 0;
+  let asking = false;
+  const https = win.location.protocol === "https:";
+  const wanted = (page: PageForms) => page.otp.length > 0 || (https && page.cards.length > 0) || page.identities.length > 0;
+  const askFeatures = (page: PageForms) => {
+    if (asking || !wanted(page)) return;
+    const none = features !== null && !features.totp && !features.cards && !features.identities;
+    if (features !== null && !(none && Date.now() - featuresAt > FEATURES_RETRY_MS)) return;
+    asking = true;
+    featuresAt = Date.now();
+    void send<Features | null>({ type: "features" })
+      .then((f) => {
+        features = { totp: f?.totp === true, cards: f?.cards === true, identities: f?.identities === true };
+        if (!stopped) applyTargets();
+      })
+      .catch(() => undefined)
+      .finally(() => (asking = false));
+  };
+
+  /** Icons for logins, sign-up passwords, and whatever else the app fills. */
+  const applyTargets = () => {
+    const targets = loginTargets(scanner.forms);
+    for (const form of scanner.forms) {
+      if ((form.step === "signup" || form.step === "change") && form.password && !targets.has(form.password)) {
+        targets.set(form.password, { kind: "new_password", form });
+      }
+    }
+    const page = scanner.page;
+    const add = (el: Element, target: IconTarget) => {
+      if (el instanceof (win as typeof window).HTMLInputElement && !targets.has(el)) targets.set(el, target);
+    };
+    if (features?.totp) for (const otp of page.otp) add(otp.field, { kind: "otp", otp });
+    // Cards only on https pages (the background and the app check again).
+    if (features?.cards && https) for (const form of page.cards) for (const f of form.fields) add(f.el, { kind: "card", form });
+    if (features?.identities) for (const form of page.identities) for (const f of form.fields) add(f.el, { kind: "identity", form });
+    ui.setTargets(targets);
+    askFeatures(page);
+  };
 
   const bar = top
     ? new SaveBar(
@@ -105,7 +183,7 @@ export function startContent(env: ContentEnv): ContentInstance | null {
     intervalMs: env.scanIntervalMs,
     isOwnNode: (n) => ui.isOwnNode(n) || (bar?.isOwnNode(n) ?? false),
     onChange: (forms) => {
-      ui.setForms(forms);
+      applyTargets();
       report(forms, false);
     },
   });
@@ -151,7 +229,10 @@ export function startContent(env: ContentEnv): ContentInstance | null {
         case "do_fill": {
           if (message.origin !== win.location.origin) return { filled: false };
           const form = chooseForm(scanner.scanNow(), doc.activeElement);
-          return { filled: form ? fillForm(form, message) : false };
+          const filled = form ? fillForm(form, message) : false;
+          const field = form?.password ?? form?.username;
+          if (filled && message.notice && field) ui.flash(field, message.notice);
+          return { filled };
         }
         case "show_save_bar":
           bar?.show(message.info);

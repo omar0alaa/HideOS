@@ -563,6 +563,7 @@ mod tests {
         // A known op with bad fields, or a name that isn't one, stays plain.
         for raw in [
             &br#"{"id":9,"op":{"type":"passkey_get","origin":"o"}}"#[..],
+            br#"{"id":9,"op":{"type":"card_fill","url":"https://a.com"}}"#,
             br#"{"id":9,"op":{"type":"<script>"}}"#,
             br#"{"id":9,"op":5}"#,
         ] {
@@ -631,6 +632,7 @@ mod tests {
                         username: "me".into(),
                         password: "pw".into(),
                         totp: None,
+                        totp_copied: true,
                     }),
                 })
             },
@@ -638,7 +640,8 @@ mod tests {
         let fill: Value = serde_json::from_slice(&fill).unwrap();
         assert_eq!(
             fill,
-            json!({"id": 1, "result": {"username": "me", "password": "pw", "totp": null}})
+            json!({"id": 1, "result": {"username": "me", "password": "pw", "totp": null,
+                "totpCopied": true}})
         );
 
         let locked: Value = serde_json::from_slice(&handle(

@@ -45,8 +45,15 @@ pub enum BrowserOp {
     Unpair,
     /// Logins matching the page, without passwords.
     List { url: String },
-    /// One matching login's username, password and current 2FA code.
-    Fill { url: String, id: Uuid },
+    /// One matching login's username, password and current 2FA code. With
+    /// `copy_totp` (0.10 and later) the app copies the code to the clipboard
+    /// instead, if the user lets it, and never sends it back.
+    Fill {
+        url: String,
+        id: Uuid,
+        #[serde(default)]
+        copy_totp: bool,
+    },
     /// Whether a submitted login is new, changed or already saved.
     CheckSave {
         url: String,
@@ -113,6 +120,18 @@ pub enum BrowserOp {
         #[serde(default)]
         allow_credentials: Option<Vec<String>>,
     },
+    /// The current 2FA code of a matching login, for a one-time-code field
+    /// the user clicked. Added in 0.10.
+    Totp { url: String, id: Uuid },
+    /// The vault's cards as a page may list them: brand, last 4 digits and
+    /// holder, never the number. Only for `https:` pages. Added in 0.10.
+    CardList { url: String },
+    /// One card's values for a payment form; never its PIN. Added in 0.10.
+    CardFill { url: String, id: Uuid },
+    /// The vault's identities by a short label. Added in 0.10.
+    IdentityList { url: String },
+    /// One identity's name, contact and address fields. Added in 0.10.
+    IdentityFill { url: String, id: Uuid },
 }
 
 impl BrowserOp {
@@ -132,6 +151,11 @@ impl BrowserOp {
         "passkey_list",
         "passkey_create",
         "passkey_get",
+        "totp",
+        "card_list",
+        "card_fill",
+        "identity_list",
+        "identity_fill",
     ];
 
     /// Ops that work without a paired token.
@@ -167,6 +191,11 @@ pub enum BrowserResult {
     // Boxed: they would make every `Response` twice the size.
     PasskeyCreate(Box<PasskeyCreateResult>),
     PasskeyGet(Box<PasskeyGetResult>),
+    Totp(TotpResult),
+    CardList(CardListResult),
+    CardFill(Box<CardFillResult>),
+    IdentityList(IdentityListResult),
+    IdentityFill(Box<IdentityFillResult>),
     /// `unpair` and `open_app`: an empty object.
     Done,
 }
@@ -193,6 +222,11 @@ impl Serialize for Content<'_> {
             BrowserResult::PasskeyList(r) => r.serialize(s),
             BrowserResult::PasskeyCreate(r) => r.serialize(s),
             BrowserResult::PasskeyGet(r) => r.serialize(s),
+            BrowserResult::Totp(r) => r.serialize(s),
+            BrowserResult::CardList(r) => r.serialize(s),
+            BrowserResult::CardFill(r) => r.serialize(s),
+            BrowserResult::IdentityList(r) => r.serialize(s),
+            BrowserResult::IdentityFill(r) => r.serialize(s),
             BrowserResult::Done => Empty {}.serialize(s),
         }
     }
@@ -218,6 +252,17 @@ pub struct HelloInfo {
     /// out, and the extension then leaves passkeys to the browser.
     #[serde(default)]
     pub passkeys: bool,
+    /// The app takes `totp`, and `copyTotp` on `fill`. Added in 0.10, like
+    /// `cards` and `identities`; an older app leaves them out, and the
+    /// extension then offers none of it.
+    #[serde(default)]
+    pub totp: bool,
+    /// The app takes `card_list` and `card_fill`.
+    #[serde(default)]
+    pub cards: bool,
+    /// The app takes `identity_list` and `identity_fill`.
+    #[serde(default)]
+    pub identities: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -248,8 +293,12 @@ pub struct BrowserLogin {
 pub struct FillResult {
     pub username: String,
     pub password: SecretString,
-    /// The current 2FA code, if the login has a 2FA secret.
+    /// The current 2FA code, if the login has a 2FA secret. Always null for
+    /// a `fill` with `copyTotp`.
     pub totp: Option<SecretString>,
+    /// The app copied the code to the clipboard (`copyTotp`). Added in 0.10.
+    #[serde(default, rename = "totpCopied")]
+    pub totp_copied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +381,71 @@ pub struct PasskeyGetResult {
     pub user_handle: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TotpResult {
+    pub code: SecretString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardListResult {
+    pub cards: Vec<BrowserCard>,
+}
+
+/// A card as listed to the extension: enough to pick it, never the number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserCard {
+    pub id: Uuid,
+    /// `visa`, `mastercard`, …, or empty.
+    pub brand: String,
+    /// The last 4 digits of the number.
+    pub last4: String,
+    pub holder: String,
+    /// Filling it asks the user in the app first: this browser hasn't been
+    /// allowed to fill cards on this site yet.
+    pub needs_approval: bool,
+}
+
+/// What a payment form gets. The PIN is never part of it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardFillResult {
+    pub holder: String,
+    /// Digits only.
+    pub number: SecretString,
+    /// `MM/YY`, or empty.
+    pub expiry: String,
+    pub cvv: SecretString,
+    pub brand: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityListResult {
+    pub identities: Vec<BrowserIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserIdentity {
+    pub id: Uuid,
+    /// The entry's title, or the name in it.
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityFillResult {
+    pub full_name: String,
+    pub email: String,
+    pub phone: String,
+    pub company: String,
+    pub address1: String,
+    pub address2: String,
+    pub city: String,
+    pub region: String,
+    pub postal_code: String,
+    pub country: String,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -392,7 +506,16 @@ mod tests {
             op(json!({"type": "fill", "url": "https://github.com/", "id": id})),
             BrowserOp::Fill {
                 url: "https://github.com/".into(),
-                id
+                id,
+                copy_totp: false
+            }
+        );
+        assert_eq!(
+            op(json!({"type": "fill", "url": "u", "id": id, "copyTotp": true})),
+            BrowserOp::Fill {
+                url: "u".into(),
+                id,
+                copy_totp: true
             }
         );
         assert_eq!(
@@ -498,6 +621,73 @@ mod tests {
     }
 
     #[test]
+    fn form_ops_parse_from_extension_json() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            op(json!({"type": "totp", "url": "https://github.com/", "id": id})),
+            BrowserOp::Totp {
+                url: "https://github.com/".into(),
+                id
+            }
+        );
+        assert_eq!(
+            op(json!({"type": "card_list", "url": "https://shop.example/"})),
+            BrowserOp::CardList {
+                url: "https://shop.example/".into()
+            }
+        );
+        assert_eq!(
+            op(json!({"type": "card_fill", "url": "https://shop.example/", "id": id})),
+            BrowserOp::CardFill {
+                url: "https://shop.example/".into(),
+                id
+            }
+        );
+        assert_eq!(
+            op(json!({"type": "identity_list", "url": "u"})),
+            BrowserOp::IdentityList { url: "u".into() }
+        );
+        assert_eq!(
+            op(json!({"type": "identity_fill", "url": "u", "id": id})),
+            BrowserOp::IdentityFill {
+                url: "u".into(),
+                id
+            }
+        );
+        for (o, rules) in [
+            (
+                BrowserOp::Totp {
+                    url: "u".into(),
+                    id,
+                },
+                (true, true),
+            ),
+            (BrowserOp::CardList { url: "u".into() }, (true, true)),
+            (
+                BrowserOp::CardFill {
+                    url: "u".into(),
+                    id,
+                },
+                (true, true),
+            ),
+            (BrowserOp::IdentityList { url: "u".into() }, (true, true)),
+            (
+                BrowserOp::IdentityFill {
+                    url: "u".into(),
+                    id,
+                },
+                (true, true),
+            ),
+        ] {
+            assert_eq!((o.needs_token(), o.needs_unlocked()), rules, "{o:?}");
+        }
+        // The entry is required.
+        assert!(
+            serde_json::from_value::<BrowserOp>(json!({"type": "card_fill", "url": "u"})).is_err()
+        );
+    }
+
+    #[test]
     fn types_lists_every_op() {
         let id = Uuid::new_v4();
         let all = [
@@ -514,6 +704,11 @@ mod tests {
             json!({"type": "passkey_list", "origin": "o"}),
             json!({"type": "passkey_create", "origin": "o", "userId": "u", "challenge": "c"}),
             json!({"type": "passkey_get", "origin": "o", "id": id, "challenge": "c"}),
+            json!({"type": "totp", "url": "u", "id": id}),
+            json!({"type": "card_list", "url": "u"}),
+            json!({"type": "card_fill", "url": "u", "id": id}),
+            json!({"type": "identity_list", "url": "u"}),
+            json!({"type": "identity_fill", "url": "u", "id": id}),
         ];
         assert_eq!(all.len(), BrowserOp::TYPES.len());
         for (value, name) in all.into_iter().zip(BrowserOp::TYPES) {
@@ -579,9 +774,12 @@ mod tests {
                 app_version: "0.8.0".into(),
                 problem: None,
                 passkeys: true,
+                totp: true,
+                cards: true,
+                identities: false,
             })),
             json!({"paired": true, "unlocked": false, "enabled": true, "appVersion": "0.8.0",
-                "passkeys": true})
+                "passkeys": true, "totp": true, "cards": true, "identities": false})
         );
         assert_eq!(
             content(&BrowserResult::Hello(HelloInfo {
@@ -591,9 +789,13 @@ mod tests {
                 app_version: "0.9.1".into(),
                 problem: Some("Pair again.".into()),
                 passkeys: false,
+                totp: false,
+                cards: false,
+                identities: false,
             })),
             json!({"paired": false, "unlocked": true, "enabled": true, "appVersion": "0.9.1",
-                "problem": "Pair again.", "passkeys": false})
+                "problem": "Pair again.", "passkeys": false, "totp": false, "cards": false,
+                "identities": false})
         );
         assert_eq!(
             content(&BrowserResult::Pair(PairResult {
@@ -626,13 +828,69 @@ mod tests {
         .unwrap();
         assert_eq!(old.problem, None);
         assert!(!old.passkeys, "an app before 0.10 takes no passkey ops");
+        assert!(!old.totp && !old.cards && !old.identities);
         assert_eq!(
             content(&BrowserResult::Fill(FillResult {
                 username: "me".into(),
                 password: "pw".into(),
-                totp: None
+                totp: None,
+                totp_copied: true,
             })),
-            json!({"username": "me", "password": "pw", "totp": null})
+            json!({"username": "me", "password": "pw", "totp": null, "totpCopied": true})
+        );
+        // From an app before 0.10.
+        let old: FillResult =
+            serde_json::from_value(json!({"username": "u", "password": "p", "totp": "123456"}))
+                .unwrap();
+        assert!(!old.totp_copied);
+        assert_eq!(
+            content(&BrowserResult::Totp(TotpResult {
+                code: "123456".into()
+            })),
+            json!({"code": "123456"})
+        );
+        assert_eq!(
+            content(&BrowserResult::CardList(CardListResult {
+                cards: vec![BrowserCard {
+                    id,
+                    brand: "visa".into(),
+                    last4: "4242".into(),
+                    holder: "Omar".into(),
+                    needs_approval: true,
+                }]
+            })),
+            json!({"cards": [{"id": id, "brand": "visa", "last4": "4242", "holder": "Omar",
+                "needsApproval": true}]})
+        );
+        assert_eq!(
+            content(&BrowserResult::CardFill(Box::new(CardFillResult {
+                holder: "Omar".into(),
+                number: "4242424242424242".into(),
+                expiry: "04/29".into(),
+                cvv: "123".into(),
+                brand: "visa".into(),
+            }))),
+            json!({"holder": "Omar", "number": "4242424242424242", "expiry": "04/29",
+                "cvv": "123", "brand": "visa"})
+        );
+        assert_eq!(
+            content(&BrowserResult::IdentityList(IdentityListResult {
+                identities: vec![BrowserIdentity {
+                    id,
+                    label: "Home".into()
+                }]
+            })),
+            json!({"identities": [{"id": id, "label": "Home"}]})
+        );
+        assert_eq!(
+            content(&BrowserResult::IdentityFill(Box::new(IdentityFillResult {
+                full_name: "Omar Khater".into(),
+                postal_code: "12345".into(),
+                ..IdentityFillResult::default()
+            }))),
+            json!({"fullName": "Omar Khater", "email": "", "phone": "", "company": "",
+                "address1": "", "address2": "", "city": "", "region": "", "postalCode": "12345",
+                "country": ""})
         );
         assert_eq!(
             content(&BrowserResult::CheckSave(CheckSaveResult {
@@ -706,6 +964,7 @@ mod tests {
                 username: "me".into(),
                 password: "hunter2".into(),
                 totp: Some("123456".into()),
+                totp_copied: false,
             }),
         };
         let json = serde_json::to_value(&r).unwrap();
@@ -764,6 +1023,17 @@ mod tests {
             username: "me".into(),
             password: "hunter2-secret".into(),
             totp: Some("654321".into()),
+            totp_copied: false,
+        });
+        let card = BrowserResult::CardFill(Box::new(CardFillResult {
+            holder: "h".into(),
+            number: "4111111111111111".into(),
+            expiry: "01/30".into(),
+            cvv: "987".into(),
+            brand: "visa".into(),
+        }));
+        let code = BrowserResult::Totp(TotpResult {
+            code: "246810".into(),
         });
         let req = Request::Browser {
             browser: "b".into(),
@@ -776,8 +1046,16 @@ mod tests {
                 title: None,
             },
         };
-        let text = format!("{fill:?} {req:?}");
-        for secret in ["hunter2-secret", "654321", "tok-secret", "save-secret"] {
+        let text = format!("{fill:?} {req:?} {card:?} {code:?}");
+        for secret in [
+            "hunter2-secret",
+            "654321",
+            "tok-secret",
+            "save-secret",
+            "4111111111111111",
+            "987",
+            "246810",
+        ] {
             assert!(!text.contains(secret), "{secret} leaked into {text}");
         }
     }
