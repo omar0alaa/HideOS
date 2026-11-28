@@ -25,5 +25,8 @@ Notes:
 
 - `app.mjs` makes a real key in the PC's TPM for the PIN check and removes it again. It makes no
   wrong-PIN tries against the chip.
+- For the USB key, `app.mjs` maps a spare drive letter onto a folder in the work folder (`subst`)
+  and removes the mapping again: plugging in and pulling out are real to the app, and nothing is
+  written to a real drive.
 - Both scripts start the app with a WebView2 debugging port; that only works with a WebView profile
   of its own, which they set (`WEBVIEW2_USER_DATA_FOLDER`).

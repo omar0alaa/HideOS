@@ -309,6 +309,89 @@ try {
   check("cloud folder sync is not set up", !x.err, JSON.stringify(x.ok ?? x.err).slice(0, 160));
   x = await invoke("autotype_status");
   check("auto-type reports its state", x.ok?.supported === true, JSON.stringify(x.ok ?? x.err).slice(0, 120));
+
+  // ===================== USB key unlock =====================
+  // A spare drive letter mapped onto a folder stands in for a USB stick, so
+  // nothing is written to a real drive; removing the mapping is pulling it out.
+  const stickDir = join(work, "stick");
+  mkdirSync(stickDir, { recursive: true });
+  const letter = ["X", "Y", "W", "V", "U"].find((l) => !existsSync(`${l}:/`));
+  const plug = () => spawnSync("subst", [`${letter}:`, stickDir]).status === 0;
+  const unplug = () => spawnSync("subst", [`${letter}:`, "/D"]).status === 0;
+  if (!letter || !plug()) {
+    check("a test drive letter could be mapped", false, String(letter));
+  } else {
+    try {
+      const keyFiles = () => (existsSync(join(stickDir, "HideOS key")) ? readdirSync(join(stickDir, "HideOS key")) : []);
+      x = await invoke("usbkey_drives");
+      const drive = x.ok?.find((d) => d.path.toUpperCase().startsWith(`${letter}:`));
+      check("the stick is offered as a key", !!drive, JSON.stringify(x.ok ?? x.err).slice(0, 200));
+      x = await invoke("usbkey_enable", { drive: "Q:/made-up" });
+      check("a made-up drive is refused", !!x.err, errText(x));
+      x = await invoke("usbkey_enable", { drive: drive?.path });
+      check("the stick becomes the key", !x.err, errText(x));
+      x = await invoke("usbkey_status");
+      check("key status: set up and plugged in", x.ok?.enrolled === true && x.ok?.present === true && x.ok?.passwordDue === false, JSON.stringify(x.ok ?? x.err).slice(0, 200));
+      const onStick = keyFiles();
+      const stickText = onStick.length === 1 ? readFileSync(join(stickDir, "HideOS key", onStick[0]), "utf8") : "";
+      check("one small file on the stick, saying nothing about the vault", onStick.length === 1 && stickText.length < 1000 && !stickText.includes("vault.hide") && !stickText.includes(PW3), `${onStick.length} file(s), ${stickText.length} bytes`);
+      const pcText = readFileSync(join(dataDir, "local", "usbkey.json"), "utf8");
+      check("the PC's record holds no password or plain key", !pcText.includes(PW3) && JSON.parse(pcText).wrappedKey.length > 60);
+
+      await invoke("lock");
+      x = await invoke("usbkey_unlock");
+      check("the key unlocks the vault", !x.err, errText(x));
+      x = await invoke("list_entries");
+      check("…and the entries are there", x.ok?.some((e) => e.title === "GitHub"));
+
+      // Pull it out: the vault locks by itself, and the key can't unlock.
+      unplug();
+      let lockedByItself = false;
+      for (let i = 0; i < 20 && !lockedByItself; i++) {
+        await sleep(500);
+        lockedByItself = (await invoke("status")).ok?.unlocked === false;
+      }
+      check("pulling the key out locks the vault", lockedByItself);
+      x = await invoke("usbkey_status");
+      check("key status: not plugged in", x.ok?.enrolled === true && x.ok?.present === false, JSON.stringify(x.ok ?? x.err).slice(0, 160));
+      x = await invoke("usbkey_unlock");
+      check("without the key, that way of unlocking is refused", !!x.err && /plug in/i.test(JSON.stringify(x.err)), errText(x));
+      s = await invoke("status");
+      check("…and the vault stays locked", s.ok?.unlocked === false);
+
+      // A stick without the key's file is not the key.
+      const emptyDir = join(work, "empty-stick");
+      mkdirSync(emptyDir, { recursive: true });
+      spawnSync("subst", [`${letter}:`, emptyDir]);
+      x = await invoke("usbkey_unlock");
+      check("another stick in its place doesn't unlock", !!x.err, errText(x));
+      unplug();
+
+      // Back in: it works again. The master password always works too.
+      plug();
+      x = await invoke("usbkey_unlock");
+      check("plugged back in, it unlocks again", !x.err, errText(x));
+      await invoke("lock");
+      x = await invoke("unlock", { password: PW3 });
+      check("the master password still unlocks", !x.err, errText(x));
+
+      // A new master password means a new vault key: the old key is retired
+      // and its file is taken off the stick.
+      const PW4 = "a fourth password, after the usb key";
+      x = await invoke("change_master_password", { current: PW3, new: PW4 });
+      check("master password changes with a key set up", !x.err, errText(x));
+      x = await invoke("usbkey_status");
+      check("…which turns the USB key off", x.ok?.enrolled === false, JSON.stringify(x.ok ?? x.err).slice(0, 160));
+      check("…and removes its file from the stick", keyFiles().length === 0 && !existsSync(join(dataDir, "local", "usbkey.json")));
+      x = await invoke("usbkey_unlock");
+      check("the retired key no longer unlocks", !!x.err, errText(x));
+      x = await invoke("activity_list", { filter: {} });
+      const kinds = new Set((x.ok ?? []).map((e) => e.kind));
+      check("the activity log shows the key's story", ["usb_key_on", "usb_key_removed", "usb_key_off"].every((k) => kinds.has(k)), [...kinds].filter((k) => /usb/.test(k)).join(" "));
+    } finally {
+      unplug();
+    }
+  }
 } catch (e) {
   check("smoke test ran to the end", false, String(e).slice(0, 300));
 } finally {
