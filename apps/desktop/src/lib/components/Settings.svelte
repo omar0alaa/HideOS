@@ -161,6 +161,7 @@
   let confirm = $state("");
   let busy = $state(false);
   let pwError = $state<string | null>(null);
+  let quickUnlockKey = $state(0);
   const canChange = $derived(!busy && current.length > 0 && next.length >= 8 && next === confirm);
 
   async function changePassword(e: SubmitEvent) {
@@ -171,6 +172,8 @@
     try {
       await api.changeMasterPassword(current, next);
       current = next = confirm = "";
+      // Quick unlock was turned off with the old key: show that.
+      quickUnlockKey += 1;
       toast("Master password changed");
     } catch (err) {
       if (err instanceof ApiError && err.kind === "wrongPassword") pwError = "The current password is wrong.";
@@ -309,7 +312,9 @@
       )}
     {:else if tab === "security"}
       {#snippet unlockBody()}
-        <QuickUnlockSettings {onError} />
+        {#key quickUnlockKey}
+          <QuickUnlockSettings {onError} />
+        {/key}
       {/snippet}
       <!-- The component has its own heading. -->
       {@render card("", "", unlockBody)}
@@ -402,7 +407,7 @@
       {/snippet}
       {@render card(
         "Master password",
-        "It's the only key to your vault and can't be recovered, so keep it somewhere safe. Your PIN keeps working after a change.",
+        `It's the only key to your vault and can't be recovered, so keep it somewhere safe. Changing it turns off ${platform.mobile ? "PIN and fingerprint" : "PIN and Windows Hello"} unlock until you set it up again.`,
         pwBody,
       )}
     {:else if tab === "sync"}

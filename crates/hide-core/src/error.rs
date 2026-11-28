@@ -31,6 +31,11 @@ pub enum Error {
     #[error("vault contents failed authentication: the file is corrupted or was tampered with")]
     Corrupted,
 
+    /// The file on disk has a new vault key: the master password was changed
+    /// by another program while this vault was open.
+    #[error("the master password was changed in another program; unlock again")]
+    Rekeyed,
+
     #[error(
         "vault was modified elsewhere (expected revision {expected}, found {found}); reopen it before saving"
     )]

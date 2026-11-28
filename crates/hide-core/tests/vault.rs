@@ -375,6 +375,59 @@ fn a_synced_save_keeps_the_file_from_before_it() {
 }
 
 #[test]
+fn a_new_password_means_a_new_key_for_the_vault_and_its_backups() {
+    let (_dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    for i in 0..3 {
+        vault.add(Entry::note(format!("note {i}"), "x")).unwrap();
+        vault.save().unwrap();
+    }
+    // A sync leaves a "before sync" copy too.
+    let mut synced = vault.replica();
+    synced.entries.pop();
+    vault.apply_replica(synced);
+    vault.save().unwrap();
+    let old_key = vault.vault_key_bytes();
+    // Something else in the folder that isn't this vault's backup.
+    let foreign = vault.backup_dir().join("rev99999999999999999999.hide");
+    fs::write(&foreign, b"not a vault").unwrap();
+
+    vault.change_password(PW, "the new password", None).unwrap();
+    assert_ne!(*vault.vault_key_bytes(), *old_key);
+
+    // What the old password or the old key could open before, they can't now.
+    assert!(matches!(Vault::open(&path, PW), Err(Error::WrongPassword)));
+    assert!(Vault::open_with_key(&path, &old_key).is_err());
+    let mut backups: Vec<_> = fs::read_dir(vault.backup_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| *p != foreign)
+        .collect();
+    backups.sort();
+    assert!(backups.len() >= 5, "{backups:?}");
+    let mut sizes = Vec::new();
+    for backup in &backups {
+        assert!(matches!(Vault::open(backup, PW), Err(Error::WrongPassword)));
+        assert!(Vault::open_with_key(backup, &old_key).is_err());
+        let opened = Vault::open(backup, "the new password").unwrap();
+        // The new key opens them as well, as it does the vault itself.
+        Vault::open_with_key(backup, &vault.vault_key_bytes()).unwrap();
+        sizes.push(opened.entries().len());
+    }
+    // Still the history they were: the file before each save.
+    sizes.sort_unstable();
+    assert_eq!(sizes.first(), Some(&0));
+    assert_eq!(sizes.last(), Some(&3));
+    assert_eq!(fs::read(&foreign).unwrap(), b"not a vault");
+
+    // The vault carries on as usual.
+    vault.add(Entry::note("after", "x")).unwrap();
+    vault.save().unwrap();
+    let reopened = Vault::open(&path, "the new password").unwrap();
+    assert_eq!(reopened.entries().len(), 3);
+}
+
+#[test]
 fn local_keys_stay_with_the_file_and_differ_by_context() {
     // Keys are opaque, so compare what they do.
     let tag = |key: &hide_core::crypto::Key| hide_core::crypto::mac(key, b"probe");
@@ -523,21 +576,23 @@ fn refresh_picks_up_other_writers() {
     let mut cli = Vault::open(&path, PW).unwrap();
     cli.add(Entry::note("from cli", "x")).unwrap();
     cli.save().unwrap();
-    cli.change_password(PW, "changed elsewhere", None).unwrap();
 
     assert!(gui.refresh().unwrap());
     assert_eq!(gui.entries()[0].title, "from cli");
     assert_eq!(gui.revision(), cli.revision());
-    // The GUI can keep saving, and the new password applies.
+    // The GUI can keep saving.
     gui.add(Entry::note("from gui", "y")).unwrap();
     gui.save().unwrap();
-    assert_eq!(
-        Vault::open(&path, "changed elsewhere")
-            .unwrap()
-            .entries()
-            .len(),
-        2
-    );
+    assert!(cli.refresh().unwrap());
+    assert_eq!(cli.entries().len(), 2);
+
+    // A password change elsewhere gives the vault a new key: the GUI's copy
+    // of the old one is no use, and it has to be unlocked again.
+    cli.change_password(PW, "changed elsewhere", None).unwrap();
+    assert!(matches!(gui.refresh(), Err(Error::Rekeyed)));
+    assert_eq!(gui.entries().len(), 2, "what it had loaded is untouched");
+    let gui = Vault::open(&path, "changed elsewhere").unwrap();
+    assert_eq!(gui.entries().len(), 2);
 }
 
 #[test]
@@ -569,14 +624,23 @@ fn revert_discards_unsaved_changes() {
 }
 
 #[test]
-fn open_with_key_round_trips_and_survives_password_change() {
+fn open_with_key_round_trips_until_the_password_changes() {
     let (_dir, path) = setup();
     let mut vault = Vault::create(&path, PW, cheap()).unwrap();
     vault.add(Entry::note("n", "x")).unwrap();
     vault.save().unwrap();
     let key = vault.vault_key_bytes();
+    let reopened = Vault::open_with_key(&path, &key).unwrap();
+    assert_eq!(reopened.entries().len(), 1);
 
+    // A new password comes with a new key; a stored copy of the old one
+    // (PIN, Windows Hello) fails like a wrong password.
     vault.change_password(PW, "a new password", None).unwrap();
+    assert!(matches!(
+        Vault::open_with_key(&path, &key),
+        Err(Error::WrongPassword)
+    ));
+    let key = vault.vault_key_bytes();
     let reopened = Vault::open_with_key(&path, &key).unwrap();
     assert_eq!(reopened.entries().len(), 1);
 

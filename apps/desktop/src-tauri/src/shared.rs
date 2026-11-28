@@ -259,7 +259,16 @@ impl Shared {
             session.last_activity = Instant::now();
         }
         let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
-        vault.refresh()?;
+        match vault.refresh() {
+            Ok(_) => {}
+            // Another program (the CLI) changed the master password, which
+            // gave the vault a new key: back to the unlock screen.
+            Err(hide_core::Error::Rekeyed) => {
+                session.vault = None;
+                return Err(CommandError::Locked);
+            }
+            Err(e) => return Err(e.into()),
+        }
         f(vault)
     }
 

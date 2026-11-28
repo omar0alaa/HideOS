@@ -239,12 +239,17 @@ async fn change_master_password(app: AppHandle, current: String, new: String) ->
     let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
     check_new_password(&new)?;
     blocking(move || {
-        // The vault key stays the same, so a PIN wrap stays valid.
         let vault_key = app.state::<AppState>().with_vault(|v| {
             v.change_password(&current, &new, None)?;
             Ok(v.vault_key_bytes())
         })?;
+        // The vault has a new key, so every quick unlock that stored the old
+        // one is turned off (this drops a PIN wrap made for another key).
         pin::password_verified(&app, &vault_key);
+        #[cfg(desktop)]
+        hello::turn_off(&app);
+        #[cfg(mobile)]
+        fingerprint::turn_off(&app);
         Ok(())
     })
     .await

@@ -151,11 +151,12 @@ impl Vault {
 
     /// Picks up a newer revision saved by another process (e.g. the CLI while
     /// the GUI is open), using the in-memory vault key, so no password is
-    /// needed. This still works after a password change elsewhere, because
-    /// that only re-wraps the same vault key.
+    /// needed.
     ///
     /// Returns whether anything was reloaded. Fails with [`Error::Conflict`]
-    /// if the file changed while this instance has unsaved changes.
+    /// if the file changed while this instance has unsaved changes, and with
+    /// [`Error::Rekeyed`] if the master password was changed elsewhere: that
+    /// gives the vault a new key, so this instance has to be opened again.
     pub fn refresh(&mut self) -> Result<bool> {
         let bytes = read_vault_file(&self.path)?;
         let found = Header::decode(&bytes)?.0.revision;
@@ -180,7 +181,12 @@ impl Vault {
 
     fn load(&mut self, bytes: &[u8]) -> Result<()> {
         let (header, ciphertext) = Header::decode(bytes)?;
-        self.data = decrypt_payload(&self.vault_key, &header, bytes, ciphertext)?;
+        self.data = match decrypt_payload(&self.vault_key, &header, bytes, ciphertext) {
+            Err(Error::Corrupted) if header.wrapped_key != self.header.wrapped_key => {
+                return Err(Error::Rekeyed);
+            }
+            data => data?,
+        };
         self.header = header;
         self.dirty = false;
         self.synced = false;
@@ -201,8 +207,18 @@ impl Vault {
         unwrap_vault_key(&self.header, kdf_section, password).map(drop)
     }
 
-    /// Re-wraps the vault key under a new password (optionally with new KDF
-    /// params) and saves immediately. Entries are not re-encrypted with a new key.
+    /// Sets a new master password (optionally with new KDF params) and saves
+    /// immediately.
+    ///
+    /// The vault gets a new key as well. Every earlier copy of the file holds
+    /// the old key wrapped under the old password, so keeping that key would
+    /// let someone with the old password and an old copy read everything
+    /// saved from now on. For the same reason the backups next to the vault
+    /// are re-encrypted under the new key and password. Copies made elsewhere
+    /// (a cloud folder, a USB stick) still open with the old password.
+    ///
+    /// Anything that stored the old key (PIN, Windows Hello or fingerprint
+    /// unlock) stops working and has to be set up again.
     pub fn change_password(
         &mut self,
         current: &str,
@@ -211,15 +227,71 @@ impl Vault {
     ) -> Result<()> {
         self.verify_password(current)?;
         let params = params.unwrap_or(self.header.kdf);
-        let rewrapped = wrap_vault_key(&self.vault_key, new, params, self.header.revision)?;
-        let previous = std::mem::replace(&mut self.header, rewrapped);
+        let new_key = Key::generate()?;
+        let rewrapped = wrap_vault_key(&new_key, new, params, self.header.revision)?;
+        let old_header = std::mem::replace(&mut self.header, rewrapped);
+        let old_key = std::mem::replace(&mut self.vault_key, new_key);
         let was_dirty = std::mem::replace(&mut self.dirty, true);
         if let Err(e) = self.persist(true) {
-            self.header = previous;
+            self.header = old_header;
+            self.vault_key = old_key;
             self.dirty = was_dirty;
             return Err(e);
         }
+        self.rekey_backups(&old_key);
         Ok(())
+    }
+
+    /// Re-encrypts, in place, every backup that `old_key` opens under the
+    /// current key and password. A copy that can't be rewritten is removed
+    /// rather than left readable with the old password. Files the old key
+    /// doesn't open aren't this vault's and are left alone.
+    fn rekey_backups(&self, old_key: &Key) {
+        let _lock = LockFile::acquire(&sibling(&self.path, ".lock"));
+        let Ok(dir) = fs::read_dir(self.backup_dir()) else {
+            return;
+        };
+        let backups = dir
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_backup_name(p) || is_sync_backup_name(p));
+        for path in backups {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok((old, ciphertext)) = Header::decode(&bytes) else {
+                continue;
+            };
+            let Some(plaintext) = crypto::open(
+                old_key,
+                &old.payload_nonce,
+                &bytes[..HEADER_LEN],
+                ciphertext,
+            ) else {
+                continue;
+            };
+            if self.reseal(&path, old.revision, &plaintext).is_err() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Writes `plaintext` to `path` as a vault file under the current key and
+    /// password, keeping the revision it had.
+    fn reseal(&self, path: &Path, revision: u64, plaintext: &[u8]) -> Result<()> {
+        let mut header = self.header.clone();
+        header.revision = revision;
+        header.payload_nonce = crypto::random_array()?;
+        let header_bytes = header.encode();
+        let ciphertext = crypto::seal(
+            &self.vault_key,
+            &header.payload_nonce,
+            &header_bytes,
+            plaintext,
+        )?;
+        let mut file_bytes = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&ciphertext);
+        atomic_write(path, &file_bytes)
     }
 
     pub fn path(&self) -> &Path {
@@ -517,8 +589,7 @@ impl Vault {
         header.revision = next_revision;
         header.payload_nonce = crypto::random_array()?;
         let header_bytes = header.encode();
-        let plaintext =
-            Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| Error::payload(&e))?);
+        let plaintext = crate::secret::to_json(&self.data).map_err(|e| Error::payload(&e))?;
         let ciphertext = crypto::seal(
             &self.vault_key,
             &header.payload_nonce,
@@ -540,7 +611,8 @@ impl Vault {
         self.header = header;
         self.dirty = false;
         self.synced = false;
-        self.prune_backups()?;
+        // The save is on disk; failing to tidy old backups doesn't undo it.
+        let _ = self.prune_backups();
         Ok(())
     }
 

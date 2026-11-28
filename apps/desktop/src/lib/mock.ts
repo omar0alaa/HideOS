@@ -282,6 +282,9 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       if (String(args.new).length < 8) return fail("invalid", "Use at least 8 characters.");
       master = String(args.new);
       mockPinPasswordVerified();
+      // A new password means a new vault key: quick unlock is turned off.
+      pinEnrolled = false;
+      helloEnrolled = false;
       return;
     case "list_entries":
       needUnlocked();
