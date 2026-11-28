@@ -461,6 +461,10 @@ pub struct EntryInput {
     /// it from an OpenSSH private key.
     #[serde(default)]
     pub public_key: Option<String>,
+    /// A new SSH key: HideOS makes an Ed25519 key with this comment instead
+    /// of taking `secret`, so the private key never passes through the UI.
+    #[serde(default)]
+    pub ssh_generate: Option<String>,
 }
 
 /// For `cvv` and `pin`, `None` keeps the stored value on update and `""`

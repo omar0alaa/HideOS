@@ -28,6 +28,8 @@ mod security;
 mod shared;
 mod site;
 #[cfg(desktop)]
+mod ssh_agent;
+#[cfg(desktop)]
 mod sync;
 mod tools;
 mod trash;
@@ -82,6 +84,8 @@ pub(crate) struct AppState {
     pub(crate) sync: sync::SyncState,
     #[cfg(desktop)]
     pub(crate) cloud: cloud::CloudState,
+    #[cfg(desktop)]
+    pub(crate) ssh: ssh_agent::SshAgentState,
     #[cfg(mobile)]
     pub(crate) phone: phone_sync::PhoneSync,
     #[cfg(desktop)]
@@ -741,6 +745,8 @@ fn app_state(shared: &'static shared::Shared) -> AppState {
         sync: sync::SyncState::default(),
         #[cfg(desktop)]
         cloud: cloud::CloudState::default(),
+        #[cfg(desktop)]
+        ssh: ssh_agent::SshAgentState::default(),
         #[cfg(mobile)]
         phone: phone_sync::PhoneSync::default(),
         #[cfg(desktop)]
@@ -754,6 +760,7 @@ fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
     browser::setup(app.handle());
     sync::setup(app.handle());
     cloud::setup(app.handle());
+    ssh_agent::setup(app.handle());
     palette::setup(app.handle())?;
     tray::setup(app.handle())?;
     if let Some(main) = app.get_webview_window("main") {
@@ -839,6 +846,10 @@ pub fn run() {
             agent::answer_agent_request,
             #[cfg(desktop)]
             agent::agent_status,
+            #[cfg(desktop)]
+            ssh_agent::ssh_agent_status,
+            #[cfg(desktop)]
+            ssh_agent::ssh_agent_set_enabled,
             #[cfg(desktop)]
             browser::browser_status,
             #[cfg(desktop)]

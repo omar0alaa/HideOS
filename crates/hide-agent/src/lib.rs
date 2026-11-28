@@ -7,11 +7,16 @@
 //!
 //! The browser extension's requests ride the same pipe, relayed by
 //! `hideos-native-host`; see [`browser`].
+//!
+//! The app can also be an SSH agent, on pipes of its own; see [`ssh`].
 
 pub mod browser;
 pub mod client;
 #[cfg(all(windows, feature = "server"))]
 pub mod server;
+pub mod ssh;
+#[cfg(all(windows, feature = "server"))]
+pub mod ssh_server;
 #[cfg(windows)]
 mod win;
 

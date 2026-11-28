@@ -78,7 +78,10 @@ impl Listener {
     }
 }
 
-fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+/// A pipe instance only the current user (and SYSTEM) can open, refusing
+/// clients on other machines. `first` fails if the name is already taken.
+/// Shared with the SSH agent's pipes.
+pub(crate) fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     let sd = SecurityDescriptor::current_user_only()?;
     let mut attrs = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -95,13 +98,18 @@ fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     unsafe { options.create_with_security_attributes_raw(name, (&raw mut attrs).cast()) }
 }
 
-async fn handle(pipe: NamedPipeServer, handler: Handler) -> io::Result<()> {
+/// Who connected to `pipe`, as Windows reports it.
+pub(crate) fn client_of(pipe: &NamedPipeServer) -> ClientInfo {
     let pid = pipe_client_pid(pipe.as_raw_handle());
-    let client = ClientInfo {
+    ClientInfo {
         pid,
         exe: pid.and_then(process_image),
         hung_up: HangUp::default(),
-    };
+    }
+}
+
+async fn handle(pipe: NamedPipeServer, handler: Handler) -> io::Result<()> {
+    let client = client_of(&pipe);
 
     let (read_half, mut write_half) = tokio::io::split(pipe);
     let mut reader = BufReader::new(read_half.take(MAX_MESSAGE_LEN));

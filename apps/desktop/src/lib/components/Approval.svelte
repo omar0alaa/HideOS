@@ -11,6 +11,8 @@
 
   const exeName = $derived(request.clientExe?.split(/[\\/]/).pop() ?? "Unknown program");
   const isCli = $derived(exeName.toLowerCase() === "hide.exe");
+  /** A program asking the SSH agent for a signature. */
+  const ssh = $derived(request.ssh);
   let denyButton = $state<HTMLButtonElement>();
 
   // Deny is the default: focusing it means Enter can't approve by accident.
@@ -20,10 +22,10 @@
   });
 </script>
 
-<Modal title="Allow access to secrets?" onClose={() => onDecide("deny")} width={520}>
+<Modal title={ssh ? "Allow SSH sign-in?" : "Allow access to secrets?"} onClose={() => onDecide("deny")} width={520}>
   <div class="approval">
     <div class="who">
-      <span class="icon" class:warn={!isCli}><Icon name="terminal" size={18} /></span>
+      <span class="icon" class:warn={!isCli && !ssh}><Icon name={ssh ? "terminal-square" : "terminal"} size={18} /></span>
       <div class="who-text">
         <strong>{exeName}</strong>
         <span class="path" title={request.clientExe ?? ""}>
@@ -32,38 +34,49 @@
       </div>
     </div>
 
-    {#if !isCli}
-      <p class="warning">
-        <Icon name="alert" size={14} />
-        This isn't the hide CLI. Only allow it if you started this program yourself.
-      </p>
+    {#if ssh}
+      <p class="ask">Allow <strong>{exeName}</strong> to sign in with <strong>{ssh.key}</strong>?</p>
+      <dl>
+        <dt>Key</dt>
+        <dd>{ssh.key}</dd>
+        <dt>Fingerprint</dt>
+        <dd class="mono">{ssh.fingerprint}</dd>
+      </dl>
+    {:else}
+      {#if !isCli}
+        <p class="warning">
+          <Icon name="alert" size={14} />
+          This isn't the hide CLI. Only allow it if you started this program yourself.
+        </p>
+      {/if}
+
+      <dl>
+        {#if request.cwd}
+          <dt>Folder</dt>
+          <dd class="mono" title={request.cwd}>{request.cwd}</dd>
+        {/if}
+        {#if request.command}
+          <dt>Command</dt>
+          <dd class="mono" title="Reported by the program">{request.command}</dd>
+        {/if}
+        <dt>From</dt>
+        <dd>{request.source}</dd>
+      </dl>
+
+      <div class="items">
+        <div class="items-head">It will receive</div>
+        {#each request.items as item (item.name + item.entry)}
+          <div class="item">
+            <span class="mono name">{item.name}</span>
+            <span class="arrow">←</span>
+            <span class="entry">{item.entry}</span>
+          </div>
+        {/each}
+      </div>
     {/if}
 
-    <dl>
-      {#if request.cwd}
-        <dt>Folder</dt>
-        <dd class="mono" title={request.cwd}>{request.cwd}</dd>
-      {/if}
-      {#if request.command}
-        <dt>Command</dt>
-        <dd class="mono" title="Reported by the program">{request.command}</dd>
-      {/if}
-      <dt>From</dt>
-      <dd>{request.source}</dd>
-    </dl>
-
-    <div class="items">
-      <div class="items-head">It will receive</div>
-      {#each request.items as item (item.name + item.entry)}
-        <div class="item">
-          <span class="mono name">{item.name}</span>
-          <span class="arrow">←</span>
-          <span class="entry">{item.entry}</span>
-        </div>
-      {/each}
-    </div>
-
     <p class="hint">
+      {#if ssh}The key stays in HideOS: the program only gets a signature. {/if}
       {#if queued > 0}{queued} more request{queued === 1 ? "" : "s"} waiting. {/if}Unanswered requests are
       denied after 2 minutes.
     </p>
@@ -72,10 +85,17 @@
   {#snippet footer()}
     <button class="btn" bind:this={denyButton} onclick={() => onDecide("deny")}>Deny</button>
     <span class="spacer"></span>
-    <button class="btn" onclick={() => onDecide("once")}>Allow once</button>
-    <button class="btn primary" onclick={() => onDecide("session")} title="Same program and same request, until HideOS locks">
-      Allow until locked
-    </button>
+    {#if ssh}
+      <button class="btn" onclick={() => onDecide("once")}>Once</button>
+      <button class="btn primary" onclick={() => onDecide("session")} title="This program and this key, until HideOS locks">
+        Until HideOS locks
+      </button>
+    {:else}
+      <button class="btn" onclick={() => onDecide("once")}>Allow once</button>
+      <button class="btn primary" onclick={() => onDecide("session")} title="Same program and same request, until HideOS locks">
+        Allow until locked
+      </button>
+    {/if}
   {/snippet}
 </Modal>
 
@@ -116,6 +136,11 @@
     white-space: nowrap;
     color: var(--muted);
     font-size: 12px;
+  }
+  .ask {
+    margin: 0;
+    font-size: 14px;
+    overflow-wrap: anywhere;
   }
   .warning {
     display: flex;

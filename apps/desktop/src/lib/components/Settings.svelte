@@ -30,6 +30,7 @@
   import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
   import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
   import RestoreBackups from "./settings/RestoreBackups.svelte";
+  import SshAgentSettings from "./settings/SshAgentSettings.svelte";
   import WindowSettings from "./settings/WindowSettings.svelte";
 
   let {
@@ -62,7 +63,7 @@
     { id: "devices", label: "Devices", icon: "smartphone", hint: "Pair your phone over Wi-Fi, and keep your PCs in step through a cloud folder." },
     { id: "browser", label: "Browser", icon: "globe", hint: "The extension that fills and saves logins in Chrome, Opera, Edge and Firefox." },
     { id: "backup", label: "Backup & import", icon: "archive", hint: "Encrypted backups and moving in from other apps." },
-    { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI and trusted project files." },
+    { id: "developer", label: "Developer", icon: "terminal", hint: "Profiles, the hide CLI, the SSH agent and trusted project files." },
     { id: "about", label: "About", icon: "help", hint: "Version, what's in your vault and how it's protected." },
   ];
   /** The phone has no browser extension, CLI or phones to pair; the PC doesn't sync "with a PC". */
@@ -491,6 +492,11 @@
         </label>
       {/snippet}
       {@render card("Developer tools", "", devBody)}
+
+      {#snippet sshBody()}
+        <SshAgentSettings {onCopyText} {onError} />
+      {/snippet}
+      {@render card("", "", sshBody)}
 
       {#if prefs.devMode}
         {#snippet cliBody()}

@@ -28,6 +28,11 @@ pub(crate) enum Kind {
     CliRead,
     CliDenied,
     CliTimedOut,
+    /// A program signed in with an SSH key through the SSH agent (`who` its
+    /// path, `what` the key's title).
+    SshSigned,
+    SshDenied,
+    SshTimedOut,
     /// Android's autofill was handed suggestions, with their passwords.
     AutofillOffered,
     /// The user picked a login in autofill's search.
@@ -195,6 +200,14 @@ impl Event {
             .who(program.unwrap_or("An unknown program"))
             .what(what)
             .count(values)
+    }
+
+    /// For the SSH agent, which the phone doesn't have either.
+    #[cfg_attr(mobile, allow(dead_code))]
+    pub(crate) fn ssh(kind: Kind, program: Option<&str>, key_title: &str) -> Self {
+        Self::new(kind)
+            .who(program.unwrap_or("An unknown program"))
+            .what(key_title)
     }
 
     #[cfg_attr(mobile, allow(dead_code))]

@@ -22,6 +22,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11"
 sha2 = "0.11.1"
+signature = "3.0.0"
+# Signing for the SSH agent and making new SSH keys. The 0.7 line is the one
+# on this RustCrypto generation (p256 0.14, sha2 0.11, rsa 0.10).
+ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ed25519", "p256", "rsa"] }
 tar = { version = "0.4", default-features = false }
 thiserror = "2.0.21"
 toml = "1.1.8"

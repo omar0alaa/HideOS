@@ -214,7 +214,26 @@ let nextRequest = 1;
     pending.push(r);
     emit("agent-request", r);
   },
+  /** A program asking the SSH agent to sign; `?sshrequest` shows one on load. */
+  sshRequest(exe = "C:\\Windows\\System32\\OpenSSH\\ssh.exe") {
+    const r = mockSshRequest(exe);
+    pending.push(r);
+    emit("agent-request", r);
+  },
 };
+function mockSshRequest(exe: string): ApprovalRequest {
+  return {
+    id: nextRequest++,
+    clientExe: exe,
+    clientPid: 9120,
+    cwd: null,
+    command: null,
+    source: "SSH agent",
+    items: [],
+    ssh: { key: "Laptop key", fingerprint: "SHA256:f521lPTPJ0by4Sa5DKXeYsgMcl3C9NIV01cn4V4QOBE" },
+  };
+}
+if (new URLSearchParams(globalThis.location?.search ?? "").has("sshrequest")) pending.push(mockSshRequest("C:\\Windows\\System32\\OpenSSH\\ssh.exe"));
 
 /** API keys and tokens grouped by their (trimmed) secret. */
 function keyGroups() {
@@ -309,6 +328,12 @@ function applyKind(e: MockEntry, input: EntryInput): string | null {
     };
   } else if (e.kind === "identity") {
     if (input.identity) e.identity = { ...input.identity };
+  } else if (e.kind === "ssh_key" && input.sshGenerate != null && !input.id) {
+    // HideOS makes the key; only its public half comes back.
+    const b64 = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+    const pub = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${b64.slice(0, 43)} ${input.sshGenerate}`.trim();
+    e.secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ-mock-generated\n-----END OPENSSH PRIVATE KEY-----\n";
+    e.sshKey = { publicKey: pub, fingerprint: `SHA256:${b64.replace(/=+$/, "")}`, keyType: "ssh-ed25519" };
   } else if (e.kind === "ssh_key") {
     const key = input.secret ?? e.secret;
     if (!key.trim().startsWith("-----BEGIN ")) return "that isn't an SSH private key (it starts with -----BEGIN … PRIVATE KEY-----)";
@@ -727,6 +752,9 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "cloud_show_passphrase":
     case "cloud_stop":
       return mockCloud(cmd, args, needUnlocked);
+    case "ssh_agent_status":
+    case "ssh_agent_set_enabled":
+      return mockSshAgent(cmd, args);
     // --- Android ---
     case "platform_info":
     case "fingerprint_status":
@@ -1452,6 +1480,29 @@ async function mockAutoType(cmd: string, args: Record<string, unknown>, needUnlo
   }
 }
 // --- end Auto-type ---
+// --- SSH agent ---
+// Off at first. `?sshon` starts it on; `?sshtaken` acts as if Windows' own
+// agent had the OpenSSH pipe. Approval dialog: `?sshrequest` or
+// `__hideosMock.sshRequest()`.
+let sshAgentOn = mockParams.has("sshon");
+
+function mockSshAgent(cmd: string, args: Record<string, unknown>): unknown {
+  if (cmd === "ssh_agent_set_enabled") sshAgentOn = Boolean(args.enabled);
+  const pipe = "\\\\.\\pipe\\hideos-ssh-agent";
+  const opensshPipe = "\\\\.\\pipe\\openssh-ssh-agent";
+  const taken = mockParams.has("sshtaken");
+  return {
+    supported: !mobile,
+    enabled: sshAgentOn,
+    pipes: sshAgentOn ? (taken ? [pipe] : [pipe, opensshPipe]) : [],
+    pipe,
+    opensshPipe,
+    opensshTaken: sshAgentOn && taken,
+    error: null,
+    keys: unlocked ? entries.filter((e) => e.kind === "ssh_key").length : null,
+  };
+}
+// --- end SSH agent ---
 // --- Activity log ---
 // A few days of what a busy vault sees. `?noactivity` starts with an empty log.
 const minute = 60_000;
@@ -1462,6 +1513,7 @@ let activityLog: ActivityEvent[] = mockParams.has("noactivity")
   : (
       [
         { at: ago(2), kind: "browser_filled", who: "Chrome", what: "GitHub login", site: "github.com" },
+        { at: ago(5), kind: "ssh_signed", who: "C:\\Windows\\System32\\OpenSSH\\ssh.exe", what: "Laptop key", approval: "session" },
         { at: ago(9), kind: "cli_read", who: HIDE_EXE, what: "OpenAI", count: 1, approval: "session" },
         { at: ago(9.5), kind: "cli_read", who: HIDE_EXE, what: "profile \u201cdev\u201d", count: 4, approval: "once" },
         { at: ago(31), kind: "synced", who: "Pixel 9", sync: { received: 2, sent: 1, removed: 0 } },

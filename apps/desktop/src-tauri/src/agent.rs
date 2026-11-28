@@ -28,11 +28,13 @@ use crate::{
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Approvals for the CLI and the SSH agent share one queue and one dialog.
 #[derive(Default)]
 pub struct AgentState {
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
-    /// `client exe | scope` pairs the user allowed until the vault locks.
+    /// `client exe | scope` pairs the user allowed until the vault locks
+    /// (`ssh|client exe|entry id` for the SSH agent).
     remembered: Mutex<HashSet<String>>,
     pipe: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
@@ -55,6 +57,35 @@ pub struct ApprovalRequest {
     command: Option<String>,
     source: String,
     items: Vec<ApprovalItem>,
+    /// Set instead of the CLI's details for an SSH agent signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh: Option<SshApproval>,
+}
+
+impl ApprovalRequest {
+    /// A program asking the SSH agent to sign with a key.
+    pub(crate) fn ssh(client: &ClientInfo, key: &str, fingerprint: &str) -> Self {
+        Self {
+            id: 0,
+            client_exe: client.exe.clone(),
+            client_pid: client.pid,
+            cwd: None,
+            command: None,
+            source: "SSH agent".to_owned(),
+            items: Vec::new(),
+            ssh: Some(SshApproval {
+                key: key.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct SshApproval {
+    /// The key entry's title.
+    key: String,
+    fingerprint: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -90,6 +121,15 @@ impl AgentState {
     pub fn reset(&self) {
         guard(&self.pending).clear();
         guard(&self.remembered).clear();
+    }
+
+    /// Whether the user allowed `key` until the vault locks.
+    pub(crate) fn remembers(&self, key: &str) -> bool {
+        guard(&self.remembered).contains(key)
+    }
+
+    pub(crate) fn remember(&self, key: String) {
+        guard(&self.remembered).insert(key);
     }
 }
 
@@ -276,47 +316,28 @@ fn approve<T>(
             .activity
             .record(Event::cli(kind, client.exe.as_deref(), &prepared.what, n).approval(approval));
     };
-    if guard(&state.agent.remembered).contains(&key) {
+    if state.agent.remembers(&key) {
         log(Kind::CliRead, Some(Approval::Remembered));
         return Ok(());
     }
 
-    let id = state.agent.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let request = ApprovalRequest {
-        id,
+        id: 0,
         client_exe: client.exe.clone(),
         client_pid: client.pid,
         cwd: context.cwd.clone(),
         command: context.command.clone(),
         source: prepared.source.clone(),
         items: prepared.items.clone(),
+        ssh: None,
     };
-    let (tx, rx) = mpsc::channel();
-    guard(&state.agent.pending).insert(
-        id,
-        Pending {
-            tx,
-            request: request.clone(),
-        },
-    );
-    let _ = app.emit("agent-request", &request);
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.request_user_attention(Some(UserAttentionType::Critical));
-    }
-
-    let decision = rx.recv_timeout(APPROVAL_TIMEOUT);
-    guard(&state.agent.pending).remove(&id);
-    let _ = app.emit("agent-request-done", id);
-    match decision {
+    match ask(app, state, request) {
         Ok(Decision::Once) => {
             log(Kind::CliRead, Some(Approval::Once));
             Ok(())
         }
         Ok(Decision::Session) => {
-            guard(&state.agent.remembered).insert(key);
+            state.agent.remember(key);
             log(Kind::CliRead, Some(Approval::Session));
             Ok(())
         }
@@ -337,7 +358,39 @@ fn approve<T>(
     }
 }
 
-fn record_use(state: &AppState, ids: &[Uuid]) {
+/// Shows `request` in the window (it gets its `id` here) and waits for the
+/// answer: `Timeout` if nobody answered in time, `Disconnected` if the vault
+/// locked meanwhile.
+pub(crate) fn ask(
+    app: &AppHandle,
+    state: &AppState,
+    mut request: ApprovalRequest,
+) -> Result<Decision, RecvTimeoutError> {
+    let id = state.agent.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    request.id = id;
+    let (tx, rx) = mpsc::channel();
+    guard(&state.agent.pending).insert(
+        id,
+        Pending {
+            tx,
+            request: request.clone(),
+        },
+    );
+    let _ = app.emit("agent-request", &request);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+    }
+
+    let decision = rx.recv_timeout(APPROVAL_TIMEOUT);
+    guard(&state.agent.pending).remove(&id);
+    let _ = app.emit("agent-request-done", id);
+    decision
+}
+
+pub(crate) fn record_use(state: &AppState, ids: &[Uuid]) {
     let _ = state.mutate_quiet(|v| {
         for id in ids {
             let _ = v.mark_used(*id);

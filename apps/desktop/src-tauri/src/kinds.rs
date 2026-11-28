@@ -29,10 +29,16 @@ pub(crate) fn new_kind(input: &EntryInput, secret: &str) -> CmdResult<EntryKind>
             )?)
         }
         "identity" => Ok(identity(input.identity.as_ref())),
-        "ssh_key" => Ok(EntryKind::ssh_key(
-            secret,
-            input.public_key.as_deref().unwrap_or(""),
-        )?),
+        "ssh_key" => match &input.ssh_generate {
+            Some(comment) => {
+                let pair = hide_core::ssh::generate_ed25519(comment)?;
+                Ok(EntryKind::ssh_key(pair.private_key.expose(), "")?)
+            }
+            None => Ok(EntryKind::ssh_key(
+                secret,
+                input.public_key.as_deref().unwrap_or(""),
+            )?),
+        },
         _ => Err(CommandError::Invalid(
             "HideOS makes these entries itself; they can't be added by hand.".into(),
         )),
@@ -171,6 +177,13 @@ mod tests {
         let kind = new_kind(&i, "").unwrap();
         assert!(matches!(&kind, EntryKind::Identity { full_name, .. } if full_name == "Ada"));
         assert!(new_kind(&input("ssh_key"), "not a key").is_err());
+        let mut generate = input("ssh_key");
+        generate.ssh_generate = Some("Laptop".into());
+        let kind = new_kind(&generate, "").unwrap();
+        assert!(
+            matches!(&kind, EntryKind::SshKey { key_type, public_key, .. }
+                if key_type == "ssh-ed25519" && public_key.ends_with(" Laptop"))
+        );
         assert!(new_kind(&input("passkey"), "x").is_err());
         assert!(handles("passkey") && handles("card") && !handles("note"));
     }

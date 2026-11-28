@@ -9,9 +9,9 @@
     {
       id: "out",
       label: "Secrets out",
-      kinds: ["browser_filled", "browser_saved", "cli_read", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
+      kinds: ["browser_filled", "browser_saved", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
     },
-    { id: "refused", label: "Refused", kinds: ["browser_denied", "browser_timed_out", "browser_locked", "cli_denied", "cli_timed_out"] },
+    { id: "refused", label: "Refused", kinds: ["browser_denied", "browser_timed_out", "browser_locked", "cli_denied", "cli_timed_out", "ssh_denied", "ssh_timed_out"] },
     { id: "unlocks", label: "Unlocks", kinds: ["unlocked", "wrong_password", "wrong_pin", "auto_locked"] },
     { id: "sync", label: "Sync", kinds: ["synced", "device_paired", "device_removed"] },
     {
@@ -89,6 +89,20 @@
       case "cli_timed_out":
         [icon, tone] = ["terminal", "refused"];
         parts = [...program(e.who), t(" asked for "), b(e.what, "a secret"), t(". Nobody answered.")];
+        break;
+      case "ssh_signed":
+        [icon, tone] = ["terminal-square", "out"];
+        parts = [...program(e.who), t(" signed in with "), b(e.what, "an SSH key")];
+        if (e.approval === "session") detail.push("allowed until locked");
+        if (e.approval === "remembered") detail.push("allowed earlier until locked");
+        break;
+      case "ssh_denied":
+        [icon, tone] = ["terminal-square", "refused"];
+        parts = [...program(e.who), t(" wasn't allowed to sign in with "), b(e.what, "an SSH key")];
+        break;
+      case "ssh_timed_out":
+        [icon, tone] = ["terminal-square", "refused"];
+        parts = [...program(e.who), t(" asked to sign in with "), b(e.what, "an SSH key"), t(". Nobody answered.")];
         break;
       case "autofill_offered":
         [icon, tone] = ["smartphone", "out"];
