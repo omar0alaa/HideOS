@@ -13,6 +13,7 @@
 //! # Ok::<(), hide_core::Error>(())
 //! ```
 
+pub mod backups;
 pub mod crypto;
 pub mod entry;
 pub mod error;
@@ -31,9 +32,11 @@ pub mod scan;
 pub mod secret;
 pub mod templates;
 pub mod totp;
+pub mod trash;
 pub mod vault;
 mod words;
 
+pub use backups::{BackupInfo, BackupKind, RestoreMode, RestoreSummary};
 pub use crypto::KdfParams;
 pub use entry::{
     CustomField, Entry, EntryKind, Field, FieldRef, HistoryItem, TotpAlgorithm, TotpConfig,
@@ -48,5 +51,6 @@ pub use project::{PROJECT_FILE_NAME, Project, ProjectFile, TrustedProject};
 pub use secret::SecretString;
 pub use templates::{KeyTemplate, TemplateField};
 pub use totp::TotpCode;
+pub use trash::{TrashReason, Trashed};
 pub use uuid::Uuid;
 pub use vault::Vault;

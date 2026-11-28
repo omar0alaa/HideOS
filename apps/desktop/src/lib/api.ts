@@ -507,6 +507,21 @@ export const api = {
   onPhoneSyncStatus: (handler: (s: PhoneSyncStatus) => void) => subscribe<PhoneSyncStatus>("phone-sync-status", handler),
   // --- end Android ---
 
+  // --- Trash and restoring from backups (types: TrashItem below) ---
+  /** Entries deleted here or removed by a sync, newest first. Kept 30 days, on this device only. */
+  trashList: () => call<TrashItem[]>("trash_list"),
+  /** Brings an entry back under its own id; returns its title (changed if another entry took it). */
+  trashRestore: (id: string) => call<string>("trash_restore", { id }),
+  trashDelete: (id: string) => call<void>("trash_delete", { id }),
+  /** Returns how many were deleted for good. */
+  trashEmpty: () => call<number>("trash_empty"),
+  /** The copies kept next to the vault, newest first. */
+  backupsList: () => call<BackupInfo[]>("backups_list"),
+  /** `replace` goes back to the copy; otherwise only missing entries come back. Asks for the master password. */
+  backupsRestore: (fileName: string, replace: boolean, password: string) =>
+    call<RestoreSummary>("backups_restore", { fileName, replace, password }),
+  // --- end Trash ---
+
   /** Fires when the backend auto-locks. Returns an unsubscribe function. */
   onLocked: (handler: (reason: string) => void) => subscribe<string>("vault-locked", handler),
   /** Fires after any unlock, including one in Android's autofill screen while the app sat locked. */
@@ -517,6 +532,33 @@ export const api = {
     subscribe<number>("agent-request-done", handler),
   onPaletteShown: (handler: () => void) => subscribe<null>("palette-shown", handler),
 };
+
+// --- Trash ---
+export interface TrashItem {
+  id: string;
+  title: string;
+  kind: Kind;
+  subtitle: string;
+  trashedAt: string;
+  reason: "deleted" | "removed_by_sync";
+}
+
+export interface BackupInfo {
+  fileName: string;
+  /** "rolling": before one of the last saves; "before_sync": before the first sync of a day. */
+  kind: "rolling" | "before_sync";
+  savedAt: string | null;
+  revision: number;
+  /** null: needs the master password it was saved with. */
+  entries: number | null;
+}
+
+export interface RestoreSummary {
+  restored: number;
+  replaced: number;
+  trashed: number;
+}
+// --- end Trash ---
 
 // --- PIN unlock ---
 /** A 6-digit PIN unlock. The master password is needed every 3 days; 5 wrong PINs remove it. */

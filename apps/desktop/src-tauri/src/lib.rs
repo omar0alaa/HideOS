@@ -23,6 +23,7 @@ mod site;
 #[cfg(desktop)]
 mod sync;
 mod tools;
+mod trash;
 #[cfg(desktop)]
 mod tray;
 
@@ -862,6 +863,12 @@ pub fn run() {
             io::export_backup,
             io::export_password_csv,
             io::shred_password_csv,
+            trash::trash_list,
+            trash::trash_restore,
+            trash::trash_delete,
+            trash::trash_empty,
+            trash::backups_list,
+            trash::backups_restore,
             #[cfg(desktop)]
             sync::sync_status,
             #[cfg(desktop)]

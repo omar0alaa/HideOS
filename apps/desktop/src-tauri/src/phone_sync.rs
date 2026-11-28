@@ -141,8 +141,8 @@ pub(crate) fn with_local_key<T>(
 }
 
 /// What to tell the user after a sync that removed or replaced entries on
-/// this device, e.g. "Sync with Pixel 9 removed 3 entries. A copy from before
-/// the sync is kept with your backups." `None` if it did neither.
+/// this device, e.g. "Sync with Pixel 9 removed 3 entries. Removed entries are
+/// in the Trash." `None` if it did neither.
 pub(crate) fn sync_notice(device: &str, removed: usize, replaced: usize) -> Option<String> {
     let entries = |n: usize| match n {
         1 => "1 entry".to_owned(),
@@ -154,9 +154,12 @@ pub(crate) fn sync_notice(device: &str, removed: usize, replaced: usize) -> Opti
         (0, c) => format!("changed {}", entries(c)),
         (r, c) => format!("removed {} and changed {c}", entries(r)),
     };
-    Some(format!(
-        "Sync with {device} {what}. A copy from before the sync is kept with your backups."
-    ))
+    let after = if removed > 0 {
+        "Removed entries are in the Trash."
+    } else {
+        "A copy from before the sync is kept with your backups."
+    };
+    Some(format!("Sync with {device} {what}. {after}"))
 }
 
 /// Shows [`sync_notice`] as a system notification, best effort.
@@ -1187,7 +1190,7 @@ mod tests {
         assert_eq!(sync_notice("Pixel 9", 0, 0), None);
         assert_eq!(
             sync_notice("Pixel 9", 3, 0).unwrap(),
-            "Sync with Pixel 9 removed 3 entries. A copy from before the sync is kept with your backups."
+            "Sync with Pixel 9 removed 3 entries. Removed entries are in the Trash."
         );
         assert!(
             sync_notice("OMAR-PC", 0, 1)

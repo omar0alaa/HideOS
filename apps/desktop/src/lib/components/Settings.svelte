@@ -27,6 +27,7 @@
   import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
   import PhoneSyncSettings from "./settings/PhoneSyncSettings.svelte";
   import QuickUnlockSettings from "./settings/QuickUnlockSettings.svelte";
+  import RestoreBackups from "./settings/RestoreBackups.svelte";
   import WindowSettings from "./settings/WindowSettings.svelte";
 
   let {
@@ -37,6 +38,7 @@
     onError,
     onImport,
     onStatusChanged,
+    onRestored = () => {},
   }: {
     status: Status;
     entries: EntrySummary[];
@@ -46,6 +48,8 @@
     onImport: () => void;
     /** Timeouts changed; the caller re-reads `status`. */
     onStatusChanged: () => void;
+    /** A backup was restored; the caller reloads its entries. */
+    onRestored?: () => void;
   } = $props();
 
   const ALL_TABS: { id: SettingsTab; label: string; icon: IconName; hint: string }[] = [
@@ -466,6 +470,7 @@
         </div>
       {/snippet}
       {@render card("Backup & import", "HideOS also keeps encrypted copies of your last 10 saves in a folder next to the vault file.", backupBody)}
+      <RestoreBackups {onError} {onRestored} />
       <PasswordSyncSettings {onError} {onImport} />
     {:else if tab === "developer"}
       {#snippet devBody()}

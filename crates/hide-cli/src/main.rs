@@ -1,4 +1,5 @@
 mod agent;
+mod backups_cmd;
 mod check_cmd;
 mod cli;
 mod env_cmd;
@@ -9,6 +10,7 @@ mod keyfile_cmd;
 mod profile_cmd;
 mod recovery_cmd;
 mod scan_cmd;
+mod trash_cmd;
 
 use std::{
     io::{self, Read, Write},
@@ -142,6 +144,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Env { source, format } => env_cmd::print_env(&ctx, &source, format),
         Command::Profile(cmd) => profile_cmd::run(&ctx, cmd),
         Command::Project(cmd) => env_cmd::project(&ctx, cmd),
+        Command::Trash { command } => trash_cmd::run(&ctx, command),
+        Command::Backups { command } => backups_cmd::run(&ctx, command),
         Command::Get {
             name,
             field,
@@ -658,7 +662,11 @@ fn get(ctx: &Ctx, name: &str, field: FieldRef, print: bool, clear_after: u64) ->
 fn remove(vault: &mut Vault, name: &str, yes: bool) -> Result<()> {
     let e = resolve(vault, name)?;
     let (id, title) = (e.id, e.title.clone());
-    if !yes && !confirm(&format!("Delete {title:?}? This can't be undone."))? {
+    if !yes
+        && !confirm(&format!(
+            "Delete {title:?}? It stays in the Trash for 30 days."
+        ))?
+    {
         eprintln!("Cancelled.");
         return Ok(());
     }

@@ -449,7 +449,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     }
     case "delete_entry":
       needUnlocked();
-      entries.splice(entries.indexOf(find(args.id)), 1);
+      mockTrashPut(entries.splice(entries.indexOf(find(args.id)), 1)[0], "deleted");
       profiles.forEach((p) => (p.vars = p.vars.filter((v) => v.entryId !== args.id)));
       return;
     case "list_profiles":
@@ -565,6 +565,14 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "phone_unpair":
     case "phone_set_address":
       return mockAndroid(cmd, args, needUnlocked);
+    // --- Trash ---
+    case "trash_list":
+    case "trash_restore":
+    case "trash_delete":
+    case "trash_empty":
+    case "backups_list":
+    case "backups_restore":
+      return mockTrash(cmd, args, needUnlocked);
     default:
       throw new Error(`mock: unknown command ${cmd}`);
   }
@@ -873,7 +881,7 @@ mockGlobal.phoneSynced = () =>
     deleted: 2,
     removed: 2,
     replaced: 1,
-    notice: "Sync with Pixel 9 removed 2 entries and changed 1. A copy from before the sync is kept with your backups.",
+    notice: "Sync with Pixel 9 removed 2 entries and changed 1. Removed entries are in the Trash.",
   });
 if (mockParams.has("devicepair")) setTimeout(() => mockDevicePair(), 700);
 
@@ -1140,3 +1148,90 @@ async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnloc
   }
 }
 // --- end Android ---
+
+// --- Trash ---
+// Starts with one entry deleted here and one removed by a phone's sync.
+// `?emptytrash` starts with nothing in it.
+interface MockTrashed {
+  entry: MockEntry;
+  trashedAt: string;
+  reason: "deleted" | "removed_by_sync";
+}
+const trash: MockTrashed[] = mockParams.has("emptytrash")
+  ? []
+  : [
+      { entry: make({ title: "Netflix", kind: "password", secret: "n3tfl1x-mock", username: "omar@example.com", urls: ["https://netflix.com"] }), trashedAt: iso(-0.1), reason: "removed_by_sync" },
+      { entry: make({ title: "Old Stripe key", kind: "api_key", secret: "sk_test_mock", provider: "stripe", envVar: "STRIPE_SECRET_KEY" }), trashedAt: iso(-6), reason: "deleted" },
+    ];
+
+function mockTrashPut(entry: MockEntry, reason: MockTrashed["reason"]) {
+  const i = trash.findIndex((t) => t.entry.id === entry.id);
+  if (i >= 0) trash.splice(i, 1);
+  trash.unshift({ entry, trashedAt: new Date().toISOString(), reason });
+}
+
+function mockFreeTitle(base: string, user: string) {
+  const taken = (t: string) => entries.some((e) => e.title.toLowerCase() === t.toLowerCase());
+  if (!taken(base)) return base;
+  if (user && !taken(`${base} (${user})`)) return `${base} (${user})`;
+  let n = 2;
+  while (taken(`${base} ${n}`)) n++;
+  return `${base} ${n}`;
+}
+
+function mockRevive(t: MockTrashed) {
+  trash.splice(trash.indexOf(t), 1);
+  t.entry.title = mockFreeTitle(t.entry.title, t.entry.username ?? "");
+  t.entry.updated = new Date().toISOString();
+  entries.push(t.entry);
+  return t.entry.title;
+}
+
+const backups = [
+  { fileName: "rev00000000000000000142.hide", kind: "rolling", savedAt: iso(-0.02), revision: 142, entries: 16 },
+  { fileName: `before-sync-${iso(0).slice(0, 10)}.hide`, kind: "before_sync", savedAt: iso(-0.1), revision: 141, entries: 17 },
+  { fileName: "rev00000000000000000141.hide", kind: "rolling", savedAt: iso(-0.1), revision: 141, entries: 17 },
+  { fileName: "rev00000000000000000140.hide", kind: "rolling", savedAt: iso(-1.3), revision: 140, entries: 17 },
+  { fileName: `before-sync-${iso(-4).slice(0, 10)}.hide`, kind: "before_sync", savedAt: iso(-4), revision: 131, entries: 15 },
+  { fileName: `before-sync-${iso(-40).slice(0, 10)}.hide`, kind: "before_sync", savedAt: iso(-40), revision: 77, entries: null },
+];
+
+async function mockTrash(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  needUnlocked();
+  const inTrash = () => {
+    const t = trash.find((t) => t.entry.id === args.id);
+    if (!t) throw { kind: "invalid", message: "That entry isn't in the Trash any more." };
+    return t;
+  };
+  switch (cmd) {
+    case "trash_list":
+      return trash.map((t) => {
+        const { id, title, kind, subtitle } = summary(t.entry);
+        return { id, title, kind, subtitle, trashedAt: t.trashedAt, reason: t.reason };
+      });
+    case "trash_restore":
+      return mockRevive(inTrash());
+    case "trash_delete":
+      trash.splice(trash.indexOf(inTrash()), 1);
+      return;
+    case "trash_empty": {
+      const n = trash.length;
+      trash.length = 0;
+      return n;
+    }
+    case "backups_list":
+      await sleep(250);
+      return backups;
+    case "backups_restore": {
+      await sleep(600);
+      if (args.password !== master) return fail("wrongPassword");
+      const b = backups.find((b) => b.fileName === args.fileName);
+      if (!b) return fail("invalid", `"${args.fileName}" isn't one of the backups.`);
+      if (b.entries === null) return fail("invalid", "That copy needs the master password it was saved with.");
+      const restored = trash.filter((t) => t.reason === "removed_by_sync");
+      restored.forEach(mockRevive);
+      return { restored: restored.length, replaced: args.replace ? 2 : 0, trashed: 0 };
+    }
+  }
+}
+// --- end Trash ---

@@ -21,6 +21,7 @@
     type PhoneSyncStatus,
     type SecretField,
     type Status,
+    type TrashItem,
   } from "$lib/api";
   import { platform, viewport } from "$lib/platform.svelte";
   import { prefs } from "$lib/prefs.svelte";
@@ -38,6 +39,7 @@
   import ProfilesPane from "./ProfilesPane.svelte";
   import SecurityView from "./SecurityView.svelte";
   import Settings, { type SettingsTab } from "./Settings.svelte";
+  import TrashView from "./TrashView.svelte";
 
   let {
     status,
@@ -50,11 +52,14 @@
     onStatusChanged: () => void;
   } = $props();
 
-  type View = "home" | "items" | "codes" | "profiles" | "security" | "settings";
+  type View = "home" | "items" | "codes" | "profiles" | "security" | "settings" | "trash";
   type Scope = "all" | "favorites" | "expiring";
 
   let entries = $state<EntrySummary[]>([]);
   let report = $state<HealthReport | null>(null);
+  /** Deleted or removed-by-sync entries, kept 30 days on this device. */
+  let trash = $state<TrashItem[]>([]);
+  let trashLoaded = $state(false);
   let loaded = $state(false);
   let view = $state<View>("home");
   let scope = $state<Scope>("all");
@@ -143,6 +148,8 @@
       handle(e);
       return;
     }
+    trash = await api.trashList().catch(() => trash);
+    trashLoaded = true;
     // The dashboard can live without it, so a failure here stays quiet.
     report = await api.healthReport().catch(() => null);
   }
@@ -356,7 +363,7 @@
     if (!target) return;
     try {
       await api.deleteEntry(target.id);
-      toast(`Deleted “${target.title}”`);
+      toast(`Moved “${target.title}” to the Trash`);
       await load();
     } catch (e) {
       handle(e);
@@ -577,6 +584,7 @@
         {@render navItem("terminal", "Profiles", isNav("profiles"), () => go("profiles"))}
       {/if}
       {@render navItem("shield", "Security", isNav("security"), () => go("security"))}
+      {@render navItem("trash", "Trash", isNav("trash"), () => go("trash"), trash.length)}
       <div class="sep"></div>
       {@render navItem("dice", "Generator", false, () => (showGenerator = true), 0, "Ctrl+G")}
       {@render navItem("settings", "Settings", isNav("settings"), () => go("settings"))}
@@ -710,6 +718,17 @@
         />
       {:else if view === "items"}
         {@render table(false)}
+        <!-- Phones have no sidebar: the Trash is reached from the item list. -->
+        {#if viewport.narrow}
+          <button class="glass trash-link" onclick={() => go("trash")}>
+            <span class="tile raised round sm"><Icon name="trash" size={13} /></span>
+            <span class="trash-label">Trash</span>
+            <span class="trash-count">{trash.length ? `${trash.length} item${trash.length === 1 ? "" : "s"}` : "Empty"}</span>
+            <Icon name="chevron-right" size={15} />
+          </button>
+        {/if}
+      {:else if view === "trash"}
+        <TrashView items={trash} loaded={trashLoaded} onChanged={load} onError={handle} />
       {:else if view === "codes"}
         <AuthenticatorView
           {entries}
@@ -729,6 +748,7 @@
           onError={handle}
           onImport={() => (showImport = true)}
           {onStatusChanged}
+          onRestored={load}
         />
       {:else if view === "profiles"}
         <ProfilesPane {entries} onError={handle} onCopyText={copyText} />
@@ -806,8 +826,8 @@
 {#if confirmDelete}
   <Modal title="Delete entry?" onClose={() => (confirmDelete = null)} width={400}>
     <p class="confirm">
-      <strong>{confirmDelete.title}</strong> will be removed from your vault. Older copies stay in the
-      vault's encrypted backups for a while.
+      <strong>{confirmDelete.title}</strong> goes to the Trash, where you can restore it for 30 days. It's deleted on
+      your other devices too.
     </p>
     {#snippet footer()}
       <button class="btn" onclick={() => (confirmDelete = null)}>Cancel</button>
@@ -1162,6 +1182,26 @@
   .confirm {
     margin: 0;
     color: var(--text-2);
+  }
+  .trash-link {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 52px;
+    margin-top: 14px;
+    padding: 0 16px;
+    color: var(--muted);
+    text-align: left;
+    cursor: pointer;
+  }
+  .trash-label {
+    flex: 1;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .trash-count {
+    font-size: 13px;
   }
   .keys {
     display: grid;
