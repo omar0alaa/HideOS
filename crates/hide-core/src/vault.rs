@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -20,6 +21,7 @@ use crate::{
     profile::Profile,
     project::TrustedProject,
     secret::SecretString,
+    trash::{TrashReason, Trashed},
 };
 
 pub const DEFAULT_BACKUP_COUNT: usize = 10;
@@ -57,6 +59,10 @@ pub(crate) struct VaultData {
     /// `local_secret`, it never leaves this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_code: Option<SecretString>,
+    /// Deleted entries, kept for a while so they can be restored. Like
+    /// `local_secret`, each device has its own: not synced, not exported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trash: Vec<Trashed>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -478,6 +484,24 @@ impl Vault {
         atomic_write(path, &file_bytes)
     }
 
+    /// A copy in [`Vault::backup_dir`]: its revision, and its contents if the
+    /// current key opens it. Opened the way [`Vault::rekey_backups`] opens
+    /// them; a copy the key doesn't open gives `None`.
+    pub(crate) fn read_backup(&self, path: &Path) -> Result<(u64, Option<VaultData>)> {
+        let bytes = read_vault_file(path)?;
+        let (header, ciphertext) = Header::decode(&bytes)?;
+        let Some(plaintext) = crypto::open(
+            &self.vault_key,
+            &header.payload_nonce,
+            &bytes[..HEADER_LEN],
+            ciphertext,
+        ) else {
+            return Ok((header.revision, None));
+        };
+        let data = serde_json::from_slice(&plaintext).map_err(|e| Error::payload(&e))?;
+        Ok((header.revision, Some(data)))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -552,6 +576,7 @@ impl Vault {
         if self.get(entry.id).is_some() {
             return Err(Error::DuplicateEntry(entry.id));
         }
+        self.data.trash.retain(|t| t.entry.id != entry.id);
         if let Some(i) = self.data.deleted.iter().position(|t| t.id == entry.id) {
             let tombstone = self.data.deleted.remove(i);
             entry.rev = entry.rev.max(tombstone.rev) + 1;
@@ -575,6 +600,8 @@ impl Vault {
         Ok(())
     }
 
+    /// Deletes an entry everywhere (sync takes the deletion to other
+    /// devices) and keeps it in this device's trash for a while.
     pub fn remove(&mut self, id: Uuid) -> Result<Entry> {
         let index = self
             .data
@@ -596,6 +623,7 @@ impl Vault {
         prune_tombstones(&mut self.data.deleted, now);
         self.data.deleted.retain(|t| t.id != id);
         self.data.deleted.push(Tombstone::of_entry(&entry, now));
+        self.put_in_trash(entry.clone(), TrashReason::Deleted, now);
         Ok(entry)
     }
 
@@ -720,6 +748,9 @@ impl Vault {
     /// first one each day, [`SYNC_BACKUP_COUNT`] of them). The other device
     /// decides what gets merged in, deletions included, and the rolling backups
     /// alone could all be replaced by a few more syncs.
+    ///
+    /// Every entry the replica no longer has goes to the trash, whatever the
+    /// reason: the trash isn't part of the replica, so no device can empty it.
     pub fn apply_replica(&mut self, replica: Replica) {
         let Replica {
             vault_id,
@@ -738,6 +769,17 @@ impl Vault {
             return;
         }
         self.data.vault_id = vault_id;
+        let now = Utc::now();
+        let kept: HashSet<Uuid> = entries.iter().map(|e| e.id).collect();
+        let removed: Vec<Entry> = std::mem::take(&mut self.data.entries)
+            .into_iter()
+            .filter(|e| !kept.contains(&e.id))
+            .collect();
+        for entry in removed {
+            self.put_in_trash(entry, TrashReason::RemovedBySync, now);
+        }
+        // An entry that came back to life elsewhere isn't in the trash any more.
+        self.data.trash.retain(|t| !kept.contains(&t.entry.id));
         self.data.entries = entries;
         self.data.profiles = profiles;
         self.data.deleted = deleted_entries;
@@ -787,6 +829,7 @@ impl Vault {
         };
 
         self.data.vault_id.get_or_insert_with(Uuid::new_v4);
+        crate::trash::prune(&mut self.data.trash, Utc::now());
         let mut header = self.header.clone();
         header.revision = next_revision;
         header.payload_nonce = crypto::random_array()?;
@@ -969,7 +1012,7 @@ fn backup_name(revision: u64) -> String {
     format!("rev{revision:020}.hide")
 }
 
-fn is_backup_name(path: &Path) -> bool {
+pub(crate) fn is_backup_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("rev") && n.ends_with(".hide"))
@@ -1075,7 +1118,7 @@ fn sync_backup_name(day: DateTime<Utc>) -> String {
     format!("before-sync-{}.hide", day.format("%Y-%m-%d"))
 }
 
-fn is_sync_backup_name(path: &Path) -> bool {
+pub(crate) fn is_sync_backup_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("before-sync-") && n.ends_with(".hide"))

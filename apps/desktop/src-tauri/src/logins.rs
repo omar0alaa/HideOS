@@ -21,20 +21,5 @@ pub(crate) fn same_username(a: &str, b: &str) -> bool {
 /// `github.com 2`, …
 pub(crate) fn free_title(vault: &Vault, base: &str, user: &str) -> String {
     let base: String = base.chars().take(MAX_TITLE_LEN).collect();
-    let base = base.trim();
-    let taken = |t: &str| vault.find_by_title(t).is_some();
-    if !taken(base) {
-        return base.to_owned();
-    }
-    let user = user.trim();
-    if !user.is_empty() {
-        let with_user = format!("{base} ({user})");
-        if !taken(&with_user) {
-            return with_user;
-        }
-    }
-    (2..)
-        .map(|n| format!("{base} {n}"))
-        .find(|t| !taken(t))
-        .expect("some number is free")
+    vault.free_title(&base, user)
 }

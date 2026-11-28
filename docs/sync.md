@@ -197,10 +197,13 @@ syncing doesn't keep the PC unlocked). After a sync the app emits `vault-synced`
 reloads its entries.
 
 A save that writes what a sync merged in also keeps the file it replaces as that day's "before
-sync" copy in the backups folder (`Vault::apply_replica`). When a sync removed entries on this
-device or replaced their content with the other side's version, both apps say so in a toast and a
-system notification, e.g. "Sync with Pixel 9 removed 3 entries. A copy from before the sync is
-kept with your backups." (`vault-synced` carries `removed`, `replaced` and that `notice`).
+sync" copy in the backups folder (`Vault::apply_replica`), and every entry the merged result no
+longer has goes to this device's Trash (`VaultData.trash`, not part of the replica, so no device
+can empty another's). A restore from the Trash or from a backup gives the entry a `rev` past its
+tombstone, so it wins the next sync. When a sync removed entries on this device or replaced their
+content with the other side's version, both apps say so in a toast and a system notification,
+e.g. "Sync with Pixel 9 removed 3 entries. Removed entries are in the Trash." (`vault-synced`
+carries `removed`, `replaced` and that `notice`).
 
 ## When it syncs
 

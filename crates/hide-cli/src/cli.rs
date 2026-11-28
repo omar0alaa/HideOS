@@ -72,13 +72,25 @@ pub enum Command {
     /// Change an entry's fields or secret
     Edit(EditArgs),
 
-    /// Delete an entry
+    /// Delete an entry (it stays in the Trash for 30 days)
     #[command(visible_alias = "rm")]
     Remove {
         name: String,
         /// Don't ask for confirmation
         #[arg(short, long)]
         yes: bool,
+    },
+
+    /// List, restore or empty the Trash: deleted entries, kept for 30 days
+    Trash {
+        #[command(subcommand)]
+        command: Option<crate::trash_cmd::TrashCommand>,
+    },
+
+    /// List the copies the vault keeps of itself, or restore from one
+    Backups {
+        #[command(subcommand)]
+        command: Option<crate::backups_cmd::BackupsCommand>,
     },
 
     /// Generate a password or passphrase (no vault needed)
