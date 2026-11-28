@@ -31,6 +31,24 @@ pub enum Error {
     #[error("vault contents failed authentication: the file is corrupted or was tampered with")]
     Corrupted,
 
+    #[error("wrong password, or this isn't a file HideOS encrypted")]
+    WrongFileKey,
+
+    #[error("the encrypted file is damaged or incomplete")]
+    FileDamaged,
+
+    #[error("this file was encrypted by a newer version of HideOS")]
+    NewerFile,
+
+    #[error("the file is too large to encrypt")]
+    FileTooLarge,
+
+    #[error("the file's name can't be stored (too long, or not valid text)")]
+    BadFileName,
+
+    #[error("cancelled")]
+    Cancelled,
+
     /// The file on disk has a new vault key: the master password was changed
     /// by another program while this vault was open.
     #[error("the master password was changed in another program; unlock again")]

@@ -16,6 +16,7 @@
 pub mod crypto;
 pub mod entry;
 pub mod error;
+pub mod filecrypt;
 pub mod format;
 pub mod generator;
 pub mod health;
