@@ -106,8 +106,12 @@ pub(crate) fn local_key(state: &AppState, context: &[u8]) -> Option<Key> {
 
 /// Runs `f` with the open vault's local key for `context`, making the vault's
 /// local secret first if it has none (and saving it once `f` succeeded). `f`
-/// also learns whether the secret was just made: the first unlock of this
-/// vault since 0.9.1, when sync files from before are adopted as they are.
+/// also learns whether this is the first time this vault is asked for
+/// `context`: the first unlock since 0.9.1, when sync files from before are
+/// adopted as they are. That is noted inside the vault
+/// ([`hide_core::Vault::first_time`]), per context, so it doesn't matter
+/// which feature gave the vault its local secret, and editing a file outside
+/// the vault can't bring the moment back.
 /// Holds the session lock throughout.
 pub(crate) fn with_local_key<T>(
     state: &AppState,
@@ -117,11 +121,13 @@ pub(crate) fn with_local_key<T>(
     let mut session = state.session();
     let vault = session.vault.as_mut().ok_or(CommandError::Locked)?;
     vault.refresh()?;
-    let first = vault.local_key(context).is_none();
+    let step = format!("adopt 0.9.0 files: {}", String::from_utf8_lossy(context));
+    let first = vault.first_time(&step);
     let key = vault.ensure_local_key(context)?;
     let out = f(&key, first);
     if vault.is_dirty() {
-        // A new secret is kept only if `f` worked; else the next unlock tries again.
+        // A new secret, and the note of this first time, are kept only if `f`
+        // worked; else the next unlock tries again.
         let saved = match &out {
             Ok(_) => vault.save().map_err(CommandError::from),
             Err(_) => Ok(()),

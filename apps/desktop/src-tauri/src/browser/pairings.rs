@@ -28,6 +28,9 @@ use zeroize::Zeroizing;
 
 use super::caller::BrowserProgram;
 
+/// The one-time step of adopting a 0.9.0 file, for
+/// [`hide_core::Vault::first_time`].
+pub(crate) const ADOPT_STEP: &str = "adopt browser pairings from 0.9.0";
 /// What the pairings key is derived for; see [`hide_core::Vault::local_key`].
 pub(crate) const KEY_CONTEXT: &[u8] = b"hideos browser pairings";
 /// Files written since records carry a MAC.
@@ -237,16 +240,21 @@ impl Pairings {
         write_atomic(&self.path, &serde_json::to_vec_pretty(data)?)
     }
 
-    /// Takes the key from the unlocked vault. The first time it meets a file
-    /// from 0.9.0, it adopts that file's records (see the module docs).
-    pub(crate) fn set_key(&self, key: Key) -> io::Result<()> {
+    /// Takes the key from the unlocked vault. With `adopt`, a file from 0.9.0
+    /// has its records signed (see the module docs). The caller passes `true`
+    /// only the first time this vault is asked ([`ADOPT_STEP`]): the file's
+    /// own `version` can be edited by anyone who can edit the file, so it
+    /// can't be what decides.
+    pub(crate) fn set_key(&self, key: Key, adopt: bool) -> io::Result<()> {
         let _g = self.guard();
         let mut slot = self.key();
         let key = slot.insert(key);
         let mut data = self.load()?;
         if data.version < FILE_VERSION {
-            for r in &mut data.browsers {
-                r.sign(key);
+            if adopt {
+                for r in &mut data.browsers {
+                    r.sign(key);
+                }
             }
             data.version = FILE_VERSION;
             if !data.browsers.is_empty() {
@@ -494,7 +502,7 @@ pub(crate) mod tests {
     fn store() -> (tempfile::TempDir, Pairings) {
         let dir = tempfile::tempdir().unwrap();
         let p = Pairings::new(dir.path().join("browsers.json"));
-        p.set_key(test_key(dir.path(), "v")).unwrap();
+        p.set_key(test_key(dir.path(), "v"), true).unwrap();
         (dir, p)
     }
 
@@ -583,7 +591,7 @@ pub(crate) mod tests {
         assert_eq!(list.iter().filter(|b| b.needs_repair).count(), 2);
         // Signed by another vault's key: also ignored.
         let other = Pairings::new(dir.path().join("other.json"));
-        other.set_key(test_key(dir.path(), "other")).unwrap();
+        other.set_key(test_key(dir.path(), "other"), true).unwrap();
         let theirs = other.add("Chrome", "", chrome()).unwrap();
         let mut v = raw(&p);
         v["browsers"]
@@ -645,12 +653,32 @@ pub(crate) mod tests {
         assert_eq!(p.lookup(&token).unwrap(), Lookup::Unverified);
         assert!(p.add("Chrome", "", chrome()).is_err());
         let key = test_key(dir.path(), "v");
-        p.set_key(key).unwrap();
+        p.set_key(key, true).unwrap();
         let found = paired(&p, &token);
         assert_eq!(found.program, None, "recorded on next use");
         assert_eq!(raw(&p)["version"], 2);
         assert!(p.set_program(found.id, chrome()).unwrap());
         assert_eq!(paired(&p, &token).program, Some(chrome()));
+
+        // A later unlock is told not to adopt, so taking the version out of
+        // the file doesn't get a record added by hand adopted.
+        {
+            let mut v = raw(&p);
+            let mut forged = v["browsers"][0].clone();
+            forged["tokenSha256"] = json!(hash("downgrade"));
+            forged["mac"] = Value::Null;
+            v["browsers"].as_array_mut().unwrap().push(forged);
+            v.as_object_mut().unwrap().remove("version");
+            write_raw(&p, &v);
+            let again = Pairings::new(p.path().to_owned());
+            again.set_key(test_key(dir.path(), "v"), false).unwrap();
+            assert_eq!(again.lookup("downgrade").unwrap(), Lookup::Tampered);
+            assert_eq!(paired(&again, &token).program, Some(chrome()));
+            // Drop the forged record again for what follows.
+            let mut v = raw(&again);
+            v["browsers"].as_array_mut().unwrap().pop();
+            write_raw(&again, &v);
+        }
 
         // Once adopted, a record added by hand isn't adopted on a later unlock.
         let mut v = raw(&p);
@@ -659,7 +687,7 @@ pub(crate) mod tests {
         forged["mac"] = Value::Null;
         v["browsers"].as_array_mut().unwrap().push(forged);
         write_raw(&p, &v);
-        p.set_key(test_key(dir.path(), "v")).unwrap();
+        p.set_key(test_key(dir.path(), "v"), true).unwrap();
         assert_eq!(p.lookup("attacker").unwrap(), Lookup::Tampered);
         paired(&p, &token);
     }
@@ -691,14 +719,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("browsers.json");
         let p = Pairings::new(path.clone());
-        p.set_key(test_key(dir.path(), "v")).unwrap();
+        p.set_key(test_key(dir.path(), "v"), true).unwrap();
         let a = p.add("Chrome", "", chrome()).unwrap();
         let b = p.add("Firefox", "", chrome()).unwrap();
         // A fresh start: no key yet.
         let p = Pairings::new(path);
         assert!(p.remove_token(a.expose()).unwrap());
         assert!(!p.remove_token(a.expose()).unwrap());
-        p.set_key(test_key(dir.path(), "v")).unwrap();
+        p.set_key(test_key(dir.path(), "v"), true).unwrap();
         assert_eq!(p.lookup(a.expose()).unwrap(), Lookup::Unknown);
         paired(&p, b.expose());
     }

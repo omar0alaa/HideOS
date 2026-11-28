@@ -48,6 +48,9 @@ pub(crate) struct VaultData {
     /// exported. See [`Vault::local_key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_secret: Option<SecretString>,
+    /// One-time steps already taken on this file; see [`Vault::first_time`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_once: Vec<String>,
 }
 
 /// An unlocked vault. Dropping it wipes the vault key and all secrets.
@@ -480,6 +483,25 @@ impl Vault {
             self.dirty = true;
         }
         Ok(self.local_key(context).expect("just made"))
+    }
+
+    /// Whether `step` is being asked about for the first time on this vault
+    /// file. It is recorded, so the answer is `true` exactly once; save
+    /// afterwards to keep it.
+    ///
+    /// For one-time steps that must not be repeatable from outside the
+    /// vault, such as adopting a list of paired browsers written before such
+    /// lists were authenticated. If "already adopted" were noted in that list
+    /// itself, whoever can edit the list could erase the note and have their
+    /// own additions adopted. Like the local secret, this isn't synced or
+    /// exported.
+    pub fn first_time(&mut self, step: &str) -> bool {
+        if self.data.done_once.iter().any(|done| done == step) {
+            return false;
+        }
+        self.data.done_once.push(step.to_owned());
+        self.dirty = true;
+        true
     }
 
     /// For a phone creating its copy of the PC's vault when pairing.

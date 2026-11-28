@@ -638,15 +638,13 @@ pub(crate) fn unlocked(app: &AppHandle) {
     let Some(pairings) = state.browser.pairings.get() else {
         return;
     };
-    let key = match state.with_vault_quiet(|v| Ok(v.local_key(pairings::KEY_CONTEXT))) {
-        Ok(Some(key)) => Ok(key),
-        Ok(None) => state.mutate_quiet(|v| {
-            v.ensure_local_key(pairings::KEY_CONTEXT)
-                .map_err(Into::into)
-        }),
-        Err(e) => Err(e),
-    };
-    match key.map(|k| pairings.set_key(k)) {
+    // Saves only when something is new: the local secret, or the note that
+    // a 0.9.0 file has had its one chance to be adopted.
+    let key = state.mutate_quiet(|v| {
+        let adopt = v.first_time(pairings::ADOPT_STEP);
+        Ok((v.ensure_local_key(pairings::KEY_CONTEXT)?, adopt))
+    });
+    match key.map(|(k, adopt)| pairings.set_key(k, adopt)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => eprintln!("HideOS: couldn't check paired browsers: {e}"),
         Err(e) => eprintln!("HideOS: no key for paired browsers: {e:?}"),
@@ -1152,7 +1150,7 @@ mod tests {
                 .unwrap()
                 .ensure_local_key(pairings::KEY_CONTEXT)
                 .unwrap();
-            self.pairings.set_key(key).unwrap();
+            self.pairings.set_key(key, true).unwrap();
         }
 
         fn add(&self, entry: Entry) -> Uuid {

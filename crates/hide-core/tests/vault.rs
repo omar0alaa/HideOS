@@ -448,9 +448,19 @@ fn local_keys_stay_with_the_file_and_differ_by_context() {
     assert_eq!(tag(&vault.local_key(b"devices").unwrap()), devices);
     assert_ne!(tag(&vault.local_key(b"browsers").unwrap()), devices);
 
+    // A one-time step is the first time once, and that survives reopening.
+    assert!(vault.first_time("adopt old pairings"));
+    assert!(!vault.first_time("adopt old pairings"));
+    assert!(vault.first_time("something else"));
+    vault.save().unwrap();
+    let mut vault = Vault::open(&path, "another long password").unwrap();
+    assert!(!vault.first_time("adopt old pairings"));
+    assert!(!vault.is_dirty(), "asking again changes nothing");
+
     // Not in what syncs, and not in an exported copy.
     let synced = serde_json::to_string(&vault.replica()).unwrap();
     assert!(!synced.contains("local_secret"));
+    assert!(!synced.contains("adopt old pairings"));
     let copy = dir.path().join("copy.hide");
     vault.export_encrypted(&copy, PW, cheap()).unwrap();
     let copy = Vault::open(&copy, PW).unwrap();
