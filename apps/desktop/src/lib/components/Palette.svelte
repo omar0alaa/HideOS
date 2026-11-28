@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, ApiError, kindInfo, type EntrySummary, type SecretField } from "$lib/api";
+  import {
+    api,
+    ApiError,
+    AUTOTYPE_SHORTCUT,
+    kindInfo,
+    type AutoTypeTarget,
+    type EntrySummary,
+    type SecretField,
+  } from "$lib/api";
   import Icon from "./Icon.svelte";
 
   let unlocked = $state<boolean | null>(null);
@@ -10,6 +18,8 @@
   let flash = $state<string | null>(null);
   let error = $state<string | null>(null);
   let input = $state<HTMLInputElement>();
+  /** The window that had the focus before the palette opened, for auto-type. */
+  let target = $state<AutoTypeTarget | null>(null);
 
   const MAX = 8;
   const results = $derived.by(() => {
@@ -30,6 +40,7 @@
       .slice(0, MAX);
   });
   const selected = $derived(results[Math.min(index, results.length - 1)] ?? null);
+  const canType = $derived(!!target && selected?.kind === "password");
   const SECRET_LABEL = { password: "Password", api_key: "API key", token: "Token", totp: "2FA code", note: "Note" };
 
   async function reset() {
@@ -41,6 +52,7 @@
       const status = await api.status();
       unlocked = status.unlocked;
       entries = unlocked ? await api.listEntries() : [];
+      target = unlocked ? await api.autotypeTarget().catch(() => null) : null;
     } catch (e) {
       unlocked = !(e instanceof ApiError && e.kind === "locked");
     }
@@ -54,6 +66,18 @@
       await api.copySecret(selected.id, field);
       flash = `${label} copied`;
       setTimeout(() => api.paletteHide(), 450);
+    } catch (e) {
+      if (e instanceof ApiError && e.kind === "locked") unlocked = false;
+      else error = (e as Error).message;
+    }
+  }
+
+  /** HideOS hides the palette, switches back to the window and types there. */
+  async function typeInto() {
+    if (!selected || !target || !canType) return;
+    error = null;
+    try {
+      await api.autotype(selected.id, target.handle);
     } catch (e) {
       if (e instanceof ApiError && e.kind === "locked") unlocked = false;
       else error = (e as Error).message;
@@ -74,7 +98,9 @@
       index = Math.max(0, index - 1);
     } else if (e.key === "Enter" && selected) {
       e.preventDefault();
-      if (e.shiftKey) {
+      if (e.ctrlKey && e.shiftKey) {
+        typeInto();
+      } else if (e.shiftKey) {
         if (selected.kind === "password") copy("username", "Username");
       } else if (e.ctrlKey) {
         if (selected.hasTotp) copy("code", "2FA code");
@@ -116,24 +142,30 @@
 
     <div class="results" role="listbox" aria-label="Results">
       {#each results as e, i (e.id)}
-        <button
-          class="row"
-          class:selected={i === index}
-          role="option"
-          aria-selected={i === index}
-          onmousemove={() => (index = i)}
-          onclick={() => {
-            index = i;
-            copy(e.kind === "totp" ? "code" : "primary", SECRET_LABEL[e.kind]);
-          }}
-        >
-          <span class="avatar" style:--c="var(--kind-{e.kind})"><Icon name={kindInfo(e.kind).icon} size={15} /></span>
-          <span class="text">
-            <span class="title">{e.title}</span>
-            <span class="sub">{e.subtitle || kindInfo(e.kind).label}</span>
-          </span>
-          {#if e.hasTotp}<span class="tag">2FA</span>{/if}
-        </button>
+        <div class="item" class:selected={i === index} role="presentation" onmousemove={() => (index = i)}>
+          <button
+            class="row"
+            role="option"
+            aria-selected={i === index}
+            onclick={() => {
+              index = i;
+              copy(e.kind === "totp" ? "code" : "primary", SECRET_LABEL[e.kind]);
+            }}
+          >
+            <span class="avatar" style:--c="var(--kind-{e.kind})"><Icon name={kindInfo(e.kind).icon} size={15} /></span>
+            <span class="text">
+              <span class="title">{e.title}</span>
+              <span class="sub">{e.subtitle || kindInfo(e.kind).label}</span>
+            </span>
+            {#if e.hasTotp}<span class="tag">2FA</span>{/if}
+          </button>
+          {#if canType && target && e.id === selected?.id}
+            <button class="type" onclick={typeInto} title="Type into {target.title} ({AUTOTYPE_SHORTCUT})">
+              <Icon name="keyboard" size={14} />
+              <span class="type-label">Type into <strong>{target.title}</strong></span>
+            </button>
+          {/if}
+        </div>
       {:else}
         <p class="empty">
           {#if unlocked === null}
@@ -147,12 +179,13 @@
       {/each}
     </div>
 
-    {#if error}<p class="error-text">{error}</p>{/if}
+    {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 
     <footer>
       <span><kbd>↵</kbd> copy</span>
       {#if selected?.kind === "password"}<span><kbd>⇧ ↵</kbd> username</span>{/if}
       {#if selected?.hasTotp && selected.kind !== "totp"}<span><kbd>Ctrl ↵</kbd> 2FA code</span>{/if}
+      {#if canType}<span title={AUTOTYPE_SHORTCUT}><kbd>Ctrl ⇧ ↵</kbd> type</span>{/if}
       <span class="spacer"></span>
       <span><kbd>Esc</kbd> close</span>
     </footer>
@@ -197,20 +230,26 @@
     overflow: auto;
     padding: 6px;
   }
+  .item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: var(--radius);
+  }
+  .item.selected {
+    background: var(--accent-soft);
+  }
   .row {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 12px;
-    width: 100%;
     padding: 8px 10px;
     border: 0;
-    border-radius: var(--radius);
     background: transparent;
     text-align: left;
     cursor: pointer;
-  }
-  .row.selected {
-    background: var(--accent-soft);
   }
   .avatar {
     flex: none;
@@ -253,6 +292,36 @@
     padding: 28px;
     text-align: center;
     color: var(--muted);
+  }
+  /* Auto-type, on the selected login. */
+  .type {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 52%;
+    height: 30px;
+    margin-right: 10px;
+    padding: 0 11px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-pill);
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .type:hover {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+  .type-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .type-label strong {
+    color: var(--text);
+    font-weight: 600;
   }
   .error-text {
     margin: 0;

@@ -22,6 +22,7 @@
   import pkg from "../../../package.json";
   import Icon from "./Icon.svelte";
   import ThemePicker from "./ThemePicker.svelte";
+  import AutoTypeSettings from "./settings/AutoTypeSettings.svelte";
   import BrowserSettings from "./settings/BrowserSettings.svelte";
   import DevicesSettings from "./settings/DevicesSettings.svelte";
   import PasswordSyncSettings from "./settings/PasswordSyncSettings.svelte";
@@ -287,6 +288,7 @@
               {/each}
             </select>
           </div>
+          <AutoTypeSettings hotkey={pretty(hotkey.hotkey)} {onError} />
         {:else}
           <p class="card-hint">Loading…</p>
         {/if}

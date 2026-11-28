@@ -37,6 +37,8 @@ pub struct Settings {
     /// "Sync with phones": the sync listener only runs while this is on.
     pub sync_enabled: bool,
     pub sync_port: u16,
+    /// Quick search can type a login into the window you were in (Windows).
+    pub auto_type: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             browser_extension: true,
             sync_enabled: false,
             sync_port: hide_sync::DEFAULT_PORT,
+            auto_type: true,
         }
     }
 }
@@ -93,6 +96,7 @@ pub struct HotkeyStatus {
 #[derive(Default)]
 pub struct PaletteState {
     hotkey: Mutex<HotkeyStatus>,
+    pub(crate) autotype: crate::autotype::AutoTypeState,
 }
 
 #[cfg(desktop)]
@@ -136,6 +140,8 @@ pub fn toggle(app: &AppHandle) {
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
     } else {
+        // Before the palette takes the focus: the window auto-type goes to.
+        crate::autotype::remember_foreground(&app.state::<crate::AppState>());
         let _ = window.center();
         let _ = window.show();
         let _ = window.set_focus();
@@ -156,11 +162,16 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 #[cfg(desktop)]
-#[tauri::command]
-pub fn palette_hide(app: AppHandle) {
+pub(crate) fn hide(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.hide();
     }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub fn palette_hide(app: AppHandle) {
+    hide(&app);
 }
 
 #[cfg(desktop)]

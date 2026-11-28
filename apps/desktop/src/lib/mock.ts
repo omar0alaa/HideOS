@@ -546,6 +546,12 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "sync_device_rename":
     case "sync_device_revoke":
       return mockSync(cmd, args, needUnlocked);
+    // --- Auto-type ---
+    case "autotype_status":
+    case "autotype_set_enabled":
+    case "autotype_target":
+    case "autotype_type":
+      return mockAutoType(cmd, args, needUnlocked);
     // --- Android ---
     case "platform_info":
     case "fingerprint_status":
@@ -1140,3 +1146,37 @@ async function mockAndroid(cmd: string, args: Record<string, unknown>, needUnloc
   }
 }
 // --- end Android ---
+
+// --- Auto-type ---
+// Quick search offers to type into "Untitled - Notepad". `?notarget` acts as
+// if HideOS itself had the focus (no offer); `?typefail` makes the window one
+// that runs as administrator.
+let autoTypeOn = true;
+
+async function mockAutoType(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  switch (cmd) {
+    case "autotype_status":
+      return { supported: !mobile, enabled: autoTypeOn };
+    case "autotype_set_enabled":
+      autoTypeOn = Boolean(args.enabled);
+      return autoTypeOn;
+    case "autotype_target":
+      if (mobile || !autoTypeOn || !unlocked || mockParams.has("notarget")) return null;
+      return { handle: 132_456, title: "Untitled - Notepad" };
+    case "autotype_type": {
+      needUnlocked();
+      if (!autoTypeOn) return fail("invalid", "Auto-type is turned off in Settings.");
+      const e = find(args.id);
+      if (e.kind !== "password") return fail("invalid", "Only logins can be typed into a window.");
+      const seq = e.fields.find((f) => f.name.toLowerCase() === "autotype")?.value ?? "";
+      const unknown = /\{(?!(?:USERNAME|PASSWORD|TOTP|TAB|ENTER|DELAY \d+|\{|\})\})([^}]*)\}/i.exec(seq);
+      if (unknown) return fail("invalid", `Unknown placeholder {${unknown[1]}} in the autotype field.`);
+      if (mockParams.has("typefail"))
+        return fail("invalid", "Untitled - Notepad runs as administrator, and Windows doesn't let HideOS type into it. Copy the password instead.");
+      await sleep(150);
+      e.lastUsed = new Date().toISOString();
+      return;
+    }
+  }
+}
+// --- end Auto-type ---

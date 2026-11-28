@@ -5,6 +5,8 @@
 mod agent;
 mod autofill;
 #[cfg(desktop)]
+mod autotype;
+#[cfg(desktop)]
 mod browser;
 mod clipboard;
 mod dto;
@@ -819,6 +821,14 @@ pub fn run() {
             palette::get_hotkey,
             #[cfg(desktop)]
             palette::set_hotkey,
+            #[cfg(desktop)]
+            autotype::autotype_status,
+            #[cfg(desktop)]
+            autotype::autotype_set_enabled,
+            #[cfg(desktop)]
+            autotype::autotype_target,
+            #[cfg(desktop)]
+            autotype::autotype_type,
             #[cfg(desktop)]
             hello::hello_status,
             #[cfg(desktop)]
