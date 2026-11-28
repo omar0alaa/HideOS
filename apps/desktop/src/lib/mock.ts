@@ -715,6 +715,18 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case "autotype_target":
     case "autotype_type":
       return mockAutoType(cmd, args, needUnlocked);
+    // --- Cloud folder ---
+    case "cloud_status":
+    case "cloud_pick_folder":
+    case "cloud_generate_passphrase":
+    case "cloud_setup":
+    case "cloud_join":
+    case "cloud_set_passphrase":
+    case "cloud_recreate":
+    case "cloud_sync_now":
+    case "cloud_show_passphrase":
+    case "cloud_stop":
+      return mockCloud(cmd, args, needUnlocked);
     // --- Android ---
     case "platform_info":
     case "fingerprint_status":
@@ -1497,3 +1509,127 @@ async function mockActivity(cmd: string, args: Record<string, unknown>, needUnlo
   }
 }
 // --- end Activity log ---
+
+// --- Cloud folder ---
+// `?cloud=<state>` starts set up in that state: ok, waiting, folder_missing,
+// file_missing, wrong_passphrase, different_vault, unreadable, refused, busy,
+// error. `?cloudpick=join` makes the folder picker find an existing sync file
+// (the join dialog); otherwise it's an empty folder (set up). Joining with the
+// passphrase "wrong" fails. `__hideosMock.cloudState("folder_missing")`
+// switches state live.
+const CLOUD_MESSAGES: Record<string, string> = {
+  folder_missing: "Can't find the folder. Plug in the drive or start your cloud app; HideOS keeps trying.",
+  file_missing:
+    "The sync file isn't in the folder. Your cloud app may still be bringing it back, or it was deleted. Make it again from this PC to carry on.",
+  wrong_passphrase: "The passphrase no longer opens the sync file. If it was changed on another PC, enter the new one.",
+  different_vault:
+    "The sync file in this folder belongs to a different vault, so nothing was synced. Stop using this folder, or pick another one.",
+  unreadable: "Couldn't read the sync file. Your cloud app may still be downloading it; HideOS tries again shortly.",
+  refused: "The sync file was refused (invalid data: revision number). Nothing was changed.",
+  busy: "Another PC kept writing the sync file. HideOS tries again shortly.",
+  error: "Couldn't write to the folder (Access is denied. (os error 5)). HideOS tries again shortly.",
+};
+const cloudStart = mockParams.get("cloud");
+const cloud = {
+  folder: cloudStart ? "C:\\Users\\you\\OneDrive\\HideOS" : (null as string | null),
+  passphrase: "lantern-quartz-meadow-orbit-saffron-kayak-ripple",
+  state: cloudStart ?? "off",
+  lastSyncedAt: cloudStart && cloudStart !== "waiting" ? iso(-3 / 1440) : (null as string | null),
+  lastChange: cloudStart && cloudStart !== "waiting" ? "Got 2 changes, sent this PC's changes." : (null as string | null),
+  lastChangeAt: cloudStart && cloudStart !== "waiting" ? iso(-40 / 1440) : (null as string | null),
+  syncing: false,
+};
+
+function cloudStatus() {
+  const on = cloud.folder !== null;
+  return {
+    configured: on,
+    folder: cloud.folder,
+    fileName: "HideOS sync.hide",
+    state: on ? cloud.state : "off",
+    message: on ? (CLOUD_MESSAGES[cloud.state] ?? null) : null,
+    lastSyncedAt: on ? cloud.lastSyncedAt : null,
+    lastChange: on ? cloud.lastChange : null,
+    lastChangeAt: on ? cloud.lastChangeAt : null,
+    syncing: cloud.syncing,
+    minPassphraseChars: 12,
+  };
+}
+
+function cloudSynced(change: string | null) {
+  cloud.state = "ok";
+  cloud.lastSyncedAt = new Date().toISOString();
+  if (change) {
+    cloud.lastChange = change;
+    cloud.lastChangeAt = cloud.lastSyncedAt;
+  }
+}
+
+mockGlobal.cloudState = (state: string) => {
+  cloud.folder ??= "C:\\Users\\you\\OneDrive\\HideOS";
+  cloud.state = state;
+  emit("cloud-sync-status", cloudStatus());
+};
+
+async function mockCloud(cmd: string, args: Record<string, unknown>, needUnlocked: () => void): Promise<unknown> {
+  needUnlocked();
+  switch (cmd) {
+    case "cloud_status":
+      return cloudStatus();
+    case "cloud_pick_folder":
+      await sleep(300);
+      return mockParams.get("cloudpick") === "join"
+        ? { path: "C:\\Users\\you\\OneDrive\\HideOS", hasFile: true }
+        : { path: "C:\\Users\\you\\Dropbox\\HideOS", hasFile: false };
+    case "cloud_generate_passphrase":
+      return Array.from({ length: 7 }, () => WORDS[randomInt(WORDS.length)]).join("-");
+    case "cloud_setup": {
+      const pass = String(args.passphrase).trim();
+      if (pass.length < 12) return fail("invalid", "Use at least 12 characters for the passphrase.");
+      await sleep(900);
+      cloud.folder = String(args.folder);
+      cloud.passphrase = pass;
+      cloudSynced("Sent this PC's changes.");
+      return cloudStatus();
+    }
+    case "cloud_join":
+      await sleep(900);
+      if (String(args.passphrase).trim() === "wrong")
+        return fail("invalid", "That passphrase doesn't open the sync file in this folder.");
+      cloud.folder = String(args.folder);
+      cloud.passphrase = String(args.passphrase).trim();
+      cloudSynced("Joined the vault in the cloud folder, got 12 changes, sent this PC's changes.");
+      emit("vault-synced", { device: "Cloud folder", changed: true, received: 12, deleted: 0, removed: 0, replaced: 0, notice: null });
+      return cloudStatus();
+    case "cloud_set_passphrase":
+      await sleep(700);
+      if (String(args.passphrase).trim() === "wrong")
+        return fail("invalid", "That passphrase doesn't open the sync file in this folder.");
+      cloud.passphrase = String(args.passphrase).trim();
+      cloudSynced(null);
+      return cloudStatus();
+    case "cloud_recreate":
+      await sleep(700);
+      cloudSynced("Sent this PC's changes.");
+      return cloudStatus();
+    case "cloud_sync_now":
+      cloud.syncing = true;
+      emit("cloud-sync-status", cloudStatus());
+      await sleep(900);
+      cloud.syncing = false;
+      if (!["folder_missing", "file_missing", "wrong_passphrase", "different_vault", "refused"].includes(cloud.state))
+        cloudSynced(null);
+      emit("cloud-sync-status", cloudStatus());
+      return cloudStatus();
+    case "cloud_show_passphrase":
+      await sleep(400);
+      if (args.password !== master) return fail("wrongPassword");
+      return cloud.passphrase;
+    case "cloud_stop":
+      cloud.folder = null;
+      cloud.state = "off";
+      cloud.lastSyncedAt = cloud.lastChange = cloud.lastChangeAt = null;
+      return cloudStatus();
+  }
+}
+// --- end Cloud folder ---

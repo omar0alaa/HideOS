@@ -575,6 +575,30 @@ export const api = {
   onVaultSynced: (handler: (e: VaultSynced) => void) => subscribe<VaultSynced>("vault-synced", handler),
   // --- end Sync with phones ---
 
+  // --- Sync through a cloud folder, PC only (types: CloudStatus below) ---
+  cloudStatus: () => call<CloudStatus>("cloud_status"),
+  /** The folder picker. `hasFile`: the folder already has a sync file, so join it rather than set one up. */
+  cloudPickFolder: () => call<PickedFolder | null>("cloud_pick_folder"),
+  /** Seven random words. */
+  cloudGeneratePassphrase: () => call<string>("cloud_generate_passphrase"),
+  /** Makes the sync file in `folder` from this PC's vault. */
+  cloudSetup: (folder: string, passphrase: string) => call<CloudStatus>("cloud_setup", { folder, passphrase }),
+  /** Joins the sync file another PC made; both sides' entries are kept. */
+  cloudJoin: (folder: string, passphrase: string) => call<CloudStatus>("cloud_join", { folder, passphrase }),
+  /** After `wrong_passphrase`: the passphrase was changed on another PC. */
+  cloudSetPassphrase: (passphrase: string) => call<CloudStatus>("cloud_set_passphrase", { passphrase }),
+  /** After `file_missing`: makes the sync file again from this PC. */
+  cloudRecreate: () => call<CloudStatus>("cloud_recreate"),
+  /** How it went is in the returned status. */
+  cloudSyncNow: () => call<CloudStatus>("cloud_sync_now"),
+  /** Asks for the master password. */
+  cloudShowPassphrase: (password: string) => call<string>("cloud_show_passphrase", { password }),
+  /** Forgets the folder and passphrase on this PC; the file stays in the folder. */
+  cloudStop: () => call<CloudStatus>("cloud_stop"),
+  /** A run started or finished (automatic ones too). One that changed the vault also sends `vault-synced`. */
+  onCloudSyncStatus: (handler: (s: CloudStatus) => void) => subscribe<CloudStatus>("cloud-sync-status", handler),
+  // --- end Cloud folder ---
+
   // --- Android: platform, fingerprint unlock, sync with the PC (types: PlatformInfo below) ---
   /** Which build this is. In the browser dev server, `?android` pretends to be the phone. */
   platformInfo: () => call<PlatformInfo>("platform_info"),
@@ -858,6 +882,43 @@ export interface VaultSynced {
   notice: string | null;
 }
 // --- end Sync with phones ---
+
+// --- Cloud folder ---
+export type CloudState =
+  | "off"
+  | "waiting"
+  | "ok"
+  | "folder_missing"
+  | "file_missing"
+  | "wrong_passphrase"
+  | "different_vault"
+  | "unreadable"
+  | "refused"
+  | "busy"
+  | "error"
+  | "locked";
+
+export interface CloudStatus {
+  configured: boolean;
+  folder: string | null;
+  /** "HideOS sync.hide" */
+  fileName: string;
+  state: CloudState;
+  /** What's wrong, in words, for any state but off, waiting and ok. */
+  message: string | null;
+  lastSyncedAt: string | null;
+  /** The last run that changed something, e.g. "Got 2 changes, sent this PC's changes.", and when. */
+  lastChange: string | null;
+  lastChangeAt: string | null;
+  syncing: boolean;
+  minPassphraseChars: number;
+}
+
+export interface PickedFolder {
+  path: string;
+  hasFile: boolean;
+}
+// --- end Cloud folder ---
 
 // --- Android ---
 export interface PlatformInfo {

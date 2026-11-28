@@ -11,6 +11,8 @@ mod autotype;
 #[cfg(desktop)]
 mod browser;
 mod clipboard;
+#[cfg(desktop)]
+mod cloud;
 mod dto;
 mod fingerprint;
 #[cfg(desktop)]
@@ -78,6 +80,8 @@ pub(crate) struct AppState {
     pub(crate) import: io::ImportState,
     #[cfg(desktop)]
     pub(crate) sync: sync::SyncState,
+    #[cfg(desktop)]
+    pub(crate) cloud: cloud::CloudState,
     #[cfg(mobile)]
     pub(crate) phone: phone_sync::PhoneSync,
     #[cfg(desktop)]
@@ -101,6 +105,8 @@ impl AppState {
         self.import.reset();
         #[cfg(desktop)]
         self.sync.on_lock();
+        #[cfg(desktop)]
+        self.cloud.on_lock();
     }
 }
 
@@ -118,6 +124,9 @@ impl shared::Hooks for TauriHooks {
         sync::unlocked(&self.0);
         #[cfg(mobile)]
         phone_sync::unlocked(&self.0);
+        // Unlocking syncs with the cloud folder, if one is set up.
+        #[cfg(desktop)]
+        cloud::unlocked(&self.0);
         security::remind(&self.0);
         // Opening the app on the phone syncs with the PC.
         #[cfg(mobile)]
@@ -134,6 +143,9 @@ impl shared::Hooks for TauriHooks {
         // The phone sends its changes to the PC a few seconds later.
         #[cfg(mobile)]
         self.0.state::<AppState>().phone.local_change();
+        // The PC writes its changes to the cloud folder a few seconds later.
+        #[cfg(desktop)]
+        cloud::local_change(&self.0);
     }
 }
 
@@ -727,6 +739,8 @@ fn app_state(shared: &'static shared::Shared) -> AppState {
         import: io::ImportState::default(),
         #[cfg(desktop)]
         sync: sync::SyncState::default(),
+        #[cfg(desktop)]
+        cloud: cloud::CloudState::default(),
         #[cfg(mobile)]
         phone: phone_sync::PhoneSync::default(),
         #[cfg(desktop)]
@@ -739,6 +753,7 @@ fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
     agent::start(app.handle().clone());
     browser::setup(app.handle());
     sync::setup(app.handle());
+    cloud::setup(app.handle());
     palette::setup(app.handle())?;
     tray::setup(app.handle())?;
     if let Some(main) = app.get_webview_window("main") {
@@ -940,6 +955,26 @@ pub fn run() {
             sync::sync_device_rename,
             #[cfg(desktop)]
             sync::sync_device_revoke,
+            #[cfg(desktop)]
+            cloud::cloud_status,
+            #[cfg(desktop)]
+            cloud::cloud_pick_folder,
+            #[cfg(desktop)]
+            cloud::cloud_generate_passphrase,
+            #[cfg(desktop)]
+            cloud::cloud_setup,
+            #[cfg(desktop)]
+            cloud::cloud_join,
+            #[cfg(desktop)]
+            cloud::cloud_set_passphrase,
+            #[cfg(desktop)]
+            cloud::cloud_recreate,
+            #[cfg(desktop)]
+            cloud::cloud_sync_now,
+            #[cfg(desktop)]
+            cloud::cloud_show_passphrase,
+            #[cfg(desktop)]
+            cloud::cloud_stop,
             #[cfg(mobile)]
             phone_sync::phone_sync_status,
             #[cfg(mobile)]

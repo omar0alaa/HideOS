@@ -100,19 +100,6 @@ pub(crate) fn reconstruct(
             })
             .collect()
     }
-    let tombstones = theirs.deleted_entries.len() + theirs.deleted_profiles.len();
-    if tombstones > MAX_RECORDS {
-        return Err(SyncError::protocol("too many deletion records"));
-    }
-    let latest = pc_time + MAX_FUTURE;
-    if (theirs.deleted_entries.iter())
-        .chain(&theirs.deleted_profiles)
-        .any(|t| t.deleted_at > latest)
-    {
-        return Err(SyncError::protocol(
-            "invalid data: a deletion dated in the future",
-        ));
-    }
     let remote = Replica {
         vault_id,
         entries: build(&theirs.entries, records.entries, &local.entries, |e| e.id)?,
@@ -122,9 +109,37 @@ pub(crate) fn reconstruct(
         deleted_entries: theirs.deleted_entries,
         deleted_profiles: theirs.deleted_profiles,
     };
-    validate(&remote)?;
-    check_revs(local, &remote)?;
+    check_replica(local, &remote, pc_time)?;
     Ok(remote)
+}
+
+/// Checks a replica from a device we don't control before it's merged into
+/// `local`: what a paired phone sent, or the file another PC wrote to a cloud
+/// folder. It must look like a vault this code would write, stay within the
+/// size limits, date no deletion more than a day past `now` (the clock the
+/// merge prunes by) and carry no `rev` far beyond ours.
+pub fn check_replica(
+    local: &Replica,
+    remote: &Replica,
+    now: DateTime<Utc>,
+) -> Result<(), SyncError> {
+    if remote.entries.len() + remote.profiles.len() > MAX_RECORDS {
+        return Err(SyncError::protocol("too many records"));
+    }
+    if remote.deleted_entries.len() + remote.deleted_profiles.len() > MAX_RECORDS {
+        return Err(SyncError::protocol("too many deletion records"));
+    }
+    let latest = now + MAX_FUTURE;
+    if (remote.deleted_entries.iter())
+        .chain(&remote.deleted_profiles)
+        .any(|t| t.deleted_at > latest)
+    {
+        return Err(SyncError::protocol(
+            "invalid data: a deletion dated in the future",
+        ));
+    }
+    validate(remote)?;
+    check_revs(local, remote)
 }
 
 /// A `rev` counts the edits to one record, so no honest device is ever this
@@ -641,6 +656,39 @@ mod tests {
             *credential_id = huge.clone();
         }
         assert!(rebuild_new(&one(pk), now).is_err());
+    }
+
+    #[test]
+    fn whole_replicas_are_checked_the_same_way() {
+        // A replica read whole (from a cloud folder) rather than rebuilt
+        // from a manifest gets the same checks.
+        let now = Utc::now();
+        let mine = Entry::note("Bank", "1");
+        let here = Replica {
+            entries: vec![mine.clone()],
+            ..Default::default()
+        };
+        assert!(check_replica(&here, &here, now).is_ok());
+        let twice = Replica {
+            entries: vec![mine.clone(), mine.clone()],
+            ..Default::default()
+        };
+        assert!(check_replica(&here, &twice, now).is_err());
+        let mut pinned = mine.clone();
+        pinned.rev = u64::MAX;
+        let pinned = Replica {
+            entries: vec![pinned],
+            ..Default::default()
+        };
+        assert!(check_replica(&here, &pinned, now).is_err());
+        let ahead = Replica {
+            deleted_entries: vec![hide_core::Tombstone::of_entry(
+                &mine,
+                now + TimeDelta::days(30),
+            )],
+            ..Default::default()
+        };
+        assert!(check_replica(&here, &ahead, now).is_err());
     }
 
     #[test]

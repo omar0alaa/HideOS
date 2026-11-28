@@ -219,6 +219,117 @@ carries `removed`, `replaced` and that `notice`).
   out of scope for now.
 - Desktop: passive; it answers phones.
 
+## Sync through a cloud folder (PC to PC)
+
+Two PCs, or one at home and one at work, can stay in step away from the same Wi-Fi through a
+folder the user's own cloud client syncs (OneDrive, Google Drive, Dropbox, Syncthing). HideOS
+never talks to the cloud itself; it reads and writes one file in that folder and leaves the
+copying to the cloud client. Windows desktop only for now: the phone shows nothing, keeps syncing
+with a PC over Wi-Fi, and that PC carries its changes to the folder.
+
+| Piece | Where |
+|---|---|
+| The run, setting up, conflict copies (no Tauri, tested over temp folders) | `src-tauri/src/cloud/engine.rs` |
+| Background task, commands, events | `src-tauri/src/cloud.rs` |
+| Checks on what another device wrote | `hide_sync::check_replica` (shared with Wi-Fi sync) |
+| Settings › Devices › Cloud folder | `components/settings/CloudSyncSettings.svelte` |
+
+### The file
+
+`HideOS sync.hide` is an ordinary vault file (same format, `Vault::create` / `open`) holding only
+what syncs (the `Replica`; its own trash is emptied on every write), encrypted under a passphrase
+of its own, never the master password. A file in a cloud account can be copied and attacked
+offline for years, so:
+
+- the default passphrase is generated: 7 words from the EFF large list (about 90 bits). The user
+  may type their own instead: at least 12 characters, with a rough strength meter;
+- its Argon2id costs more than the vault's: 512 MiB, 3 passes, 4 lanes. The key is derived once per
+  unlock and kept in memory (the open cloud vault) until the PC locks; later runs reread the file
+  with it.
+
+Its rolling backups are off (`set_backup_count(0)`), and the save's lock file is removed after each
+write, so the folder holds just the one file.
+
+Each PC keeps the folder path and the passphrase in its own vault (`Vault::set_local_value`:
+encrypted with it, never synced or exported). The passphrase is shown once while setting up (with
+an "I've saved it" step) and again from **Show passphrase**, behind the master password.
+
+### Setting up and joining
+
+- **First PC**: Settings › Devices › Cloud folder › Choose a folder. An empty folder makes the file
+  from this PC's vault (it refuses a folder that already has one: join it instead).
+- **Other PCs**: choose the same folder; it already has a file, so HideOS asks for its passphrase.
+  Joining is a run that adopts the file's vault id, like a phone pairing with a PC that has a vault
+  (`adopt`): this PC's own entries are kept and merged in, and its vault takes the file's id.
+  Phones paired with that PC then belong to another vault and have to pair again.
+- **Stop using this folder** forgets the path and passphrase on this PC. The file stays for the
+  other PCs; the UI says so.
+
+### A run
+
+1. Open the file: reread it with the key kept from earlier runs, or open it with the passphrase.
+   Always the whole file, never "same revision, nothing to do": a cloud client may put another PC's
+   file in place under the same revision number. Files over 256 MiB aren't read.
+2. Conflict copies: every sibling `HideOS sync*.hide` (`HideOS sync (1).hide`,
+   `HideOS sync-DESKTOP-ABC.hide`, `… (conflicted copy …).hide`, Syncthing's
+   `….sync-conflict-….hide`) that opens with the file's key or the passphrase is merged in too.
+   Ones that don't open, hold another vault or fail the checks are left alone, and not tried again
+   until they change.
+3. Under the session lock (the same refresh-then-save path as every other change, not counted as
+   user activity): each replica from the folder goes through `hide_sync::check_replica`, exactly
+   what a phone's replica gets (size caps, valid names, no duplicate ids, no deletion dated more
+   than a day ahead, no `rev` far beyond ours). Then `merge::merge(local, file)` and the copies, with
+   tombstones pruned at this PC's clock minus 180 days, and `apply_replica` + save, which keeps the
+   day's "before sync" backup and moves removed entries to this PC's Trash.
+4. Write the result back only if it differs from the file (ignoring deletion records the merge
+   pruned, so a PC whose clock runs a little ahead doesn't rewrite the file just for those). The
+   vault's save writes a temp file and renames it, and refuses if the file's revision changed since
+   step 1 (`Error::Conflict`: another PC wrote meanwhile). Then it starts over from step 1, up to 3
+   times; after that it's "busy, try again later". Nothing is lost either way: this PC's vault
+   already holds the merge.
+5. Delete the conflict copies that were merged, now that the file holds them.
+
+Every PC keeps everything it has in its own vault and merges again whenever the file changes, so
+even a cloud client that silently keeps the last writer converges: the PC whose write was dropped
+sees the file change, finds its changes missing and writes them again.
+
+### When it runs
+
+On unlock; 3 seconds after a change on this PC (batched; it compares a hash of the replica with the
+one after the last run, so a save that changes nothing syncable doesn't count); when the file's
+size or modified time changes (checked every 30 seconds while unlocked); and on **Sync now**. A
+failure worth retrying (folder or file missing, unreadable, busy, a write error) is retried on each
+30-second check. After a run that changed this PC's vault the app emits `vault-synced` (device
+"Cloud folder"); one that removed or replaced entries also shows a toast and a notification ("Sync
+with your cloud folder removed 2 entries. Removed entries are in the Trash."). Settings gets
+`cloud-sync-status`.
+
+### When it can't
+
+None of these stops the app or changes anything; each has its own state and message in Settings:
+
+| State | Meaning | What happens |
+|---|---|---|
+| `folder_missing` | The folder isn't there (drive unplugged, cloud client not running) | Retried every 30 s |
+| `file_missing` | The folder is there, the file isn't | Retried; **Make it again** recreates it from this PC |
+| `unreadable` | Any read or decrypt failure: mid-download, locked, cut short | Never overwritten; retried |
+| `wrong_passphrase` | The passphrase doesn't open it (changed on another PC, or the file was made again) | Asks for the new passphrase; retried when the file changes |
+| `different_vault` | The file holds another vault | Stop using the folder or pick another |
+| `refused` | It opened but failed the checks | Nothing merged; retried when the file changes |
+| `busy` | Another PC kept writing it | Retried |
+
+### Tests
+
+`cloud::engine` tests run two "PCs" (two vault files) through a temp folder: they converge; an edit
+and a delete travel, the delete landing in the other PC's Trash; joining adopts the vault id;
+conflict copies are merged and removed while a foreign one is left alone; a cut-short, half-written,
+empty or zeroed file changes nothing on either side, with or without the kept key; a wrong
+passphrase changes nothing; a file made again under a new passphrase asks for it; a hostile file (a
+`rev` of `u64::MAX`) is refused, and one deleting everything leaves every entry in the Trash with a
+"before sync" backup; another PC writing between our read and our write is merged rather than
+overwritten. Not tested against real cloud clients: their conflict-copy names and partial files
+are simulated.
+
 ## Client API (for the Android build)
 
 ```rust
