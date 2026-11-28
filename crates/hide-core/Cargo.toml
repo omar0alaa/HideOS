@@ -12,7 +12,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 csv = "1.4.0"
 dirs = "7.0.0"
 dunce = "1.0.5"
-eff-wordlist = "1.0.3"
 getrandom = "0.4.3"
 hmac = "0.13"
 regex = "1.13.1"
@@ -21,6 +20,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.11"
 sha2 = "0.11.1"
+tar = { version = "0.4", default-features = false }
 thiserror = "2.0.21"
 toml = "1.1.8"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }

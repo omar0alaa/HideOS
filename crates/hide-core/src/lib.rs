@@ -16,10 +16,12 @@
 pub mod crypto;
 pub mod entry;
 pub mod error;
+pub mod filecrypt;
 pub mod format;
 pub mod generator;
 pub mod health;
 pub mod import;
+pub mod keyfile;
 pub mod merge;
 pub mod paths;
 pub mod profile;
@@ -29,6 +31,7 @@ pub mod secret;
 pub mod templates;
 pub mod totp;
 pub mod vault;
+mod words;
 
 pub use crypto::KdfParams;
 pub use entry::{
@@ -36,6 +39,7 @@ pub use entry::{
 };
 pub use error::{Error, Result};
 pub use generator::{PassphraseOptions, PasswordOptions};
+pub use keyfile::KeyFile;
 pub use merge::{MergeOptions, MergeReport, Replica, Tombstone};
 pub use paths::default_vault_path;
 pub use profile::{EnvSpec, Profile, ProfileVar, ResolvedVar, VarRef};
