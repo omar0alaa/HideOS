@@ -9,7 +9,7 @@
     {
       id: "out",
       label: "Secrets out",
-      kinds: ["browser_filled", "browser_saved", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
+      kinds: ["browser_filled", "browser_saved", "passkey_created", "passkey_used", "cli_read", "ssh_signed", "autofill_offered", "autofill_filled", "autofill_saved", "export_backup", "export_plain"],
     },
     { id: "refused", label: "Refused", kinds: ["browser_denied", "browser_timed_out", "browser_locked", "cli_denied", "cli_timed_out", "ssh_denied", "ssh_timed_out"] },
     { id: "unlocks", label: "Unlocks", kinds: ["unlocked", "wrong_password", "wrong_pin", "auto_locked"] },
@@ -74,6 +74,14 @@
       case "browser_locked":
         [icon, tone] = ["globe", "refused"];
         parts = [t(n > 1 ? `A browser asked for a login ${n} times while HideOS was locked` : "A browser asked for a login while HideOS was locked")];
+        break;
+      case "passkey_created":
+        [icon, tone] = ["key-round", "out"];
+        parts = [b(e.who, "A browser"), t(" saved the passkey "), b(e.what, "a passkey"), ...(e.site ? [t(" for "), b(e.site, "")] : [])];
+        break;
+      case "passkey_used":
+        [icon, tone] = ["key-round", "out"];
+        parts = [b(e.who, "A browser"), t(" signed in with "), b(e.what, "a passkey"), ...where];
         break;
       case "cli_read":
         [icon, tone] = ["terminal", "out"];

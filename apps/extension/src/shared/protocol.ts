@@ -16,7 +16,9 @@ export type ErrorCode =
   | "invalid"
   | "internal"
   /** Too many `pair` or `open_app` requests in a minute (app 0.9.1 and later). */
-  | "rate_limited";
+  | "rate_limited"
+  /** A passkey the page excluded is already in the vault (app 0.10 and later). */
+  | "exists";
 
 export const ERROR_CODES: readonly ErrorCode[] = [
   "app_not_running",
@@ -30,6 +32,7 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   "invalid",
   "internal",
   "rate_limited",
+  "exists",
 ];
 
 export interface LoginMatch {
@@ -39,6 +42,33 @@ export interface LoginMatch {
   hasTotp: boolean;
   /** Filling asks the user in HideOS first. Left out by apps before 0.9.1. */
   needsApproval?: boolean;
+}
+
+/** A passkey the page may sign in with (app 0.10 and later). Never its key. */
+export interface PasskeyMatch {
+  id: string;
+  userName: string;
+  userDisplayName: string;
+}
+
+/** A finished registration; binary values are base64url. */
+export interface PasskeyCreated {
+  credentialId: string;
+  clientDataJSON: string;
+  attestationObject: string;
+  authenticatorData: string;
+  /** SubjectPublicKeyInfo DER. */
+  publicKey: string;
+  publicKeyAlgorithm: number;
+}
+
+/** A finished sign-in; binary values are base64url. */
+export interface PasskeySigned {
+  credentialId: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+  userHandle: string;
 }
 
 export type Op =
@@ -52,13 +82,36 @@ export type Op =
   | { type: "check_save"; url: string; username: string; password: string }
   | { type: "save"; url: string; username: string; password: string; id?: string; title?: string }
   | { type: "generate"; length?: number }
-  | { type: "open_app" };
+  | { type: "open_app" }
+  /** `origin` always comes from the browser's sender info, never from the page. */
+  | { type: "passkey_list"; origin: string; rpId?: string; allowCredentials?: string[] }
+  | {
+      type: "passkey_create";
+      origin: string;
+      crossOrigin: boolean;
+      rpId?: string;
+      rpName: string;
+      userId: string;
+      userName: string;
+      userDisplayName: string;
+      challenge: string;
+      excludeCredentials: string[];
+    }
+  | { type: "passkey_get"; origin: string; crossOrigin: boolean; rpId?: string; id: string; challenge: string; allowCredentials?: string[] };
 
 export type OpType = Op["type"];
 
 export interface Results {
   /** `problem`: why a token the app knows isn't accepted, e.g. "…Pair this browser again." (0.9.1 and later). */
-  hello: { paired: boolean; unlocked: boolean; enabled: boolean; appVersion: string; problem?: string };
+  hello: {
+    paired: boolean;
+    unlocked: boolean;
+    enabled: boolean;
+    appVersion: string;
+    problem?: string;
+    /** The app takes the passkey ops (0.10 and later). */
+    passkeys?: boolean;
+  };
   pair: { token: string };
   pair_cancel: Record<string, never>;
   unpair: Record<string, never>;
@@ -68,6 +121,9 @@ export interface Results {
   save: { id: string; outcome: "created" | "updated" };
   generate: { password: string };
   open_app: Record<string, never>;
+  passkey_list: { passkeys: PasskeyMatch[] };
+  passkey_create: PasskeyCreated;
+  passkey_get: PasskeySigned;
 }
 
 /** Ops that may wait for the user in HideOS (pairing, a first fill on a site). */

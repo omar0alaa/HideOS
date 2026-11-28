@@ -147,6 +147,13 @@ struct Incoming {
 struct IdOnly {
     #[serde(default)]
     id: serde_json::Value,
+    #[serde(default)]
+    op: serde_json::Value,
+}
+
+/// Whether `s` looks like an op name, so it's safe to quote back.
+fn is_op_name(s: &str) -> bool {
+    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 #[derive(Serialize)]
@@ -198,10 +205,19 @@ pub fn handle(
         Ok(m) => m,
         Err(_) => {
             // The parser's message can quote the input, so it isn't passed on.
-            let id = serde_json::from_slice::<IdOnly>(raw)
-                .map(|m| m.id)
+            let (id, op) = serde_json::from_slice::<IdOnly>(raw)
+                .map(|m| (m.id, m.op))
                 .unwrap_or_default();
-            return error_reply(&id, ErrorCode::Invalid, "The request isn't valid.");
+            let kind = op.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+            return match kind {
+                // A newer extension's op: say so, rather than "not valid".
+                kind if is_op_name(kind) && !BrowserOp::TYPES.contains(&kind) => error_reply(
+                    &id,
+                    ErrorCode::Invalid,
+                    &format!("This version of HideOS doesn't know \"{kind}\". Update HideOS."),
+                ),
+                _ => error_reply(&id, ErrorCode::Invalid, "The request isn't valid."),
+            };
         }
     };
     let id = incoming.id;
@@ -530,6 +546,30 @@ mod tests {
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["code"], "invalid");
         assert!(!reply.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn an_op_from_a_newer_extension_says_to_update() {
+        let ask = |raw: &[u8]| -> Value {
+            serde_json::from_slice(&handle(raw, "b", |_| panic!("not sent"))).unwrap()
+        };
+        let reply = ask(br#"{"id":8,"op":{"type":"passkey_future","x":1}}"#);
+        assert_eq!(reply["id"], 8);
+        assert_eq!(reply["error"]["code"], "invalid");
+        assert_eq!(
+            reply["error"]["message"],
+            "This version of HideOS doesn't know \"passkey_future\". Update HideOS."
+        );
+        // A known op with bad fields, or a name that isn't one, stays plain.
+        for raw in [
+            &br#"{"id":9,"op":{"type":"passkey_get","origin":"o"}}"#[..],
+            br#"{"id":9,"op":{"type":"<script>"}}"#,
+            br#"{"id":9,"op":5}"#,
+        ] {
+            let reply = ask(raw);
+            assert_eq!(reply["id"], 9);
+            assert_eq!(reply["error"]["message"], "The request isn't valid.");
+        }
     }
 
     #[test]

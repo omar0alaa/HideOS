@@ -1029,6 +1029,7 @@ export interface SshAgentStatus {
 // --- Activity log ---
 export type ActivityKind =
   | "browser_filled" | "browser_saved" | "browser_denied" | "browser_timed_out" | "browser_locked"
+  | "passkey_created" | "passkey_used"
   | "cli_read" | "cli_denied" | "cli_timed_out"
   | "ssh_signed" | "ssh_denied" | "ssh_timed_out"
   | "autofill_offered" | "autofill_filled" | "autofill_saved"

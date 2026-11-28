@@ -5,6 +5,7 @@
 mod caller;
 mod ops;
 mod pairings;
+mod passkeys;
 mod register;
 pub(crate) use crate::site;
 
@@ -23,7 +24,7 @@ use hide_agent::{
     BrowserOp, BrowserResult, ErrorCode, Response,
     browser::{
         DEFAULT_GENERATED_LEN, GenerateResult, HelloInfo, ListResult, NATIVE_HOST_EXE, PairResult,
-        SaveResult,
+        PasskeyListResult, SaveResult,
     },
     server::ClientInfo,
 };
@@ -299,7 +300,13 @@ fn run(
     }
     if !b.unlocked() {
         // Asking for a login, not just looking.
-        if matches!(op, BrowserOp::Fill { .. } | BrowserOp::Save { .. }) {
+        if matches!(
+            op,
+            BrowserOp::Fill { .. }
+                | BrowserOp::Save { .. }
+                | BrowserOp::PasskeyCreate { .. }
+                | BrowserOp::PasskeyGet { .. }
+        ) {
             b.record(Event::new(Kind::BrowserLocked).who(&paired.name));
         }
         return Err(BrowserError::new(ErrorCode::Locked, "HideOS is locked."));
@@ -360,6 +367,70 @@ fn run(
             );
             Ok(BrowserResult::Save(SaveResult { id, outcome }))
         }
+        BrowserOp::PasskeyList {
+            origin,
+            rp_id,
+            allow_credentials,
+        } => {
+            let page = passkeys::origin(&origin, false)?;
+            let site = passkeys::rp_id(&page, rp_id.as_deref())?;
+            let allow = passkeys::credential_ids(allow_credentials.as_deref().unwrap_or_default())?;
+            let found = b.read(|v| Ok(passkeys::list(v, &site, &allow)))?;
+            Ok(BrowserResult::PasskeyList(PasskeyListResult {
+                passkeys: found,
+            }))
+        }
+        BrowserOp::PasskeyCreate {
+            origin,
+            cross_origin,
+            rp_id,
+            rp_name,
+            user_id,
+            user_name,
+            user_display_name,
+            challenge,
+            exclude_credentials,
+        } => {
+            let page = passkeys::origin(&origin, cross_origin)?;
+            let request = passkeys::CreateRequest {
+                rp_id: passkeys::rp_id(&page, rp_id.as_deref())?,
+                rp_name: &rp_name,
+                user_id: &user_id,
+                user_name: &user_name,
+                user_display_name: &user_display_name,
+                challenge: &challenge,
+                exclude: &exclude_credentials,
+            };
+            let created = b.write(|v| passkeys::create(v, &page, &request))?;
+            b.record(
+                Event::new(Kind::PasskeyCreated)
+                    .who(&paired.name)
+                    .what(&created.title)
+                    .site(&request.rp_id),
+            );
+            Ok(BrowserResult::PasskeyCreate(Box::new(created.result)))
+        }
+        BrowserOp::PasskeyGet {
+            origin,
+            cross_origin,
+            rp_id,
+            id,
+            challenge,
+            allow_credentials,
+        } => {
+            let page = passkeys::origin(&origin, cross_origin)?;
+            let site = passkeys::rp_id(&page, rp_id.as_deref())?;
+            let allow = allow_credentials.unwrap_or_default();
+            let (title, result) =
+                b.write(|v| passkeys::get(v, &page, &site, id, &challenge, &allow))?;
+            b.record(
+                Event::new(Kind::PasskeyUsed)
+                    .who(&paired.name)
+                    .what(&title)
+                    .site(&site),
+            );
+            Ok(BrowserResult::PasskeyGet(Box::new(result)))
+        }
         // Answered above.
         BrowserOp::Hello
         | BrowserOp::Pair { .. }
@@ -392,6 +463,7 @@ fn hello(b: &impl Backend, token: Option<&SecretString>) -> BrowserResultOf<Hell
         enabled: b.enabled(),
         app_version: b.app_version(),
         problem,
+        passkeys: true,
     })
 }
 
@@ -2065,5 +2137,486 @@ mod tests {
             &app_exe
         ));
         assert!(!is_native_host(None, &app_exe));
+    }
+
+    // ------------------------------------------------------------ passkeys
+
+    const PAGE: &str = "https://login.example.com";
+
+    fn b64(bytes: &[u8]) -> String {
+        hide_core::passkey::b64url_encode(bytes)
+    }
+
+    fn create_op(origin: &str, rp_id: Option<&str>, user: &str, exclude: &[&str]) -> BrowserOp {
+        BrowserOp::PasskeyCreate {
+            origin: origin.into(),
+            cross_origin: false,
+            rp_id: rp_id.map(str::to_owned),
+            rp_name: "Example".into(),
+            user_id: b64(user.as_bytes()),
+            user_name: user.into(),
+            user_display_name: format!("{user} display"),
+            challenge: b64(&[7u8; 32]),
+            exclude_credentials: exclude.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn get_op(origin: &str, rp_id: Option<&str>, id: Uuid, allow: Option<&[&str]>) -> BrowserOp {
+        BrowserOp::PasskeyGet {
+            origin: origin.into(),
+            cross_origin: false,
+            rp_id: rp_id.map(str::to_owned),
+            id,
+            challenge: b64(&[9u8; 32]),
+            allow_credentials: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn list_op(origin: &str, rp_id: Option<&str>, allow: Option<&[&str]>) -> BrowserOp {
+        BrowserOp::PasskeyList {
+            origin: origin.into(),
+            rp_id: rp_id.map(str::to_owned),
+            allow_credentials: allow.map(|a| a.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn created(
+        app: &TestApp,
+        token: &str,
+        op: BrowserOp,
+    ) -> hide_agent::browser::PasskeyCreateResult {
+        match app.ok(Some(token), op) {
+            BrowserResult::PasskeyCreate(r) => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn passkeys(
+        app: &TestApp,
+        token: &str,
+        op: BrowserOp,
+    ) -> Vec<hide_agent::browser::BrowserPasskey> {
+        match app.ok(Some(token), op) {
+            BrowserResult::PasskeyList(r) => r.passkeys,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn signed(app: &TestApp, token: &str, op: BrowserOp) -> hide_agent::browser::PasskeyGetResult {
+        match app.ok(Some(token), op) {
+            BrowserResult::PasskeyGet(r) => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn passkeys_are_made_listed_and_used_without_the_key_leaving() {
+        let app = TestApp::new();
+        let token = app.pair();
+        app.recorded();
+        assert!(hello(&app, Some(&token)).passkeys);
+        assert!(passkeys(&app, &token, list_op(PAGE, Some("example.com"), None)).is_empty());
+
+        let reg = created(
+            &app,
+            &token,
+            create_op(PAGE, Some("example.com"), "ada", &[]),
+        );
+        assert_eq!(reg.public_key_algorithm, -7);
+        let client_data: serde_json::Value = serde_json::from_slice(
+            &hide_core::passkey::b64url_decode(&reg.client_data_json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(client_data["type"], "webauthn.create");
+        assert_eq!(
+            client_data["origin"], PAGE,
+            "the origin the browser reported"
+        );
+        assert_eq!(client_data["challenge"], b64(&[7u8; 32]));
+        assert_eq!(app.recorded(), [Kind::PasskeyCreated]);
+
+        // The entry: titled after the site, its page as a plain field.
+        let listed = passkeys(&app, &token, list_op(PAGE, Some("example.com"), None));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (
+                listed[0].user_name.as_str(),
+                listed[0].user_display_name.as_str()
+            ),
+            ("ada", "ada display")
+        );
+        let entry = app.entry(listed[0].id);
+        assert_eq!(entry.title, "Example");
+        let field = entry.custom(passkeys::URL_FIELD).unwrap();
+        assert_eq!((field.value.expose(), field.secret), (PAGE, false));
+        let EntryKind::Passkey {
+            rp_id,
+            credential_id,
+            private_key,
+            user_handle,
+            ..
+        } = &entry.kind
+        else {
+            panic!("not a passkey");
+        };
+        assert_eq!(rp_id, "example.com");
+        assert_eq!(credential_id, &reg.credential_id);
+        assert_eq!(user_handle, &b64(b"ada"));
+        // Nothing the extension got holds the private key.
+        let sent = serde_json::to_string(&reg).unwrap() + &serde_json::to_string(&listed).unwrap();
+        assert!(!sent.contains(private_key.expose()));
+
+        // Another page on the same site can sign in; the page is in clientData.
+        let other_page = "https://example.com";
+        let a = signed(
+            &app,
+            &token,
+            get_op(other_page, Some("example.com"), listed[0].id, None),
+        );
+        assert_eq!(a.credential_id, reg.credential_id);
+        assert_eq!(a.user_handle, b64(b"ada"));
+        let client_data =
+            String::from_utf8(hide_core::passkey::b64url_decode(&a.client_data_json).unwrap())
+                .unwrap();
+        assert!(client_data.contains("\"type\":\"webauthn.get\""));
+        assert!(client_data.contains("\"origin\":\"https://example.com\""));
+        assert!(
+            !serde_json::to_string(&a)
+                .unwrap()
+                .contains(private_key.expose())
+        );
+        assert!(app.entry(listed[0].id).last_used.is_some());
+        assert_eq!(app.recorded(), [Kind::PasskeyUsed]);
+
+        // A second account, and the same account again (replaced, not added).
+        created(
+            &app,
+            &token,
+            create_op(PAGE, Some("example.com"), "bob", &[]),
+        );
+        let again = created(
+            &app,
+            &token,
+            create_op(PAGE, Some("example.com"), "ada", &[]),
+        );
+        let listed = passkeys(&app, &token, list_op(PAGE, Some("example.com"), None));
+        assert_eq!(listed.len(), 2);
+        let ada = listed.iter().find(|p| p.user_name == "ada").unwrap();
+        let EntryKind::Passkey { credential_id, .. } = &app.entry(ada.id).kind else {
+            panic!();
+        };
+        assert_eq!(credential_id, &again.credential_id);
+        let titles: Vec<String> = listed.iter().map(|p| app.entry(p.id).title).collect();
+        assert!(
+            titles.contains(&"Example".to_string())
+                && titles.contains(&"Example (bob)".to_string())
+        );
+    }
+
+    #[test]
+    fn passkey_exclude_and_allow_lists() {
+        let app = TestApp::new();
+        let token = app.pair();
+        let ada = created(&app, &token, create_op(PAGE, None, "ada", &[]));
+        let bob = created(&app, &token, create_op(PAGE, None, "bob", &[]));
+        let site = Some("login.example.com");
+
+        // excludeCredentials naming one of ours: InvalidStateError for the page.
+        let unknown = b64(&[1u8; 16]);
+        assert_eq!(
+            app.err(
+                Some(&token),
+                create_op(PAGE, None, "carol", &[&unknown, &ada.credential_id])
+            ),
+            ErrorCode::Exists
+        );
+        created(&app, &token, create_op(PAGE, None, "carol", &[&unknown]));
+
+        // allowCredentials filters; empty means any.
+        let only_bob = passkeys(
+            &app,
+            &token,
+            list_op(PAGE, site, Some(&[&bob.credential_id])),
+        );
+        assert_eq!(
+            only_bob
+                .iter()
+                .map(|p| p.user_name.as_str())
+                .collect::<Vec<_>>(),
+            ["bob"]
+        );
+        assert_eq!(
+            passkeys(&app, &token, list_op(PAGE, site, Some(&[]))).len(),
+            3
+        );
+        assert!(passkeys(&app, &token, list_op(PAGE, site, Some(&[&unknown]))).is_empty());
+
+        let all = passkeys(&app, &token, list_op(PAGE, site, None));
+        let ada_id = all.iter().find(|p| p.user_name == "ada").unwrap().id;
+        assert_eq!(
+            app.err(
+                Some(&token),
+                get_op(PAGE, site, ada_id, Some(&[&bob.credential_id]))
+            ),
+            ErrorCode::Mismatch
+        );
+        signed(
+            &app,
+            &token,
+            get_op(PAGE, site, ada_id, Some(&[&ada.credential_id])),
+        );
+        assert_eq!(
+            app.err(Some(&token), get_op(PAGE, site, Uuid::new_v4(), None)),
+            ErrorCode::NotFound
+        );
+        // A login's id isn't a passkey.
+        let login_id = app.add(login("L", "u", "p", PAGE));
+        assert_eq!(
+            app.err(Some(&token), get_op(PAGE, site, login_id, None)),
+            ErrorCode::Mismatch
+        );
+    }
+
+    #[test]
+    fn passkeys_stay_on_their_site() {
+        let app = TestApp::new();
+        let token = app.pair();
+        created(
+            &app,
+            &token,
+            create_op(PAGE, Some("example.com"), "ada", &[]),
+        );
+        let id = passkeys(&app, &token, list_op(PAGE, Some("example.com"), None))[0].id;
+
+        // Pages of other sites see nothing and can't use it, even by id.
+        for page in [
+            "https://example.org",
+            "https://example.com.evil.io",
+            "https://evilexample.com",
+        ] {
+            assert!(
+                passkeys(&app, &token, list_op(page, None, None)).is_empty(),
+                "{page}"
+            );
+            assert_eq!(
+                app.err(Some(&token), get_op(page, None, id, None)),
+                ErrorCode::Mismatch
+            );
+            assert_eq!(
+                app.err(Some(&token), get_op(page, Some("example.com"), id, None)),
+                ErrorCode::Mismatch,
+                "{page} claiming example.com"
+            );
+        }
+        // A sibling subdomain may use the parent's passkeys, not its own host's.
+        let sibling = "https://shop.example.com";
+        assert_eq!(
+            passkeys(&app, &token, list_op(sibling, Some("example.com"), None)).len(),
+            1
+        );
+        assert!(passkeys(&app, &token, list_op(sibling, None, None)).is_empty());
+        assert_eq!(
+            app.err(Some(&token), get_op(sibling, None, id, None)),
+            ErrorCode::Mismatch
+        );
+
+        // Public suffixes and other sites can't be claimed, checked with the real list.
+        for (page, rp) in [
+            ("https://example.com", "com"),
+            ("https://shop.example.co.uk", "co.uk"),
+            ("https://alice.github.io", "github.io"),
+            ("https://evil.com", "example.com"),
+            ("https://example.com", "login.example.com"),
+        ] {
+            assert_eq!(
+                app.err(Some(&token), list_op(page, Some(rp), None)),
+                ErrorCode::Mismatch
+            );
+            assert_eq!(
+                app.err(Some(&token), create_op(page, Some(rp), "x", &[])),
+                ErrorCode::Mismatch,
+                "{page} making one for {rp}"
+            );
+        }
+        // Only secure origins.
+        for page in [
+            "http://example.com",
+            "https://192.168.1.10",
+            "file:///C:/x",
+            "nonsense",
+        ] {
+            assert_eq!(
+                app.err(Some(&token), list_op(page, None, None)),
+                ErrorCode::Invalid,
+                "{page}"
+            );
+            assert_eq!(
+                app.err(Some(&token), create_op(page, None, "x", &[])),
+                ErrorCode::Invalid
+            );
+        }
+        created(
+            &app,
+            &token,
+            create_op("http://localhost:5173", None, "dev", &[]),
+        );
+        // A frame of another site is left to the browser.
+        let framed = BrowserOp::PasskeyGet {
+            origin: PAGE.into(),
+            cross_origin: true,
+            rp_id: Some("example.com".into()),
+            id,
+            challenge: b64(&[1u8; 32]),
+            allow_credentials: None,
+        };
+        assert_eq!(app.err(Some(&token), framed), ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn passkey_requests_are_length_limited() {
+        let app = TestApp::new();
+        let token = app.pair();
+        let make = |user_id: String, challenge: String, exclude: Vec<String>| {
+            let mut op = create_op(PAGE, None, "ada", &[]);
+            if let BrowserOp::PasskeyCreate {
+                user_id: u,
+                challenge: c,
+                exclude_credentials: e,
+                ..
+            } = &mut op
+            {
+                (*u, *c, *e) = (user_id, challenge, exclude);
+            }
+            op
+        };
+        let (user, challenge) = (b64(b"ada"), b64(&[7u8; 32]));
+        assert!(matches!(
+            app.ok(
+                Some(&token),
+                make(b64(&[1u8; 64]), b64(&[1u8; 1024]), vec![])
+            ),
+            BrowserResult::PasskeyCreate(_)
+        ));
+        for (user, challenge, exclude) in [
+            (b64(&[1u8; 65]), challenge.clone(), vec![]),
+            (String::new(), challenge.clone(), vec![]),
+            ("not base64!".into(), challenge.clone(), vec![]),
+            (
+                user.clone(),
+                b64(&[1u8; passkeys::MAX_CHALLENGE + 1]),
+                vec![],
+            ),
+            (user.clone(), String::new(), vec![]),
+            (
+                user.clone(),
+                challenge.clone(),
+                vec![b64(&[1u8; 8]); passkeys::MAX_CREDENTIALS + 1],
+            ),
+            (
+                user.clone(),
+                challenge.clone(),
+                vec![b64(&[1u8; passkeys::MAX_CREDENTIAL_ID + 1])],
+            ),
+        ] {
+            let what = format!("{} {}", user.len(), challenge.len());
+            assert_eq!(
+                app.err(Some(&token), make(user, challenge, exclude)),
+                ErrorCode::Invalid,
+                "{what}"
+            );
+        }
+        // Long names are cut, not refused.
+        let mut op = create_op(PAGE, None, "ada", &[]);
+        if let BrowserOp::PasskeyCreate { user_name, .. } = &mut op {
+            *user_name = "n".repeat(5000);
+        }
+        created(&app, &token, op);
+        let listed = passkeys(&app, &token, list_op(PAGE, None, None));
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.user_name.len() == passkeys::MAX_NAME)
+        );
+        assert_eq!(
+            app.err(Some(&token), list_op(PAGE, None, Some(&["*"]))),
+            ErrorCode::Invalid
+        );
+    }
+
+    #[test]
+    fn passkey_ops_need_a_pairing_the_right_browser_and_an_unlocked_vault() {
+        let app = TestApp::new();
+        for token in [None, Some("made-up")] {
+            assert_eq!(
+                app.err(token, list_op(PAGE, None, None)),
+                ErrorCode::Unpaired
+            );
+            assert_eq!(
+                app.err(token, create_op(PAGE, None, "a", &[])),
+                ErrorCode::Unpaired
+            );
+        }
+        let token = app.pair();
+        created(&app, &token, create_op(PAGE, None, "ada", &[]));
+        let id = passkeys(&app, &token, list_op(PAGE, None, None))[0].id;
+
+        // Started by another program than the paired browser.
+        *app.chain.borrow_mut() = chain(r"C:\Tools\evil.exe");
+        assert_eq!(
+            app.err(Some(&token), get_op(PAGE, None, id, None)),
+            ErrorCode::Unpaired
+        );
+        *app.chain.borrow_mut() = chain(CHROME);
+
+        app.recorded();
+        app.lock();
+        assert_eq!(
+            app.err(Some(&token), list_op(PAGE, None, None)),
+            ErrorCode::Locked
+        );
+        assert!(
+            app.recorded().is_empty(),
+            "looking while locked isn't recorded"
+        );
+        assert_eq!(
+            app.err(Some(&token), get_op(PAGE, None, id, None)),
+            ErrorCode::Locked
+        );
+        assert_eq!(
+            app.err(Some(&token), create_op(PAGE, None, "b", &[])),
+            ErrorCode::Locked
+        );
+        assert_eq!(app.recorded(), [Kind::BrowserLocked, Kind::BrowserLocked]);
+
+        app.enabled.set(false);
+        assert_eq!(
+            app.err(Some(&token), list_op(PAGE, None, None)),
+            ErrorCode::Disabled
+        );
+    }
+
+    /// Writes one registration and one sign-in, as the ops return them, for
+    /// the extension's end-to-end test (`tests/passkey-e2e.test.ts`), which
+    /// checks them with SimpleWebAuthn's server library. Run with
+    /// `HIDE_PASSKEY_VECTORS=<path to apps/extension/tests/fixtures/passkey-ops.json>`.
+    #[test]
+    fn passkey_vectors_for_the_extension() {
+        let app = TestApp::new();
+        let token = app.pair();
+        let create = create_op(PAGE, Some("example.com"), "ada", &[]);
+        let reg = created(&app, &token, create.clone());
+        let id = passkeys(&app, &token, list_op(PAGE, Some("example.com"), None))[0].id;
+        let get = get_op(PAGE, Some("example.com"), id, None);
+        let assertion = signed(&app, &token, get.clone());
+        let Some(path) = std::env::var_os("HIDE_PASSKEY_VECTORS") else {
+            return;
+        };
+        let vectors = serde_json::json!({
+            "rpId": "example.com",
+            "origin": PAGE,
+            "create": { "op": create, "result": reg },
+            "get": { "op": get, "result": assertion },
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&vectors).unwrap() + "\n").unwrap();
     }
 }

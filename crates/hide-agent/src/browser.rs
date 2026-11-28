@@ -70,9 +70,70 @@ pub enum BrowserOp {
     },
     /// Shows and focuses the main window, e.g. so the user can unlock.
     OpenApp,
+    /// The passkeys a page may sign in with, without secrets. `origin` is the
+    /// page's, as the browser reports it. Added in 0.10.
+    PasskeyList {
+        origin: String,
+        /// The relying party; the origin's host when left out.
+        #[serde(default)]
+        rp_id: Option<String>,
+        /// The page's `allowCredentials` (base64url ids); none or empty means any.
+        #[serde(default)]
+        allow_credentials: Option<Vec<String>>,
+    },
+    /// Makes a passkey for the page and keeps it in the vault; returns only
+    /// the registration. Binary values are base64url. Added in 0.10.
+    PasskeyCreate {
+        origin: String,
+        #[serde(default)]
+        cross_origin: bool,
+        #[serde(default)]
+        rp_id: Option<String>,
+        #[serde(default)]
+        rp_name: String,
+        user_id: String,
+        #[serde(default)]
+        user_name: String,
+        #[serde(default)]
+        user_display_name: String,
+        challenge: String,
+        #[serde(default)]
+        exclude_credentials: Vec<String>,
+    },
+    /// Signs in with the passkey `id` (an entry); returns only the assertion.
+    /// Added in 0.10.
+    PasskeyGet {
+        origin: String,
+        #[serde(default)]
+        cross_origin: bool,
+        #[serde(default)]
+        rp_id: Option<String>,
+        id: Uuid,
+        challenge: String,
+        #[serde(default)]
+        allow_credentials: Option<Vec<String>>,
+    },
 }
 
 impl BrowserOp {
+    /// Every op's `type`, so the native host can tell an op it doesn't know
+    /// (from a newer extension) from a malformed one.
+    pub const TYPES: &'static [&'static str] = &[
+        "hello",
+        "pair",
+        "pair_cancel",
+        "unpair",
+        "list",
+        "fill",
+        "check_save",
+        "save",
+        "generate",
+        "open_app",
+        "passkey_list",
+        "passkey_create",
+        "passkey_get",
+    ];
+
     /// Ops that work without a paired token.
     pub fn needs_token(&self) -> bool {
         !matches!(
@@ -102,6 +163,10 @@ pub enum BrowserResult {
     CheckSave(CheckSaveResult),
     Save(SaveResult),
     Generate(GenerateResult),
+    PasskeyList(PasskeyListResult),
+    // Boxed: they would make every `Response` twice the size.
+    PasskeyCreate(Box<PasskeyCreateResult>),
+    PasskeyGet(Box<PasskeyGetResult>),
     /// `unpair` and `open_app`: an empty object.
     Done,
 }
@@ -125,6 +190,9 @@ impl Serialize for Content<'_> {
             BrowserResult::CheckSave(r) => r.serialize(s),
             BrowserResult::Save(r) => r.serialize(s),
             BrowserResult::Generate(r) => r.serialize(s),
+            BrowserResult::PasskeyList(r) => r.serialize(s),
+            BrowserResult::PasskeyCreate(r) => r.serialize(s),
+            BrowserResult::PasskeyGet(r) => r.serialize(s),
             BrowserResult::Done => Empty {}.serialize(s),
         }
     }
@@ -146,6 +214,10 @@ pub struct HelloInfo {
     /// the pairing failed its check: pair again. Added in 0.9.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// The app takes the passkey ops. Added in 0.10; an older app leaves it
+    /// out, and the extension then leaves passkeys to the browser.
+    #[serde(default)]
+    pub passkeys: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -215,6 +287,49 @@ pub struct SaveResult {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateResult {
     pub password: SecretString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyListResult {
+    pub passkeys: Vec<BrowserPasskey>,
+}
+
+/// A passkey as listed to the extension: who it signs in, never its key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserPasskey {
+    pub id: Uuid,
+    pub user_name: String,
+    pub user_display_name: String,
+}
+
+/// A finished registration, as `navigator.credentials.create()` returns it.
+/// Binary values are base64url.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyCreateResult {
+    pub credential_id: String,
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    pub attestation_object: String,
+    pub authenticator_data: String,
+    /// SubjectPublicKeyInfo DER.
+    pub public_key: String,
+    /// The COSE algorithm: always -7 (ES256).
+    pub public_key_algorithm: i32,
+}
+
+/// A finished sign-in, as `navigator.credentials.get()` returns it. Binary
+/// values are base64url.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyGetResult {
+    pub credential_id: String,
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
 }
 
 #[cfg(test)]
@@ -331,6 +446,83 @@ mod tests {
     }
 
     #[test]
+    fn passkey_ops_parse_from_extension_json() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            op(json!({"type": "passkey_list", "origin": "https://github.com"})),
+            BrowserOp::PasskeyList {
+                origin: "https://github.com".into(),
+                rp_id: None,
+                allow_credentials: None
+            }
+        );
+        assert_eq!(
+            op(
+                json!({"type": "passkey_create", "origin": "https://github.com", "rpId": "github.com",
+                "rpName": "GitHub", "userId": "dXNlcg", "userName": "omar", "userDisplayName": "Omar",
+                "challenge": "Y2g", "excludeCredentials": ["YQ"]})
+            ),
+            BrowserOp::PasskeyCreate {
+                origin: "https://github.com".into(),
+                cross_origin: false,
+                rp_id: Some("github.com".into()),
+                rp_name: "GitHub".into(),
+                user_id: "dXNlcg".into(),
+                user_name: "omar".into(),
+                user_display_name: "Omar".into(),
+                challenge: "Y2g".into(),
+                exclude_credentials: vec!["YQ".into()],
+            }
+        );
+        assert_eq!(
+            op(
+                json!({"type": "passkey_get", "origin": "https://github.com", "crossOrigin": true,
+                "id": id, "challenge": "Y2g", "allowCredentials": []})
+            ),
+            BrowserOp::PasskeyGet {
+                origin: "https://github.com".into(),
+                cross_origin: true,
+                rp_id: None,
+                id,
+                challenge: "Y2g".into(),
+                allow_credentials: Some(Vec::new()),
+            }
+        );
+        // The user id and challenge are required.
+        assert!(
+            serde_json::from_value::<BrowserOp>(
+                json!({"type": "passkey_create", "origin": "o", "challenge": "Y2g"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn types_lists_every_op() {
+        let id = Uuid::new_v4();
+        let all = [
+            json!({"type": "hello"}),
+            json!({"type": "pair", "browserName": "b", "code": "c"}),
+            json!({"type": "pair_cancel", "code": "c"}),
+            json!({"type": "unpair"}),
+            json!({"type": "list", "url": "u"}),
+            json!({"type": "fill", "url": "u", "id": id}),
+            json!({"type": "check_save", "url": "u", "username": "u", "password": "p"}),
+            json!({"type": "save", "url": "u", "username": "u", "password": "p"}),
+            json!({"type": "generate"}),
+            json!({"type": "open_app"}),
+            json!({"type": "passkey_list", "origin": "o"}),
+            json!({"type": "passkey_create", "origin": "o", "userId": "u", "challenge": "c"}),
+            json!({"type": "passkey_get", "origin": "o", "id": id, "challenge": "c"}),
+        ];
+        assert_eq!(all.len(), BrowserOp::TYPES.len());
+        for (value, name) in all.into_iter().zip(BrowserOp::TYPES) {
+            let parsed = op(value);
+            assert_eq!(serde_json::to_value(&parsed).unwrap()["type"], *name);
+        }
+    }
+
+    #[test]
     fn token_and_unlock_rules() {
         let needs = |o: BrowserOp| (o.needs_token(), o.needs_unlocked());
         assert_eq!(needs(BrowserOp::Hello), (false, false));
@@ -351,6 +543,25 @@ mod tests {
         assert_eq!(needs(BrowserOp::Generate { length: None }), (true, false));
         assert_eq!(needs(BrowserOp::Unpair), (true, false));
         assert_eq!(needs(BrowserOp::List { url: String::new() }), (true, true));
+        assert_eq!(
+            needs(BrowserOp::PasskeyList {
+                origin: String::new(),
+                rp_id: None,
+                allow_credentials: None
+            }),
+            (true, true)
+        );
+        assert_eq!(
+            needs(BrowserOp::PasskeyGet {
+                origin: String::new(),
+                cross_origin: false,
+                rp_id: None,
+                id: Uuid::nil(),
+                challenge: String::new(),
+                allow_credentials: None
+            }),
+            (true, true)
+        );
     }
 
     fn content(r: &BrowserResult) -> serde_json::Value {
@@ -367,8 +578,10 @@ mod tests {
                 enabled: true,
                 app_version: "0.8.0".into(),
                 problem: None,
+                passkeys: true,
             })),
-            json!({"paired": true, "unlocked": false, "enabled": true, "appVersion": "0.8.0"})
+            json!({"paired": true, "unlocked": false, "enabled": true, "appVersion": "0.8.0",
+                "passkeys": true})
         );
         assert_eq!(
             content(&BrowserResult::Hello(HelloInfo {
@@ -377,9 +590,10 @@ mod tests {
                 enabled: true,
                 app_version: "0.9.1".into(),
                 problem: Some("Pair again.".into()),
+                passkeys: false,
             })),
             json!({"paired": false, "unlocked": true, "enabled": true, "appVersion": "0.9.1",
-                "problem": "Pair again."})
+                "problem": "Pair again.", "passkeys": false})
         );
         assert_eq!(
             content(&BrowserResult::Pair(PairResult {
@@ -411,6 +625,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.problem, None);
+        assert!(!old.passkeys, "an app before 0.10 takes no passkey ops");
         assert_eq!(
             content(&BrowserResult::Fill(FillResult {
                 username: "me".into(),
@@ -447,6 +662,41 @@ mod tests {
             json!({"password": "x"})
         );
         assert_eq!(content(&BrowserResult::Done), json!({}));
+        assert_eq!(
+            content(&BrowserResult::PasskeyList(PasskeyListResult {
+                passkeys: vec![BrowserPasskey {
+                    id,
+                    user_name: "omar".into(),
+                    user_display_name: "Omar".into(),
+                }]
+            })),
+            json!({"passkeys": [{"id": id, "userName": "omar", "userDisplayName": "Omar"}]})
+        );
+        assert_eq!(
+            content(&BrowserResult::PasskeyCreate(Box::new(
+                PasskeyCreateResult {
+                    credential_id: "aWQ".into(),
+                    client_data_json: "Y2Q".into(),
+                    attestation_object: "YW8".into(),
+                    authenticator_data: "YWQ".into(),
+                    public_key: "cGs".into(),
+                    public_key_algorithm: -7,
+                }
+            ))),
+            json!({"credentialId": "aWQ", "clientDataJSON": "Y2Q", "attestationObject": "YW8",
+                "authenticatorData": "YWQ", "publicKey": "cGs", "publicKeyAlgorithm": -7})
+        );
+        assert_eq!(
+            content(&BrowserResult::PasskeyGet(Box::new(PasskeyGetResult {
+                credential_id: "aWQ".into(),
+                client_data_json: "Y2Q".into(),
+                authenticator_data: "YWQ".into(),
+                signature: "c2ln".into(),
+                user_handle: "dXNlcg".into(),
+            }))),
+            json!({"credentialId": "aWQ", "clientDataJSON": "Y2Q", "authenticatorData": "YWQ",
+                "signature": "c2ln", "userHandle": "dXNlcg"})
+        );
     }
 
     #[test]
@@ -501,6 +751,7 @@ mod tests {
             (ErrorCode::Unpaired, "unpaired"),
             (ErrorCode::Mismatch, "mismatch"),
             (ErrorCode::RateLimited, "rate_limited"),
+            (ErrorCode::Exists, "exists"),
         ];
         for (code, name) in names {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(name));

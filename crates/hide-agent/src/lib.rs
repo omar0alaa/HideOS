@@ -161,6 +161,9 @@ pub enum ErrorCode {
     /// Too many requests that need no token (`pair`, `open_app`) in a short
     /// time. Added in 0.9.1.
     RateLimited,
+    /// What was asked for is already there, e.g. a passkey the page listed in
+    /// `excludeCredentials`. Added in 0.10.
+    Exists,
 }
 
 #[cfg(test)]
