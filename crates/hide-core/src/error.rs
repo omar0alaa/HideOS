@@ -49,6 +49,12 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
 
+    #[error("this vault also needs its key file")]
+    KeyFileRequired,
+
+    #[error("that isn't a HideOS key file")]
+    BadKeyFile,
+
     #[error("no recovery code is set up for this vault")]
     NoRecovery,
 

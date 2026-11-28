@@ -15,6 +15,7 @@ use crate::{
     entry::Entry,
     error::{Error, Result},
     format::{HEADER_LEN, Header, KDF_SECTION_LEN, WRAPPED_KEY_LEN},
+    keyfile::KeyFile,
     merge::{Replica, TOMBSTONE_TTL, Tombstone},
     profile::Profile,
     project::TrustedProject,
@@ -72,6 +73,9 @@ pub struct Vault {
     /// Opened with the recovery code: a new master password can be set
     /// without the old one.
     recovered: bool,
+    /// The key file, for a vault that uses one, when this instance was opened
+    /// with it (or given it since). Checking or changing the password needs it.
+    key_file: Option<KeyFile>,
 }
 
 impl fmt::Debug for Vault {
@@ -96,7 +100,7 @@ impl Vault {
             fs::create_dir_all(parent)?;
         }
         let vault_key = Key::generate()?;
-        let header = wrap_vault_key(&vault_key, password, params, 0)?;
+        let header = wrap_vault_key(&vault_key, password, None, params, 0)?;
         let mut vault = Self {
             path,
             header,
@@ -109,20 +113,37 @@ impl Vault {
             backup_count: DEFAULT_BACKUP_COUNT,
             synced: false,
             recovered: false,
+            key_file: None,
         };
         vault.persist(false)?;
         Ok(vault)
     }
 
-    /// Opens and decrypts an existing vault.
+    /// Opens and decrypts an existing vault. One that uses a key file needs
+    /// [`Vault::open_with_key_file`]; here it fails with [`Error::KeyFileRequired`].
     pub fn open(path: impl AsRef<Path>, password: &str) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), password, None)
+    }
+
+    /// Opens a vault that takes a key file besides the password. A wrong key
+    /// file fails like a wrong password; one the vault doesn't use is ignored.
+    pub fn open_with_key_file(
+        path: impl AsRef<Path>,
+        password: &str,
+        key_file: &KeyFile,
+    ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), password, Some(key_file))
+    }
+
+    fn open_inner(path: &Path, password: &str, key_file: Option<&KeyFile>) -> Result<Self> {
+        let path = path.to_path_buf();
         let bytes = read_vault_file(&path)?;
         let (header, ciphertext) = Header::decode(&bytes)?;
-        let vault_key = unwrap_vault_key(&header, &bytes[..KDF_SECTION_LEN], password)?;
+        let vault_key = unwrap_vault_key(&header, &bytes[..KDF_SECTION_LEN], password, key_file)?;
         let data = decrypt_payload(&vault_key, &header, &bytes, ciphertext)?;
         Ok(Self {
             path,
+            key_file: key_file.filter(|_| header.key_file).cloned(),
             header,
             vault_key,
             data,
@@ -131,6 +152,34 @@ impl Vault {
             synced: false,
             recovered: false,
         })
+    }
+
+    /// Whether the vault file at `path` takes a key file, so the unlock
+    /// screen can ask for one. Reads only the header.
+    pub fn needs_key_file(path: impl AsRef<Path>) -> Result<bool> {
+        let bytes = read_vault_file(path.as_ref())?;
+        Ok(Header::decode(&bytes)?.0.key_file)
+    }
+
+    pub fn uses_key_file(&self) -> bool {
+        self.header.key_file
+    }
+
+    /// Hands over the key file of a vault that was opened without it (by PIN
+    /// or Windows Hello), so the password can be checked or changed. It isn't
+    /// checked here: a wrong one makes those fail like a wrong password.
+    pub fn provide_key_file(&mut self, key_file: &KeyFile) {
+        if self.header.key_file {
+            self.key_file = Some(key_file.clone());
+        }
+    }
+
+    /// Adds, replaces or (with `None`) removes the key file, and saves
+    /// immediately. Like a change of password, this gives the vault a new
+    /// key and turns off PIN, Windows Hello and fingerprint unlock.
+    pub fn set_key_file(&mut self, password: &str, key_file: Option<&KeyFile>) -> Result<()> {
+        self.verify_password(password)?;
+        self.replace_credentials(password, None, key_file.cloned())
     }
 
     /// Opens with the raw vault key instead of the password, for device unlock
@@ -151,6 +200,7 @@ impl Vault {
             backup_count: DEFAULT_BACKUP_COUNT,
             synced: false,
             recovered: false,
+            key_file: None,
         })
     }
 
@@ -215,7 +265,7 @@ impl Vault {
     /// before revealing a secret or exporting.
     pub fn verify_password(&self, password: &str) -> Result<()> {
         let kdf_section = &self.header.encode()[..KDF_SECTION_LEN];
-        unwrap_vault_key(&self.header, kdf_section, password).map(drop)
+        unwrap_vault_key(&self.header, kdf_section, password, self.key_file.as_ref()).map(drop)
     }
 
     /// Sets a new master password (optionally with new KDF params) and saves
@@ -237,13 +287,25 @@ impl Vault {
         params: Option<KdfParams>,
     ) -> Result<()> {
         self.verify_password(current)?;
-        self.replace_password(new, params)
+        // The key file stays as it is.
+        self.replace_credentials(new, params, self.key_file.clone())
     }
 
-    fn replace_password(&mut self, new: &str, params: Option<KdfParams>) -> Result<()> {
+    fn replace_credentials(
+        &mut self,
+        new: &str,
+        params: Option<KdfParams>,
+        key_file: Option<KeyFile>,
+    ) -> Result<()> {
         let params = params.unwrap_or(self.header.kdf);
         let new_key = Key::generate()?;
-        let rewrapped = wrap_vault_key(&new_key, new, params, self.header.revision)?;
+        let rewrapped = wrap_vault_key(
+            &new_key,
+            new,
+            key_file.as_ref(),
+            params,
+            self.header.revision,
+        )?;
         // The recovery code has to open the new key too. Its file is made
         // ready first and swapped in once the vault itself is saved.
         let recovery = match &self.data.recovery_code {
@@ -264,6 +326,7 @@ impl Vault {
             let _ = fs::remove_file(&pending);
             return Err(e);
         }
+        self.key_file = key_file;
         if recovery.is_some() {
             fs::rename(&pending, self.recovery_path())?;
         }
@@ -349,12 +412,13 @@ impl Vault {
     /// Sets a new master password on a vault opened with its recovery code,
     /// without the old password, and saves immediately. As with
     /// [`Vault::change_password`], the vault gets a new key; the recovery
-    /// code stays the same. Refused on a vault opened any other way.
+    /// code stays the same. A key file is dropped, since it may be what was
+    /// lost; add one again afterwards. Refused on a vault opened any other way.
     pub fn set_password_after_recovery(&mut self, new: &str) -> Result<()> {
         if !self.recovered {
             return Err(Error::NoRecovery);
         }
-        self.replace_password(new, None)?;
+        self.replace_credentials(new, None, None)?;
         self.recovered = false;
         Ok(())
     }
@@ -788,11 +852,13 @@ fn prune_tombstones(tombstones: &mut Vec<Tombstone>, now: DateTime<Utc>) {
 fn wrap_vault_key(
     vault_key: &Key,
     password: &str,
+    key_file: Option<&KeyFile>,
     kdf: KdfParams,
     revision: u64,
 ) -> Result<Header> {
     kdf.validate()?;
     let mut header = Header {
+        key_file: key_file.is_some(),
         kdf,
         salt: crypto::random_array()?,
         revision,
@@ -800,7 +866,7 @@ fn wrap_vault_key(
         wrapped_key: [0; WRAPPED_KEY_LEN],
         payload_nonce: [0; crypto::NONCE_LEN],
     };
-    let kek = crypto::derive_key(password.as_bytes(), &header.salt, &kdf)?;
+    let kek = key_encryption_key(&header, password, key_file)?;
     let kdf_section = &header.encode()[..KDF_SECTION_LEN];
     let wrapped = crypto::seal(&kek, &header.wrap_nonce, kdf_section, vault_key.as_bytes())?;
     header.wrapped_key = wrapped
@@ -810,8 +876,25 @@ fn wrap_vault_key(
     Ok(header)
 }
 
-fn unwrap_vault_key(header: &Header, kdf_section: &[u8], password: &str) -> Result<Key> {
-    let kek = crypto::derive_key(password.as_bytes(), &header.salt, &header.kdf)?;
+/// Argon2id over the password, or over the password and the key file when
+/// the header says the vault uses one.
+fn key_encryption_key(header: &Header, password: &str, key_file: Option<&KeyFile>) -> Result<Key> {
+    match (header.key_file, key_file) {
+        (false, _) => crypto::derive_key(password.as_bytes(), &header.salt, &header.kdf),
+        (true, Some(key_file)) => {
+            crypto::derive_key(&key_file.with_password(password), &header.salt, &header.kdf)
+        }
+        (true, None) => Err(Error::KeyFileRequired),
+    }
+}
+
+fn unwrap_vault_key(
+    header: &Header,
+    kdf_section: &[u8],
+    password: &str,
+    key_file: Option<&KeyFile>,
+) -> Result<Key> {
+    let kek = key_encryption_key(header, password, key_file)?;
     let raw = crypto::open(&kek, &header.wrap_nonce, kdf_section, &header.wrapped_key)
         .ok_or(Error::WrongPassword)?;
     Key::from_slice(&raw).ok_or(Error::InvalidFormat("wrapped key has wrong length"))

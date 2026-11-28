@@ -530,6 +530,102 @@ fn a_recovery_code_replaces_a_forgotten_password() {
 }
 
 #[test]
+fn a_key_file_is_needed_besides_the_password() {
+    use hide_core::KeyFile;
+
+    let (dir, path) = setup();
+    let mut vault = Vault::create(&path, PW, cheap()).unwrap();
+    vault.add(Entry::note("kept", "x")).unwrap();
+    vault.save().unwrap();
+    assert!(!vault.uses_key_file());
+    assert!(!Vault::needs_key_file(&path).unwrap());
+    let before = vault.vault_key_bytes();
+
+    let key_file = KeyFile::generate().unwrap();
+    assert!(matches!(
+        vault.set_key_file("not the password", Some(&key_file)),
+        Err(Error::WrongPassword)
+    ));
+    vault.set_key_file(PW, Some(&key_file)).unwrap();
+    assert!(vault.uses_key_file());
+    assert!(Vault::needs_key_file(&path).unwrap());
+    assert_ne!(*vault.vault_key_bytes(), *before, "a new vault key too");
+
+    // The password alone opens nothing now; nor does another key file.
+    assert!(matches!(
+        Vault::open(&path, PW),
+        Err(Error::KeyFileRequired)
+    ));
+    let other = KeyFile::generate().unwrap();
+    assert!(matches!(
+        Vault::open_with_key_file(&path, PW, &other),
+        Err(Error::WrongPassword)
+    ));
+    assert!(matches!(
+        Vault::open_with_key_file(&path, "not the password", &key_file),
+        Err(Error::WrongPassword)
+    ));
+    let mut opened = Vault::open_with_key_file(&path, PW, &key_file).unwrap();
+    assert_eq!(opened.entries()[0].title, "kept");
+
+    // Editing the header to say "no key file" doesn't get around it.
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[6], 2);
+    bytes[6] = 1;
+    let forged = dir.path().join("forged.hide");
+    fs::write(&forged, &bytes).unwrap();
+    assert!(Vault::open(&forged, PW).is_err());
+
+    // A password change keeps the key file.
+    opened.change_password(PW, "a new password", None).unwrap();
+    assert!(matches!(
+        Vault::open(&path, "a new password"),
+        Err(Error::KeyFileRequired)
+    ));
+    Vault::open_with_key_file(&path, "a new password", &key_file).unwrap();
+
+    // Opened without it (PIN, Windows Hello), the password can't be checked
+    // or changed until the key file is handed over.
+    let mut by_key = Vault::open_with_key(&path, &opened.vault_key_bytes()).unwrap();
+    assert!(matches!(
+        by_key.verify_password("a new password"),
+        Err(Error::KeyFileRequired)
+    ));
+    by_key.provide_key_file(&other);
+    assert!(matches!(
+        by_key.verify_password("a new password"),
+        Err(Error::WrongPassword)
+    ));
+    by_key.provide_key_file(&key_file);
+    by_key.verify_password("a new password").unwrap();
+
+    // Taking it off again.
+    by_key.set_key_file("a new password", None).unwrap();
+    assert!(!Vault::needs_key_file(&path).unwrap());
+    let mut plain = Vault::open(&path, "a new password").unwrap();
+    // A key file the vault doesn't use is ignored.
+    Vault::open_with_key_file(&path, "a new password", &other).unwrap();
+
+    // Recovery gets in without the key file, and drops it.
+    plain
+        .set_key_file("a new password", Some(&key_file))
+        .unwrap();
+    let code = plain.enable_recovery().unwrap();
+    let mut recovered = Vault::open_with_recovery(&path, &code).unwrap();
+    recovered
+        .set_password_after_recovery("after recovery")
+        .unwrap();
+    assert!(!Vault::needs_key_file(&path).unwrap());
+    assert_eq!(
+        Vault::open(&path, "after recovery")
+            .unwrap()
+            .entries()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn local_keys_stay_with_the_file_and_differ_by_context() {
     // Keys are opaque, so compare what they do.
     let tag = |key: &hide_core::crypto::Key| hide_core::crypto::mac(key, b"probe");

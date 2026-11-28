@@ -4,7 +4,8 @@
 //! offset len  field
 //! 0      4    magic "HIDE"                ┐
 //! 4      2    format version (1)          │ KDF section: AAD for the
-//! 6      1    kdf id (1 = Argon2id)       │ wrapped vault key
+//! 6      1    kdf id (1 = Argon2id, 2 =   │ wrapped vault key
+//!             Argon2id with a key file)   │
 //! 7      12   memory KiB, passes, lanes   │
 //! 19     16   salt                        ┘
 //! 35     8    revision (incremented on every save)
@@ -25,6 +26,8 @@ use crate::{
 pub const MAGIC: &[u8; 4] = b"HIDE";
 pub const FORMAT_VERSION: u16 = 1;
 const KDF_ARGON2ID: u8 = 1;
+/// Argon2id over the password and a key file's bytes ([`crate::KeyFile`]).
+const KDF_ARGON2ID_KEY_FILE: u8 = 2;
 
 pub const WRAPPED_KEY_LEN: usize = KEY_LEN + TAG_LEN;
 pub const KDF_SECTION_LEN: usize = 4 + 2 + 1 + 12 + SALT_LEN;
@@ -32,6 +35,8 @@ pub const HEADER_LEN: usize = KDF_SECTION_LEN + 8 + NONCE_LEN + WRAPPED_KEY_LEN 
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
+    /// The vault key is wrapped under the password and a key file together.
+    pub key_file: bool,
     pub kdf: KdfParams,
     pub salt: [u8; SALT_LEN],
     pub revision: u64,
@@ -49,7 +54,11 @@ impl Header {
         };
         w.put(MAGIC);
         w.put(&FORMAT_VERSION.to_le_bytes());
-        w.put(&[KDF_ARGON2ID]);
+        w.put(&[if self.key_file {
+            KDF_ARGON2ID_KEY_FILE
+        } else {
+            KDF_ARGON2ID
+        }]);
         w.put(&self.kdf.memory_kib.to_le_bytes());
         w.put(&self.kdf.iterations.to_le_bytes());
         w.put(&self.kdf.parallelism.to_le_bytes());
@@ -75,9 +84,11 @@ impl Header {
         if version != FORMAT_VERSION {
             return Err(Error::UnsupportedVersion(version));
         }
-        if r.take::<1>()[0] != KDF_ARGON2ID {
-            return Err(Error::InvalidFormat("unknown key-derivation function"));
-        }
+        let key_file = match r.take::<1>()[0] {
+            KDF_ARGON2ID => false,
+            KDF_ARGON2ID_KEY_FILE => true,
+            _ => return Err(Error::InvalidFormat("unknown key-derivation function")),
+        };
         let kdf = KdfParams {
             memory_kib: u32::from_le_bytes(r.take()),
             iterations: u32::from_le_bytes(r.take()),
@@ -85,6 +96,7 @@ impl Header {
         };
         kdf.validate()?;
         let header = Header {
+            key_file,
             kdf,
             salt: r.take(),
             revision: u64::from_le_bytes(r.take()),
@@ -132,8 +144,21 @@ impl Reader<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_key_file_flag_round_trips() {
+        let mut header = sample();
+        header.key_file = true;
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(&[0u8; TAG_LEN]);
+        assert_eq!(bytes[6], 2);
+        assert!(Header::decode(&bytes).unwrap().0.key_file);
+        bytes[6] = 3;
+        assert!(Header::decode(&bytes).is_err());
+    }
+
     fn sample() -> Header {
         Header {
+            key_file: false,
             kdf: KdfParams::new(1024, 2, 1).unwrap(),
             salt: [7; SALT_LEN],
             revision: 42,

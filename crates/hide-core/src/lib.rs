@@ -21,6 +21,7 @@ pub mod format;
 pub mod generator;
 pub mod health;
 pub mod import;
+pub mod keyfile;
 pub mod merge;
 pub mod paths;
 pub mod profile;
@@ -38,6 +39,7 @@ pub use entry::{
 };
 pub use error::{Error, Result};
 pub use generator::{PassphraseOptions, PasswordOptions};
+pub use keyfile::KeyFile;
 pub use merge::{MergeOptions, MergeReport, Replica, Tombstone};
 pub use paths::default_vault_path;
 pub use profile::{EnvSpec, Profile, ProfileVar, ResolvedVar, VarRef};
