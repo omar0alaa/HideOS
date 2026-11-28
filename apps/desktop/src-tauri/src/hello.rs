@@ -124,8 +124,7 @@ fn unhex<const N: usize>(s: &str) -> CmdResult<[u8; N]> {
 }
 
 fn blob_path(app: &AppHandle) -> CmdResult<PathBuf> {
-    app.path()
-        .app_local_data_dir()
+    crate::local_data_dir(app)
         .map(|d| d.join("hello.json"))
         .map_err(|e| CommandError::Failed(e.to_string()))
 }

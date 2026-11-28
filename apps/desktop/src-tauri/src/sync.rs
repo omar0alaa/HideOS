@@ -162,7 +162,7 @@ fn config_dir(app: &AppHandle) -> Option<PathBuf> {
     if let Some(dir) = e2e::dir() {
         return Some(dir);
     }
-    app.path().app_config_dir().ok()
+    crate::config_dir(app).ok()
 }
 
 fn key_path(app: &AppHandle) -> CmdResult<PathBuf> {
@@ -170,8 +170,7 @@ fn key_path(app: &AppHandle) -> CmdResult<PathBuf> {
     if let Some(dir) = e2e::dir() {
         return Ok(dir.join("sync-key.json"));
     }
-    app.path()
-        .app_local_data_dir()
+    crate::local_data_dir(app)
         .map(|d| d.join("sync-key.json"))
         .map_err(|e| CommandError::Failed(e.to_string()))
 }

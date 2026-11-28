@@ -618,7 +618,7 @@ pub(crate) fn setup(app: &AppHandle) {
         palette::load_settings(app).browser_extension,
         Ordering::Relaxed,
     );
-    if let Ok(dir) = app.path().app_config_dir() {
+    if let Ok(dir) = crate::config_dir(app) {
         let _ = state.pairings.set(Pairings::new(dir.join("browsers.json")));
     }
     if std::env::var_os(SKIP_REGISTRATION_ENV).is_some_and(|v| !v.is_empty()) {
