@@ -3,7 +3,7 @@
 A local-first encrypted vault for passwords, API keys (Claude, OpenAI, …), tokens (GitHub, …), 2FA secrets and notes. There's a desktop app and a `hide` CLI, and both share one Rust core and one vault file.
 
 - **Encryption:** Argon2id → XChaCha20-Poly1305, with a random vault key wrapped by your master password
-- **No server:** the vault is a single file at `%APPDATA%\HideOS\vault.hide` (override with `HIDE_VAULT`)
+- **No server:** the vault is a single file at `%APPDATA%\HideOS\vault.hide` (`~/.local/share/HideOS/vault.hide` on Linux; override with `HIDE_VAULT`)
 - **Clipboard:** copied secrets clear after 30 s (adjustable) and stay out of Windows clipboard history
 - **Quick search:** press **Ctrl+Shift+Space** anywhere to search and copy without opening the app (configurable)
 - **2FA codes:** stores TOTP secrets and shows live codes on their own tab, like an authenticator app; import them by pasting a QR screenshot
@@ -227,6 +227,29 @@ pnpm --dir apps/desktop tauri build
 ```
 
 Running `pnpm --dir apps/desktop dev` in a regular browser loads a mock backend with sample data, which is handy for UI work. The mock is stripped from release builds.
+
+### Linux
+
+The desktop build targets Windows first, but it compiles and runs on Linux. On Arch/Omarchy:
+
+```bash
+sudo pacman -S --needed base-devel webkit2gtk-4.1 gtk3 librsvg libayatana-appindicator nodejs rust
+```
+
+```bash
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop tauri build --bundles deb
+apps/desktop/scripts/install-linux.sh        # installs under ~/.local, no sudo
+```
+
+The installer also puts the `hide` CLI in `~/.local/bin`. Pass `--app-only` to skip it.
+
+A few Windows-only pieces stay off on Linux, and the app says so where it matters:
+
+- **Quick unlock** (PIN, Windows Hello, USB key): each needs an OS-held device secret; there's no equivalent wired up, so the vault opens with the master password only.
+- **Auto-type, the CLI agent and the SSH agent** talk over Windows named pipes. `hide` still works, it just asks for the master password instead of asking the running app.
+- **Browser extension:** the native messaging host is Windows-only in this build, so the Browser tab is hidden.
+- **Quick search hotkey:** Wayland doesn't allow global shortcuts; open quick search from the tray menu. The rest of the app (vault, TOTP, clipboard, sync with phones, backups) works normally.
 
 ### Quick unlock: PIN or Windows Hello
 

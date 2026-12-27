@@ -818,6 +818,33 @@ fn protector(app: &AppHandle) -> AndroidKeystore<'_> {
     AndroidKeystore(app.keystore())
 }
 
+/// Linux, macOS and iOS have no protector wired up: a bare 6-digit PIN can't
+/// keep the vault key safe without an OS-held device secret, so PIN unlock is
+/// reported as available nowhere and enabling it fails with a clear message.
+#[cfg(not(any(windows, target_os = "android")))]
+pub(crate) struct NoProtector;
+
+#[cfg(not(any(windows, target_os = "android")))]
+impl SecretProtector for NoProtector {
+    fn protect(&self, _secret: &[u8; crypto::KEY_LEN]) -> CmdResult<String> {
+        Err(pin_unsupported())
+    }
+
+    fn unprotect(&self, _stored: &str) -> CmdResult<Zeroizing<Vec<u8>>> {
+        Err(pin_unsupported())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn protector(_app: &AppHandle) -> NoProtector {
+    NoProtector
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn pin_unsupported() -> CommandError {
+    CommandError::Invalid("PIN unlock is only available on Windows and Android.".into())
+}
+
 /// Windows DPAPI for this user on this PC. `entropy` ties a blob to its use,
 /// so one feature's blob can't be unprotected as another's.
 #[cfg(windows)]

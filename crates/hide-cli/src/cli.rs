@@ -2,6 +2,13 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+/// Where the vault goes when `--vault` isn't given.
+const VAULT_HELP: &str = if cfg!(windows) {
+    "Vault file [default: %APPDATA%\\HideOS\\vault.hide]"
+} else {
+    "Vault file [default: ~/.local/share/HideOS/vault.hide]"
+};
+
 #[derive(Parser)]
 #[command(
     name = "hide",
@@ -9,8 +16,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "HideOS: an encrypted vault for passwords, API keys and tokens"
 )]
 pub struct Cli {
-    /// Vault file [default: %APPDATA%\HideOS\vault.hide]
-    #[arg(long, global = true, env = "HIDE_VAULT")]
+    #[arg(long, global = true, env = "HIDE_VAULT", help = VAULT_HELP)]
     pub vault: Option<PathBuf>,
 
     /// Read the master password from the first line of stdin instead of prompting

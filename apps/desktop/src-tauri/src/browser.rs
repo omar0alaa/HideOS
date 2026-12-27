@@ -22,12 +22,11 @@ use std::{
 };
 
 use hide_agent::{
-    BrowserOp, BrowserResult, ErrorCode, Response,
+    BrowserOp, BrowserResult, ClientInfo, ErrorCode, Response,
     browser::{
         CardListResult, DEFAULT_GENERATED_LEN, GenerateResult, HelloInfo, IdentityListResult,
         ListResult, NATIVE_HOST_EXE, PairResult, PasskeyListResult, SaveResult, TotpResult,
     },
-    server::ClientInfo,
 };
 use hide_core::{PasswordOptions, SecretString, Uuid, Vault, generator};
 use serde::{Deserialize, Serialize};

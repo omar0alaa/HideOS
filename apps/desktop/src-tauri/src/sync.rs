@@ -37,6 +37,7 @@ use hide_sync::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType};
+#[cfg(windows)]
 use windows::core::w;
 
 use devices::Renamed;
@@ -190,16 +191,22 @@ fn read_key_file(path: &Path) -> Option<KeyFile> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+/// Windows seals the sync key with DPAPI too; elsewhere the vault's local key
+/// is the only layer, so the file is still useless while the vault is locked.
+#[cfg(windows)]
+fn protect_key(data: &[u8], protect: bool) -> CmdResult<zeroize::Zeroizing<Vec<u8>>> {
+    pin::dpapi_with(data, protect, DPAPI_ENTROPY, w!("HideOS sync key"))
+}
+
+#[cfg(not(windows))]
+fn protect_key(data: &[u8], _protect: bool) -> CmdResult<zeroize::Zeroizing<Vec<u8>>> {
+    Ok(zeroize::Zeroizing::new(data.to_vec()))
+}
+
 /// The key in `file`, and whether it's a 0.9.0 one that should be sealed.
 /// `None` if it can't be opened: another Windows account or vault, or tampered.
 fn open_key(file: &KeyFile, local: &Key) -> Option<(StaticKeypair, bool)> {
-    let plain = pin::dpapi_with(
-        &unhex(&file.private_key)?,
-        false,
-        DPAPI_ENTROPY,
-        w!("HideOS sync key"),
-    )
-    .ok()?;
+    let plain = protect_key(&unhex(&file.private_key)?, false).ok()?;
     let keys = match file.version {
         KEY_FILE_VERSION => open_identity(local, &file.public_key, &plain)?,
         LEGACY_KEY_FILE_VERSION => StaticKeypair::from_private(plain.as_slice().try_into().ok()?),
@@ -209,12 +216,7 @@ fn open_key(file: &KeyFile, local: &Key) -> Option<(StaticKeypair, bool)> {
 }
 
 fn write_key(path: &Path, keys: &StaticKeypair, local: &Key) -> CmdResult<()> {
-    let protected = pin::dpapi_with(
-        &seal_identity(local, keys)?,
-        true,
-        DPAPI_ENTROPY,
-        w!("HideOS sync key"),
-    )?;
+    let protected = protect_key(&seal_identity(local, keys)?, true)?;
     let file = KeyFile {
         version: KEY_FILE_VERSION,
         public_key: *keys.public(),
@@ -382,28 +384,39 @@ fn pc_name() -> String {
 
 /// The computer's host name, as Windows reports it.
 fn computer_name() -> Option<String> {
-    use windows::{
-        Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
-        core::PWSTR,
-    };
-    let mut len = 0u32;
-    // SAFETY: with no buffer this only reports the size needed.
-    let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
-    if len == 0 || len > 1024 {
-        return None;
+    #[cfg(windows)]
+    {
+        use windows::{
+            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            core::PWSTR,
+        };
+        let mut len = 0u32;
+        // SAFETY: with no buffer this only reports the size needed.
+        let _ = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, None, &mut len) };
+        if len == 0 || len > 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` holds `len` UTF-16 units, as `len` tells the call.
+        unsafe {
+            GetComputerNameExW(
+                ComputerNamePhysicalDnsHostname,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+            )
+        }
+        .ok()?;
+        let name = String::from_utf16_lossy(buf.get(..len as usize)?);
+        return (!name.trim().is_empty()).then_some(name);
     }
-    let mut buf = vec![0u16; len as usize];
-    // SAFETY: `buf` holds `len` UTF-16 units, as `len` tells the call.
-    unsafe {
-        GetComputerNameExW(
-            ComputerNamePhysicalDnsHostname,
-            Some(PWSTR(buf.as_mut_ptr())),
-            &mut len,
-        )
+    #[cfg(not(windows))]
+    {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())?;
+        let name = name.trim().trim_end_matches('.');
+        (!name.is_empty()).then(|| name.to_owned())
     }
-    .ok()?;
-    let name = String::from_utf16_lossy(buf.get(..len as usize)?);
-    (!name.trim().is_empty()).then_some(name)
 }
 
 /// A DNS label from the PC name, for the mDNS host name.
@@ -1205,6 +1218,7 @@ mod tests {
         assert!(read_key_file(&path).is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_090_key_file_opens_and_is_sealed_again() {
         let dir = tempfile::tempdir().unwrap();

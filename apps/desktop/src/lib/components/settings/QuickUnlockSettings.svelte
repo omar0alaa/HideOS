@@ -122,6 +122,12 @@
     <span>Pick one way to unlock without typing your master password.</span>
   </div>
 
+  {#if platform.os === "linux"}
+    <p class="hint">
+      HideOS on Linux opens with your master password only. PIN, Windows Hello and USB-key unlock each
+      rely on a secret the OS keeps for the app, and there's no equivalent here yet.
+    </p>
+  {:else}
   <div class="options" class:four={OPTIONS.length === 4} role="radiogroup" aria-label="Quick unlock method">
     {#each OPTIONS as o (o.id)}
       {@const unavailable = o.id === "hello" && hello !== null && !hello.available}
@@ -261,6 +267,7 @@
         Fingerprint unlock isn't available on this phone right now.
       {/if}
     </p>
+  {/if}
   {/if}
 </div>
 

@@ -7,12 +7,13 @@
 //! Unlocking signs the same challenge again to unwrap it. The wrap expires
 //! after 14 days, after which the master password is needed once to re-enroll.
 
-use std::{fs, path::PathBuf, thread, time::Duration};
+use std::{fs, path::PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hide_core::{Vault, crypto};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
+#[cfg(windows)]
 use windows::{
     Security::{
         Credentials::{KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus},
@@ -142,10 +143,12 @@ fn remove_blob(app: &AppHandle) {
     }
 }
 
+#[cfg(windows)]
 fn win_err(e: windows::core::Error) -> CommandError {
     CommandError::Failed(format!("Windows Hello: {}", e.message()))
 }
 
+#[cfg(windows)]
 fn status_message(status: KeyCredentialStatus) -> CommandError {
     let message = match status {
         KeyCredentialStatus::UserCanceled => "Windows Hello was cancelled.",
@@ -162,7 +165,9 @@ fn status_message(status: KeyCredentialStatus) -> CommandError {
 }
 
 /// The Hello prompt often opens behind our window; bring it forward.
+#[cfg(windows)]
 fn raise_prompt_soon() {
+    use std::{thread, time::Duration};
     thread::spawn(|| {
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(100));
@@ -174,13 +179,21 @@ fn raise_prompt_soon() {
     });
 }
 
+#[cfg(windows)]
 fn supported() -> bool {
     KeyCredentialManager::IsSupportedAsync()
         .and_then(|op| op.join())
         .unwrap_or(false)
 }
 
+/// Windows Hello is the only backend: it's a WinRT credential key.
+#[cfg(not(windows))]
+fn supported() -> bool {
+    false
+}
+
 /// Shows the Hello prompt and returns the signature over `challenge`.
+#[cfg(windows)]
 fn sign(challenge: &[u8], create: bool) -> CmdResult<Vec<u8>> {
     let name = HSTRING::from(CREDENTIAL_NAME);
     raise_prompt_soon();
@@ -221,6 +234,16 @@ fn sign(challenge: &[u8], create: bool) -> CmdResult<Vec<u8>> {
     Ok(signature)
 }
 
+#[cfg(not(windows))]
+fn sign(_challenge: &[u8], _create: bool) -> CmdResult<Vec<u8>> {
+    Err(unsupported())
+}
+
+/// What to say when the platform has no biometric unlock.
+fn unsupported() -> CommandError {
+    CommandError::Invalid("Quick unlock with Windows Hello is only available on Windows.".into())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelloStatus {
@@ -252,10 +275,13 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
     let path = state.path.display().to_string();
     blocking(move || {
         if !supported() {
+            #[cfg(windows)]
             return Err(CommandError::Invalid(
                 "Windows Hello isn't set up on this PC. Add a PIN in Windows Settings first."
                     .into(),
             ));
+            #[cfg(not(windows))]
+            return Err(unsupported());
         }
         // The 14 days count from the last password unlock, not from now.
         let last_password = crate::pin::password_last_used(&app, &vault_key);
@@ -286,6 +312,7 @@ pub async fn hello_enable(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 /// Removes the Hello wrap and its key. Blocks briefly; call off the main thread.
 pub(crate) fn turn_off(app: &AppHandle) {
     remove_blob(app);
+    #[cfg(windows)]
     let _ =
         KeyCredentialManager::DeleteAsync(&HSTRING::from(CREDENTIAL_NAME)).and_then(|op| op.join());
 }

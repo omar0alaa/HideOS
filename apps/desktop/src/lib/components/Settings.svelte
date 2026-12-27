@@ -71,7 +71,13 @@
   /** The phone has no browser extension, CLI or phones to pair; the PC doesn't sync "with a PC". */
   const PHONE_HIDDEN: string[] = ["browser", "developer", "devices"];
   const TABS = $derived(
-    ALL_TABS.filter((t) => (platform.mobile ? !PHONE_HIDDEN.includes(t.id) : t.id !== "sync")).map((t) =>
+    ALL_TABS.filter(
+      (t) =>
+        t.id !== "sync" &&
+        !(platform.mobile && PHONE_HIDDEN.includes(t.id)) &&
+        // The native messaging host is Windows-only in this build.
+        !(platform.os === "linux" && t.id === "browser"),
+    ).map((t) =>
       platform.mobile && t.id === "general" ? { ...t, hint: "Your vault file on this phone." } : t,
     ),
   );
@@ -279,7 +285,12 @@
       {/if}
 
       {#snippet searchBody()}
-        {#if hotkey}
+        {#if platform.os === "linux"}
+          <p class="card-hint">
+            Wayland doesn't let an app grab a global keyboard shortcut, so the quick-search hotkey is
+            off in this build. Open <strong>Quick search</strong> from the tray menu instead.
+          </p>
+        {:else if hotkey}
           <div class="setting">
             <span class="tile raised round"><Icon name="keyboard" size={16} /></span>
             <span class="setting-text">
@@ -515,10 +526,12 @@
       {#if prefs.devMode}
         {#snippet cliBody()}
           {#if agent}
-            <p class="agent" class:bad={!agent.running}>
+            <p class="agent" class:bad={!agent.running && platform.os !== "linux"}>
               <span class="dot"></span>
               {#if agent.running}
                 Running. The <code>hide</code> CLI asks this app for secrets while it's unlocked, and you approve each request.
+              {:else if platform.os === "linux"}
+                The CLI agent is Windows-only in this build, so <code>hide</code> asks for your master password when it needs the vault.
               {:else}
                 {agent.error ?? "The CLI agent isn't running."}
               {/if}

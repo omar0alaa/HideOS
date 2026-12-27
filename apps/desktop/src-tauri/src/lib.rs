@@ -2,7 +2,10 @@
 // Hello, the PC's sync hub, the tray and the quick-search window. The Android
 // build has fingerprint unlock and the phone's sync client instead.
 mod activity;
-#[cfg(desktop)]
+#[cfg(windows)]
+mod agent;
+#[cfg(all(desktop, not(windows)))]
+#[path = "agent_other.rs"]
 mod agent;
 mod attachments;
 mod autofill;
@@ -31,7 +34,10 @@ mod recovery;
 mod security;
 mod shared;
 mod site;
-#[cfg(desktop)]
+#[cfg(windows)]
+mod ssh_agent;
+#[cfg(all(desktop, not(windows)))]
+#[path = "ssh_agent_other.rs"]
 mod ssh_agent;
 #[cfg(desktop)]
 mod sync;
@@ -39,7 +45,10 @@ mod tools;
 mod trash;
 #[cfg(desktop)]
 mod tray;
-#[cfg(desktop)]
+#[cfg(windows)]
+mod usbkey;
+#[cfg(all(desktop, not(windows)))]
+#[path = "usbkey_other.rs"]
 mod usbkey;
 
 use std::{

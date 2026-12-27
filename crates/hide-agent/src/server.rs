@@ -3,10 +3,6 @@
 use std::{
     io,
     os::windows::io::AsRawHandle,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
@@ -18,33 +14,10 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use zeroize::Zeroize;
 
 use crate::{
-    ErrorCode, MAX_MESSAGE_LEN, PROTOCOL_VERSION, Request, RequestEnvelope, Response,
+    ClientInfo, ErrorCode, HangUp, MAX_MESSAGE_LEN, PROTOCOL_VERSION, Request, RequestEnvelope,
+    Response,
     win::{SecurityDescriptor, pipe_client_pid, process_image},
 };
-
-/// Who is on the other end of the pipe, as reported by Windows (not the client).
-#[derive(Clone, Debug, Default)]
-pub struct ClientInfo {
-    pub pid: Option<u32>,
-    pub exe: Option<String>,
-    /// Set once the client closes its end, e.g. its process exited while a
-    /// handler was waiting for the user. Lets a handler give up early.
-    pub hung_up: HangUp,
-}
-
-/// Whether the client has hung up; see [`ClientInfo::hung_up`].
-#[derive(Clone, Debug, Default)]
-pub struct HangUp(Arc<AtomicBool>);
-
-impl HangUp {
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
 
 /// Handles one request. It runs on a blocking thread, so it may wait (e.g. for
 /// the user to approve) without stalling other connections.

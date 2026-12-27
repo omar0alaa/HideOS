@@ -20,6 +20,9 @@ pub mod ssh_server;
 #[cfg(windows)]
 mod win;
 
+mod client_info;
+pub use client_info::{ClientInfo, HangUp};
+
 pub use browser::{BrowserOp, BrowserResult};
 use hide_core::{EnvSpec, SecretString};
 pub use hide_core::{Field, FieldRef};
