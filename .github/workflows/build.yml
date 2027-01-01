@@ -2,13 +2,16 @@
 # browser extension zips, and keeps them as the run's artifacts. Nothing is
 # published: a release is made by hand from what this produces.
 #
-# Runs when asked (Actions → Build → Run workflow) and for every v* tag.
+# Runs when asked (Actions → Build → Run workflow, once this file is on the
+# default branch), for every v* tag, and for a push to a branch named
+# build-*, which is how to build a branch that isn't merged yet.
 name: Build
 
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    branches: ["build-*"]
 
 permissions:
   contents: read
