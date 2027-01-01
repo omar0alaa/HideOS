@@ -166,15 +166,22 @@
 {#if label === "palette"}
   <Palette />
 {:else if status && !status.unlocked}
-  <Unlock
-    {status}
-    {notice}
-    {noticeIcon}
-    onUnlocked={() => {
-      notice = null;
-      refreshStatus();
-    }}
-  />
+  <!-- Starting over swaps the vault for none (and back): a fresh unlock screen each time. -->
+  {#key status.exists}
+    <Unlock
+      {status}
+      {notice}
+      {noticeIcon}
+      onUnlocked={() => {
+        notice = null;
+        refreshStatus();
+      }}
+      onStatusChanged={() => {
+        notice = null;
+        refreshStatus();
+      }}
+    />
+  {/key}
 {:else if status}
   <VaultView {status} onLocked={locked} onStatusChanged={refreshStatus} />
 {/if}

@@ -50,6 +50,8 @@ export interface Status {
   autoLockSecs: number;
   /** How long a copied secret stays on the clipboard. */
   clipboardClearSecs: number;
+  /** Days a vault set aside by "start over" is still kept, if there is one. */
+  oldVaultDays: number | null;
 }
 
 export interface EntrySummary {
@@ -709,6 +711,13 @@ export const api = {
   recoveryCheck: (code: string) => call<void>("recovery_check", { code }),
   /** Locked: sets a new master password with the code and unlocks. */
   recoveryUnlock: (code: string, password: string) => call<void>("recovery_unlock", { code, password }),
+  /**
+   * Forgot the master password: sets the vault aside (kept 30 days, still encrypted) so a new, empty one can be
+   * created. PIN, Windows Hello, fingerprint and USB key unlock and every pairing are forgotten.
+   */
+  startOver: () => call<void>("start_over"),
+  /** Brings the vault that was set aside back, locked as it was. Only while no new vault was created. */
+  startOverUndo: () => call<void>("start_over_undo"),
   /** Opens a file picker; returns the key file's path, or null. */
   keyFilePick: () => call<string | null>("keyfile_pick"),
   /** Unlocked: hands the vault its key file (for a PIN or Hello unlock) and remembers where it is. */
@@ -848,6 +857,8 @@ export interface PinStatus {
 
 /** Remembers that the "unlock faster with a PIN" offer was dismissed. */
 export const PIN_OFFER_DISMISSED_KEY = "hideos.pinOfferDismissed";
+/** Set once the user said "Not now" to a recovery code after unlocking. */
+export const RECOVERY_OFFER_DISMISSED_KEY = "hideos.recoveryOfferDismissed";
 // --- end PIN unlock ---
 
 // --- USB key unlock ---

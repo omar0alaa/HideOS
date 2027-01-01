@@ -888,6 +888,14 @@ pub(crate) fn unlocked(app: &AppHandle) {
     }
 }
 
+/// The vault is being replaced: browsers paired with the old one must pair
+/// again, and the new vault must not adopt their file.
+pub(crate) fn forget(app: &AppHandle) {
+    if let Some(pairings) = app.state::<AppState>().browser.pairings.get() {
+        pairings.forget();
+    }
+}
+
 fn register_host() -> Result<(), String> {
     let dir = register::manifest_dir().map_err(|e| e.to_string())?;
     let host = register::host_path().map_err(|e| e.to_string())?;

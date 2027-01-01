@@ -1,5 +1,9 @@
 //! End-to-end tests for profiles, `hide run`, `hide env`, `.hideos` files and
 //! the agent path (against a fake agent).
+//!
+//! Windows only: the fake agent listens on a named pipe.
+
+#![cfg(windows)]
 
 use std::{
     fs,

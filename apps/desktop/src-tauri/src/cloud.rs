@@ -834,6 +834,9 @@ mod tests {
     fn folders_must_be_absolute() {
         assert!(folder_path("relative\\dir").is_err());
         assert!(folder_path("").is_err());
+        #[cfg(windows)]
         assert!(folder_path("C:\\Users\\me\\OneDrive\\HideOS").is_ok());
+        #[cfg(not(windows))]
+        assert!(folder_path("/home/me/Dropbox/HideOS").is_ok());
     }
 }

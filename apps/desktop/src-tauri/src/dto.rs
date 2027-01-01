@@ -13,6 +13,8 @@ pub struct Status {
     pub unlocked: bool,
     pub auto_lock_secs: u64,
     pub clipboard_clear_secs: u64,
+    /// Days a vault set aside by "start over" is still kept, if there is one.
+    pub old_vault_days: Option<u32>,
 }
 
 #[derive(Serialize)]

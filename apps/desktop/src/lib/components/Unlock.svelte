@@ -4,6 +4,7 @@
     api,
     ApiError,
     PIN_OFFER_DISMISSED_KEY,
+    RECOVERY_OFFER_DISMISSED_KEY,
     type FingerprintStatus,
     type IconName,
     type PinStatus,
@@ -17,14 +18,24 @@
   import PhonePair from "./PhonePair.svelte";
   import PinPad from "./PinPad.svelte";
   import PinSetup from "./PinSetup.svelte";
+  import RecoveryOffer from "./RecoveryOffer.svelte";
   import RecoveryUnlock from "./RecoveryUnlock.svelte";
+  import StartOver from "./StartOver.svelte";
 
   let {
     status,
     notice = null,
     noticeIcon = "clock",
     onUnlocked,
-  }: { status: Status; notice?: string | null; noticeIcon?: IconName; onUnlocked: () => void } = $props();
+    onStatusChanged,
+  }: {
+    status: Status;
+    notice?: string | null;
+    noticeIcon?: IconName;
+    onUnlocked: () => void;
+    /** The vault was set aside or brought back: there is or isn't one now. */
+    onStatusChanged: () => void;
+  } = $props();
 
   const creating = $derived(!status.exists);
   let password = $state("");
@@ -49,14 +60,16 @@
   let usePassword = $state(false);
   let pinValue = $state("");
   let shake = $state(0);
-  /** After a password unlock: offering a PIN (or the fingerprint, on the phone), or setting a PIN up. */
-  let offer = $state<"ask" | "setup" | null>(null);
+  /** After a password unlock: offering a recovery code, then a PIN (or the fingerprint, on the phone), or setting a PIN up. */
+  let offer = $state<"recovery" | "ask" | "setup" | null>(null);
   /** The phone's offer is the fingerprint, if it has one enrolled. */
   let offerFingerprint = $state(false);
   /** A recovery code to fall back on, and a key file the vault needs. */
   let options = $state<UnlockOptions | null>(null);
   let keyFile = $state<string | null>(null);
   let recovering = $state(false);
+  /** "Forgot your master password?": the ways forward, starting over among them. */
+  let forgot = $state(false);
   const needsKeyFile = $derived(!creating && !!options?.keyFile);
 
   const canHello = $derived(!creating && !!hello?.enrolled && !hello.expired);
@@ -211,6 +224,57 @@
     onUnlocked();
   }
 
+  /** A new vault is always offered a recovery code; one without a code once, until "Not now". */
+  function shouldOfferRecovery(): boolean {
+    if (creating) return true;
+    if (!options || options.recovery) return false;
+    try {
+      return localStorage.getItem(RECOVERY_OFFER_DISMISSED_KEY) !== "1";
+    } catch {
+      return false;
+    }
+  }
+
+  async function afterRecoveryOffer(saved: boolean) {
+    password = confirm = "";
+    if (!saved) {
+      try {
+        localStorage.setItem(RECOVERY_OFFER_DISMISSED_KEY, "1");
+      } catch {
+        // Storage unavailable: the offer may show again, which is harmless.
+      }
+    }
+    if (await shouldOffer()) offer = "ask";
+    else {
+      offer = null;
+      onUnlocked();
+    }
+  }
+
+  const quickWords = $derived(
+    quick === "pin"
+      ? "your PIN"
+      : quick === "usbkey"
+        ? "your USB key"
+        : quick === "hello"
+          ? platform.mobile
+            ? "your fingerprint"
+            : "Windows Hello"
+          : null,
+  );
+
+  async function bringBack() {
+    busy = true;
+    error = null;
+    try {
+      await api.startOverUndo();
+      onStatusChanged();
+    } catch (err) {
+      error = (err as Error).message;
+      busy = false;
+    }
+  }
+
   const tooShort = $derived(creating && password.length > 0 && password.length < 8);
   const mismatch = $derived(creating && confirm.length > 0 && confirm !== password);
   const canSubmit = $derived(
@@ -229,6 +293,11 @@
       if (creating) await api.createVault(password);
       else if (needsKeyFile && keyFile) await api.unlockWithKeyFile(password, keyFile);
       else await api.unlock(password);
+      // The recovery code is made with the password just typed.
+      if (shouldOfferRecovery()) {
+        offer = "recovery";
+        return;
+      }
       password = confirm = "";
       if (await shouldOffer()) {
         offer = "ask";
@@ -258,7 +327,9 @@
 
 <main>
   <div class="card glass">
-    <div class="logo"><Icon name={view === "ask" || view === "setup" ? "grid" : "shield"} size={28} /></div>
+    <div class="logo">
+      <Icon name={view === "recovery" ? "key-round" : view === "ask" || view === "setup" ? "grid" : "shield"} size={28} />
+    </div>
 
     {#if fromPc}
       <h1>Set up from your PC</h1>
@@ -273,6 +344,21 @@
         }}
         onUnlocked={() => onUnlocked()}
       />
+    {:else if forgot}
+      <StartOver
+        recovery={!!options?.recovery}
+        quick={quickWords}
+        onRecovery={() => ((forgot = false), (recovering = true))}
+        onQuick={() => ((forgot = false), (usePassword = false))}
+        onCancel={() => {
+          forgot = false;
+          usePassword = true;
+          focusPassword();
+        }}
+        onStartedOver={onStatusChanged}
+      />
+    {:else if view === "recovery"}
+      <RecoveryOffer {password} path={status.path} onDone={afterRecoveryOffer} />
     {:else if view === "ask" && offerFingerprint}
       <h1>Unlock faster with your fingerprint</h1>
       <p class="lead">Next time, touch the sensor instead of typing your master password. You'll still enter it every 14 days.</p>
@@ -455,10 +541,21 @@
         </button>
       </form>
 
-      {#if !creating && options?.recovery}
-        <button class="link center quiet" type="button" onclick={() => ((recovering = true), (error = null))} disabled={busy}>
+      {#if !creating}
+        <button class="link center quiet" type="button" onclick={() => ((forgot = true), (error = null))} disabled={busy}>
           Forgot your master password?
         </button>
+      {/if}
+
+      {#if creating && status.oldVaultDays}
+        <p class="info old">
+          <Icon name="clock" size={14} />
+          <span>
+            Your earlier vault is kept for {status.oldVaultDays} more {status.oldVaultDays === 1 ? "day" : "days"}. Remembered
+            its password?
+            <button class="link" type="button" onclick={bringBack} disabled={busy}>Bring it back</button>
+          </span>
+        </p>
       {/if}
 
       {#if creating && platform.mobile}
@@ -555,6 +652,10 @@
     align-items: flex-start;
     background: var(--accent-soft);
     color: var(--text);
+  }
+  .info.old .link {
+    display: inline;
+    min-height: 0;
   }
   .info :global(svg) {
     flex: none;

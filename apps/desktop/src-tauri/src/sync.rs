@@ -318,6 +318,17 @@ pub(crate) fn unlocked(app: &AppHandle) {
     }
 }
 
+/// The vault is being replaced: the paired phones and this PC's sync key were
+/// made for the old one, and the new vault must not adopt them.
+pub(crate) fn forget(app: &AppHandle) {
+    if let Ok(devices) = app.state::<AppState>().sync.devices() {
+        let _ = devices.clear();
+    }
+    if let Ok(path) = key_path(app) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// The open vault's key for the paired phones' HMACs.
 fn devices_key(state: &AppState) -> Option<Key> {
     local_key(state, DEVICES_CONTEXT)
@@ -387,7 +398,9 @@ fn computer_name() -> Option<String> {
     #[cfg(windows)]
     {
         use windows::{
-            Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW},
+            Win32::System::SystemInformation::{
+                ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+            },
             core::PWSTR,
         };
         let mut len = 0u32;

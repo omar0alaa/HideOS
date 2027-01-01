@@ -39,6 +39,7 @@ mod ssh_agent;
 #[cfg(all(desktop, not(windows)))]
 #[path = "ssh_agent_other.rs"]
 mod ssh_agent;
+mod start_over;
 #[cfg(desktop)]
 mod sync;
 mod tools;
@@ -205,6 +206,7 @@ fn status(state: State<'_, AppState>) -> Status {
         unlocked: state.session().vault.is_some(),
         auto_lock_secs: state.timing.auto_lock().as_secs(),
         clipboard_clear_secs: state.timing.clipboard_clear().as_secs(),
+        old_vault_days: start_over::days_left(&state.path),
     }
 }
 
@@ -833,6 +835,7 @@ pub fn run() {
             app.manage(app_state(shared));
             #[cfg(mobile)]
             io::sweep_cache(app.handle());
+            start_over::purge_if_old(&shared.path);
             shared.timing.load(&palette::load_settings(app.handle()));
             shared.set_hooks(Box::new(TauriHooks(app.handle().clone())));
             clipboard::setup(app.handle());
@@ -993,6 +996,8 @@ pub fn run() {
             recovery::recovery_disable,
             recovery::recovery_check,
             recovery::recovery_unlock,
+            start_over::start_over,
+            start_over::start_over_undo,
             keyfile::unlock_options,
             keyfile::unlock_with_key_file,
             keyfile::keyfile_pick,

@@ -37,6 +37,8 @@ const iso = (offsetDays: number) => new Date(Date.now() + offsetDays * day).toIS
 
 // `?novault` starts with no vault (the create screen).
 let exists = !new URLSearchParams(globalThis.location?.search ?? "").has("novault");
+/** `?oldvault`: a vault was set aside by "start over" (use with `?novault`). */
+let oldVaultDays: number | null = new URLSearchParams(globalThis.location?.search ?? "").has("oldvault") ? 27 : null;
 let hotkey = "ctrl+shift+space";
 let helloEnrolled = true;
 // `?unlocked` starts unlocked, handy for previewing the palette (`?palette&unlocked`).
@@ -463,7 +465,21 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
   };
   switch (cmd) {
     case "status":
-      return { path: "C:\\Users\\you\\AppData\\Roaming\\HideOS\\vault.hide", exists, unlocked, autoLockSecs, clipboardClearSecs };
+      return { path: "C:\\Users\\you\\AppData\\Roaming\\HideOS\\vault.hide", exists, unlocked, autoLockSecs, clipboardClearSecs, oldVaultDays };
+    case "start_over":
+      await sleep(400);
+      if (!exists) return fail("invalid", "There is no vault to replace.");
+      exists = unlocked = false;
+      oldVaultDays = 30;
+      protectCtx.quickUnlockOff();
+      return;
+    case "start_over_undo":
+      await sleep(300);
+      if (oldVaultDays === null) return fail("invalid", "There is no earlier vault to bring back.");
+      if (exists) return fail("invalid", "You already created a new vault.");
+      exists = true;
+      oldVaultDays = null;
+      return;
     case "set_timing":
       autoLockSecs = Number(args.autoLockSecs);
       clipboardClearSecs = Number(args.clipboardClearSecs);

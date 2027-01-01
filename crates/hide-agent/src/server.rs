@@ -1,10 +1,6 @@
 //! The desktop app's side of the pipe.
 
-use std::{
-    io,
-    os::windows::io::AsRawHandle,
-    time::Duration,
-};
+use std::{io, os::windows::io::AsRawHandle, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},

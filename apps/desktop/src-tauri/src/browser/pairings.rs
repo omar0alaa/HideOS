@@ -298,6 +298,14 @@ impl Pairings {
         Ok(())
     }
 
+    /// Forgets every paired browser and the key that checked them: the vault
+    /// they were paired with is gone.
+    pub(crate) fn forget(&self) {
+        let _g = self.guard();
+        *self.key() = None;
+        let _ = fs::remove_file(&self.path);
+    }
+
     /// Whether tokens can be verified: HideOS was unlocked since it started.
     pub(crate) fn has_key(&self) -> bool {
         self.key().is_some()

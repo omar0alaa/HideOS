@@ -2289,7 +2289,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hide-agent"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "hide-core",
  "serde",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "hide-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "hide-clipboard"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "arboard",
  "windows-sys 0.61.2",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "hide-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "hide-native-host"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "hide-agent",
  "hide-core",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "hide-net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "hide-sync"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2411,7 +2411,7 @@ dependencies = [
 
 [[package]]
 name = "hideos-desktop"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "hide-agent",
@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-hideos-keystore"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "serde",

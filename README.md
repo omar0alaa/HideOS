@@ -338,8 +338,18 @@ to remember. Decrypt tries the vault's keys first.
 
 ### Recovery code and emergency kit
 
-**Settings → Security** sets up a recovery code and prints the emergency kit. If you forget your
-master password, choose **Forgot your master password?** on the unlock screen.
+**Settings → Security** sets up a recovery code and prints the emergency kit. A new vault offers
+one right after you choose its master password. If you forget your master password, choose
+**Forgot your master password?** on the unlock screen.
+
+### Forgot the master password and have no recovery code
+
+Nobody can open the vault then, HideOS included: that is what the encryption is for. **Forgot your
+master password?** offers to **start over with an empty vault**. The old vault is set aside, still
+encrypted, in `vault.hide.forgotten` beside where it was, and deleted after 30 days. Until you
+create the new vault, the unlock screen offers to bring the old one back, in case the password
+comes to mind. Quick unlock and every paired browser, phone and PC are forgotten at once, since
+they belonged to the old vault.
 
 ### Key file
 
