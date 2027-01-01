@@ -1,6 +1,6 @@
 //! The desktop app's side of the pipe.
 
-use std::{io, os::windows::io::AsRawHandle, time::Duration};
+use std::{io, os::windows::io::AsRawHandle, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -9,9 +9,10 @@ use tokio::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use zeroize::Zeroize;
 
+// Where they were before Linux needed them too; callers still name them here.
+pub use crate::{ClientInfo, HangUp};
 use crate::{
-    ClientInfo, ErrorCode, HangUp, MAX_MESSAGE_LEN, PROTOCOL_VERSION, Request, RequestEnvelope,
-    Response,
+    ErrorCode, MAX_MESSAGE_LEN, PROTOCOL_VERSION, Request, RequestEnvelope, Response,
     win::{SecurityDescriptor, pipe_client_pid, process_image},
 };
 
